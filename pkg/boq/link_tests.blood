@@ -1,31 +1,74 @@
 namespace boq
 
-priv linear struct DummyLink { priv next: u64 }
+/// Two connections with a byte of room on each stream, and the streams that are known.
+priv linear struct DummyLink {
+    priv next: u64
+    priv open: Vec<(u64, u64)>
+    priv stopped: Option<u64>
+}
+
+priv fn check_known(l: DummyLink, conn: u64, id: u64) fails { LinkError } { if !l.open.contains((conn, id)) { fail .Unknown } }
 
 impl Link for DummyLink {
-    fn open(mut l: Self, dir: Dir) -> u64 fails { LinkError } {
+    fn open(mut l: Self, conn: u64, dir: Dir) -> u64 fails { LinkError } {
+        if conn > 1 { fail .Unknown }
+        let id = l.next + if dir is .Uni { 2 } else { 0 }
         l.next += 4
-        l.next - 4
+        l.open.push((conn, id))
+        id
     }
-    fn read(mut l: Self, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError } {
-        Got { len: 0, fin: false }
+    fn read(mut l: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError } {
+        check_known(l, conn, id)?
+        if max > 0 { out.push_byte(7) }
+        Got { len: std.num.min<u64>(max, 1), fin: true }
     }
-    fn write(mut l: Self, id: u64, data: [u8]) -> u64 fails { LinkError } { data.len() }
-    fn finish(mut l: Self, id: u64) {}
-    fn reset(mut l: Self, id: u64, code: StreamCode) {}
-    fn stop(mut l: Self, id: u64, code: StreamCode) {}
-    fn abandon(mut l: Self, id: u64, code: StreamCode) {}
-    fn disconnect(mut l: Self, code: SessionCode, reason: str) {}
+    fn write(mut l: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { LinkError } { std.num.min<u64>(l.writable(conn, id)?, data.len()) }
+    fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError } {
+        check_known(l, conn, id)?
+        if l.stopped is .Some(code) { fail .StreamStopped(code) }
+        1
+    }
+    fn finish(mut _l: Self, _conn: u64, _id: u64) {}
+    fn reset(mut _l: Self, _conn: u64, _id: u64, _code: StreamCode) {}
+    fn stop(mut l: Self, _conn: u64, _id: u64, code: StreamCode) { l.stopped = (try code.to_u64()).ok() }
+    fn abandon(mut l: Self, conn: u64, id: u64, code: StreamCode) {
+        l.reset(conn, id, code)
+        l.stop(conn, id, code)
+    }
+    fn forget(mut l: Self, conn: u64, id: u64) { l.open.retain { s => s != (conn, id) } }
+    fn disconnect(mut l: Self, conn: u64, _code: SessionCode, _reason: str) { l.open.retain { s => s.0 != conn } }
 }
 
-priv fn open_bidi<L: Link + ?Discard>(mut l: L) -> u64 fails { LinkError } {
-    l.open(.Bidi)?
+/// Uses a stream from beginning to end. Returns its ID, how much was written, and what was read.
+priv fn exchange<L: Link + ?Discard>(mut l: L, conn: u64, dir: Dir) -> (u64, u64, Got) fails { LinkError } {
+    let id = l.open(conn, dir)?
+    let sent = if l.writable(conn, id)? > 0 { l.write(conn, id, "hello")? } else { 0 }
+    l.finish(conn, id)
+    let buf = std.bytes.Bytes.new()
+    let got = l.read(conn, id, mut buf, 10)?
+    l.forget(conn, id)
+    (id, sent, got)
 }
 
-test "a generic link can borrow a linear transport" {
-    let link = DummyLink { next: 0 }
-    let result = try open_bidi(mut link)
-    let DummyLink { next } = move link
-    assert result == .Ok(0)
-    assert next == 4
+priv fn stopped_with<L: Link + ?Discard>(mut l: L, conn: u64, code: StreamCode) -> Option<LinkError> fails { LinkError } {
+    let id = l.open(conn, .Bidi)?
+    l.abandon(conn, id, code)
+    let room = try l.writable(conn, id)
+    l.disconnect(conn, .None, "done")
+    room.err()
+}
+
+test "generic code borrows a linear transport with several connections" {
+    let link = DummyLink { next: 0, open: [], stopped: .None }
+    let first = try exchange(mut link, 0, .Bidi)
+    let second = try exchange(mut link, 1, .Uni)
+    let unknown = try exchange(mut link, 2, .Bidi)
+    let stopped = try stopped_with(mut link, 1, .Cancelled)
+    let DummyLink { next, open, .. } = move link
+    assert first == .Ok((0, 1, Got { len: 1, fin: true }))
+    assert second == .Ok((6, 1, Got { len: 1, fin: true }))
+    assert unknown == .Err(.Unknown)
+    assert stopped == .Ok(.Some(.StreamStopped(1)))
+    assert next == 12
+    assert open.is_empty()
 }

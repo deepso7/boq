@@ -1,0 +1,116 @@
+/// How to connect and to serve, and the certificates for it.
+namespace boq.io
+
+/// What the peer may send and open, unless the configuration says otherwise. The windows don't grow, and there are
+/// no messages.
+pub const DEFAULT_LIMITS: bquic.Limits = bquic.Limits {
+    stream_window: 1_048_576
+    connection_window: 4_194_304
+    bidi_streams: 100
+    uni_streams: 100
+    send_buffer: 65_536
+    max_window: 0
+    message_buffer: 0
+}
+
+/// Why certificates or keys can't be used.
+@derive(Eq, Show)
+pub enum ConfigError {
+    Read { error: std.sys.IoError }
+    /// The PEM of the trusted certificates is broken.
+    Roots { error: tls.Error }
+    /// There is no certificate in it that can be trusted.
+    NoRoots
+    Identity { error: tls.ServerConfigError }
+}
+
+/// How to connect. `MoqClientConfig {}` trusts the system's certificates.
+pub struct MoqClientConfig {
+    /// Most preferred first. Connecting fails if the server picks one that `alpn_to_version` doesn't know.
+    pub alpn: Vec<str> = [boq.ALPN_LITE_04]
+    /// The certificates that the server's must lead to. `.None` takes the system's.
+    pub roots: Option<tls.TrustStore> = .None
+    /// How long connecting may take.
+    pub timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// How long nothing may arrive before the connection ends.
+    pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    pub limits: bquic.Limits = DEFAULT_LIMITS
+}
+
+pub fn MoqClientConfig.with_roots(move c: MoqClientConfig, move roots: tls.TrustStore) -> MoqClientConfig {
+    c.roots = .Some(move roots)
+    c
+}
+
+pub fn MoqClientConfig.with_alpn(move c: MoqClientConfig, move alpn: Vec<str>) -> MoqClientConfig {
+    c.alpn = alpn
+    c
+}
+
+pub fn MoqClientConfig.with_limits(move c: MoqClientConfig, limits: bquic.Limits) -> MoqClientConfig {
+    c.limits = limits
+    c
+}
+
+pub fn MoqClientConfig.into_bquic(move c: MoqClientConfig) -> bquic.io.ClientConfig {
+    let MoqClientConfig { alpn, roots, timeout, idle_timeout, limits } = c
+    bquic.io.ClientConfig { alpn, roots, timeout, idle_timeout, limits }
+}
+
+/// How to serve. It holds private keys, so it has to be used, by `ServerLink.listen` or `into_bquic`.
+pub struct MoqServerConfig {
+    /// One alone is used whatever name a client asks for. Of several, each needs its `names`.
+    pub identities: Vec<tls.ServerIdentity>
+    /// Most preferred first. Connections with one that `alpn_to_version` doesn't know are closed.
+    pub alpn: Vec<str> = [boq.ALPN_LITE_04]
+    /// How long nothing may arrive before a connection ends.
+    pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// What each client may send and open.
+    pub limits: bquic.Limits = DEFAULT_LIMITS
+    pub max_connections: u64 = 10_000
+}
+
+pub fn MoqServerConfig.new(move identity: tls.ServerIdentity) -> MoqServerConfig { MoqServerConfig { identities: [move identity] } }
+
+pub fn MoqServerConfig.with_alpn(move c: MoqServerConfig, move alpn: Vec<str>) -> MoqServerConfig {
+    c.alpn = alpn
+    c
+}
+
+pub fn MoqServerConfig.with_limits(move c: MoqServerConfig, limits: bquic.Limits) -> MoqServerConfig {
+    c.limits = limits
+    c
+}
+
+pub fn MoqServerConfig.into_bquic(move c: MoqServerConfig) -> bquic.ServerConfig {
+    let MoqServerConfig { identities, alpn, idle_timeout, limits, max_connections } = c
+    bquic.ServerConfig { identities, alpn, idle_timeout, limits, max_connections }
+}
+
+/// The protocol that an ALPN name stands for. `.None` if it isn't supported.
+pub fn alpn_to_version(alpn: str) -> Option<boq.Version> { if alpn == boq.ALPN_LITE_04 { .Some(.Lite04) } else { .None } }
+
+/// The certificates in `pem`, to trust.
+pub fn trust_store_from_pem(pem: [u8]) -> tls.TrustStore fails { ConfigError } {
+    let store = tls.TrustStore.from_pem(pem) catch { error => fail .Roots(error) }
+    if store.len() == 0 { fail .NoRoots }
+    store
+}
+
+pub fn load_trust_store(pem_path: str) -> tls.TrustStore needs { std.sys.Fs } fails { ConfigError } { trust_store_from_pem(read_file(pem_path)?)? }
+
+/// A certificate chain, the server's own first, and its private key.
+pub fn server_identity_from_pem(cert: [u8], key: [u8]) -> tls.ServerIdentity fails { ConfigError } {
+    tls.ServerIdentity.from_pem(cert, key, []) catch { error => fail .Identity(error) }
+}
+
+pub fn load_server_identity(cert_path: str, key_path: str) -> tls.ServerIdentity needs { std.sys.Fs } fails { ConfigError } {
+    let cert = read_file(cert_path)?
+    let key = read_file(key_path)?
+    defer std.mem.volatile_zero(mut key)
+    server_identity_from_pem(cert, key)?
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ConfigError } {
+    std.sys.Fs.read(path) catch { error => fail .Read(error) }
+}

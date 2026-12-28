@@ -1,0 +1,213 @@
+/// All connections of a server as one `boq.Link`.
+namespace boq.io
+
+/// Something that happened on a server. Connections and streams are named by their numbers, for `boq.Link`.
+@derive(Eq, Show)
+pub enum ServerEvent {
+    /// A client connected, with a protocol that is supported.
+    Connected { conn: u64, version: boq.Version }
+    /// The client opened a stream.
+    Opened { conn: u64, id: u64, dir: boq.Dir }
+    /// As in `ClientEvent`.
+    Readable { conn: u64, id: u64 }
+    Writable { conn: u64, id: u64 }
+    /// `open` failed with `StreamLimit`, and now the client allows another stream.
+    StreamsAvailable { conn: u64, dir: boq.Dir }
+    /// Someone called `wake` on a waker.
+    Wake
+    /// The connection ended, and this is the last of it. What had arrived can be read until the next call of
+    /// `next_within`. Call `cleanup_conn` after that.
+    Closed { conn: u64, cause: bquic.CloseCause }
+}
+
+priv struct ServerConn {
+    priv id: bquic.ConnId
+    priv version: boq.Version
+    priv streams: Map<u64, bquic.io.Stream>
+    /// Whether `disconnect` was called.
+    priv is_closing: bool = false
+    /// Whether `Closed` was handed out.
+    priv is_closed: bool = false
+}
+
+/// A socket that clients connect to, and their connections. It belongs to the task that made it. Get rid of it with
+/// `close`.
+pub linear struct ServerLink {
+    priv server: bquic.io.Server
+    priv conns: Map<u64, ServerConn>
+    priv numbers: Map<bquic.ConnId, u64>
+    /// Numbers start at 1, since 0 is a client's only connection, and are never used again.
+    priv next_conn: u64 = 1
+    /// Queued by `disconnect`, until `flush`.
+    priv closing: Vec<(bquic.ConnId, Closing)> = []
+}
+
+/// Starts serving clients at `address`. With port 0 the system picks one, which `local_address` tells.
+pub fn ServerLink.listen(address: std.sys.SocketAddr, move config: MoqServerConfig) -> ServerLink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, bquic.io.Native }
+    fails { bquic.io.Error } {
+    let server = bquic.io.listen(address, config.into_bquic())?
+    ServerLink { server, conns: Map.new(), numbers: Map.new() }
+}
+
+pub fn ServerLink.local_address(l: ServerLink) -> std.sys.SocketAddr { l.server.local_address() }
+
+/// Waits for the next event, and sends and receives meanwhile. It fails with `Timeout` once `limit` has passed. With
+/// no time at all it still looks at what has arrived. `.None` means that `shutdown` was called and all has been said.
+///
+/// A client that agreed on a protocol which isn't supported is disconnected, and never heard of.
+pub fn ServerLink.next_within(mut l: ServerLink, limit: std.time.Duration) -> Option<ServerEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native }
+    fails { bquic.io.Error } {
+    let until = time_limit(limit)
+    l.flush()
+    loop {
+        let .Some(e) = l.server.next_within(time_left(until))? else { return .None }
+        if server_event(mut l, e) is .Some(e) { return .Some(e) }
+        // A client may have been turned away.
+        l.flush()
+    }
+}
+
+/// `.None` for what the engine needn't know, such as anything about connections and streams that are gone.
+priv fn server_event(mut l: ServerLink, e: bquic.io.ServerEvent) -> Option<ServerEvent> {
+    match e {
+        .Connected(id) => connected(mut l, id)
+        .Opened(s) => {
+            let conn = conn_of(l, s)?
+            l.conns.modify(conn) { mut c => c.streams.insert(s.id(), s) }
+            .Some(.Opened { conn, id: s.id(), dir: to_dir(s.dir()) })
+        }
+        .Readable(s) => {
+            let conn = conn_of(l, s)?
+            if (try server_stream(l, conn, s.id())) is .Ok(_) { return .Some(.Readable { conn, id: s.id() }) }
+            // Forgotten. `bquic` keeps a stream until someone has heard how it ended.
+            l.server.stop(s, stream_code(.Cancelled))
+            .None
+        }
+        .Writable(s) => {
+            let conn = conn_of(l, s)?
+            if (try server_stream(l, conn, s.id())) is .Ok(_) { return .Some(.Writable { conn, id: s.id() }) }
+            // After `finish` this only means that the client stopped reading, so nothing is lost by it.
+            l.server.reset(s, stream_code(.Cancelled))
+            .None
+        }
+        .StreamsAvailable { connection, dir } => .Some(.StreamsAvailable { conn: l.numbers.get_cloned(connection)?, dir: to_dir(dir) })
+        .MessagesReadable(_) | .MessagesWritable(_) => .None
+        .Wake => .Some(.Wake)
+        .Closed { connection, cause } => {
+            let conn = l.numbers.get_cloned(connection)?
+            l.conns.modify(conn) { mut c => c.is_closed = true }
+            .Some(.Closed { conn, cause: cause.clone() })
+        }
+    }
+}
+
+/// Gives a connection its number, or turns it away.
+priv fn connected(mut l: ServerLink, id: bquic.ConnId) -> Option<ServerEvent> {
+    let alpn = l.server.alpn(id)?
+    let .Some(version) = alpn_to_version(alpn) else {
+        l.closing.push((id, Closing { code: session_code(.Version), reason: "unsupported protocol" }))
+        return .None
+    }
+    let conn = l.next_conn
+    l.next_conn += 1
+    l.numbers.insert(id, conn)
+    l.conns.insert(conn, ServerConn { id, version, streams: Map.new() })
+    .Some(.Connected { conn, version })
+}
+
+priv fn conn_of(l: ServerLink, s: bquic.io.Stream) -> Option<u64> { l.numbers.get_cloned(s.connection()?) }
+
+/// Sends the ends of connections that `disconnect` queued. `next_within`, `shutdown` and `close` do that first.
+pub fn ServerLink.flush(mut l: ServerLink) needs { std.sys.Net, std.sys.Clock } {
+    if l.closing.is_empty() { return }
+    for (id, end) in std.mem.replace(mut l.closing, []) { l.server.disconnect(id, end.code, end.reason) }
+}
+
+/// A handle for other tasks to interrupt `next_within`, which then returns `Wake`. It must be released.
+pub fn ServerLink.waker(mut l: ServerLink) -> bquic.io.Waker fails { bquic.io.Error } { l.server.waker()? }
+
+/// The protocol that was agreed with a client. `.None` if the connection is unknown.
+pub fn ServerLink.version(l: ServerLink, conn: u64) -> Option<boq.Version> {
+    let c = l.conns.get_view(conn)?
+    .Some(c.version)
+}
+
+/// Forgets a connection and all its streams. Call it for each `Closed`, once what had arrived is read. A connection
+/// that is still open is disconnected with code 0, and there are no more events of it.
+pub fn ServerLink.cleanup_conn(mut l: ServerLink, conn: u64) {
+    if l.conns.get_view(conn) is .Some(c) && !c.is_closed { l.disconnect(conn, .None, "") }
+    if l.conns.remove(conn) is .Some(c) { let _ = l.numbers.remove(c.id) }
+}
+
+/// How many connections are known: those that connected and weren't cleaned up.
+pub fn ServerLink.conn_count(l: ServerLink) -> u64 { l.conns.len() }
+
+/// How many streams of a connection are known: those that were opened by either side and not forgotten.
+pub fn ServerLink.stream_count(l: ServerLink, conn: u64) -> u64 { if l.conns.get_view(conn) is .Some(c) { c.streams.len() } else { 0 } }
+
+/// Refuses new clients, waits until the others have acknowledged everything that was written, and closes their
+/// connections with code 0. After this `next_within` returns what events are left, and then `.None`. `close` must
+/// still follow.
+pub fn ServerLink.shutdown(mut l: ServerLink, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    l.flush()
+    l.server.shutdown(limit)?
+}
+
+/// Frees the server. Open connections are closed first, but nothing waits for what wasn't delivered: that is what
+/// `shutdown` is for.
+pub fn ServerLink.close(move l: ServerLink) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    l.flush()
+    let ServerLink { server, .. } = l
+    server.close()
+}
+
+priv fn server_stream(l: ServerLink, conn: u64, id: u64) -> bquic.io.Stream fails { boq.LinkError } {
+    let .Some(c) = l.conns.get_view(conn) else { fail .Unknown }
+    c.streams.get_cloned(id) ?? fail .Unknown
+}
+
+priv fn is_closing(l: ServerLink, conn: u64) -> bool { l.conns.get_view(conn) is .Some(c) && c.is_closing }
+
+/// The same for what can't go on after `disconnect`.
+priv fn open_server_stream(l: ServerLink, conn: u64, id: u64) -> bquic.io.Stream fails { boq.LinkError } {
+    let s = server_stream(l, conn, id)?
+    if is_closing(l, conn) { fail .Closed }
+    s
+}
+
+impl boq.Link for ServerLink {
+    fn open(mut l: Self, conn: u64, dir: boq.Dir) -> u64 fails { boq.LinkError } {
+        let .Some(c) = l.conns.get_view(conn) else { fail .Unknown }
+        if c.is_closing { fail .Closed }
+        let connection = c.id
+        let s = l.server.open(connection, from_dir(dir)) catch { error => fail link_error(error) }
+        l.conns.modify(conn) { mut c => c.streams.insert(s.id(), s) }
+        s.id()
+    }
+    fn read(mut l: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> boq.Got fails { boq.LinkError } {
+        let s = server_stream(l, conn, id)?
+        let r = l.server.read(s, mut out, max) catch { error => fail link_error(error) }
+        got(r, max, is_closing(l, conn))?
+    }
+    fn write(mut l: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { boq.LinkError } {
+        let s = open_server_stream(l, conn, id)?
+        l.server.write(s, data) catch { error => fail link_error(error) }
+    }
+    fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { boq.LinkError } {
+        let s = open_server_stream(l, conn, id)?
+        l.server.writable(s) catch { error => fail link_error(error) }
+    }
+    fn finish(mut l: Self, conn: u64, id: u64) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.finish(s) } }
+    fn reset(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.reset(s, stream_code(code)) } }
+    fn stop(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.stop(s, stream_code(code)) } }
+    fn abandon(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.abandon(s, stream_code(code)) } }
+    fn forget(mut l: Self, conn: u64, id: u64) { let _ = l.conns.modify(conn) { mut c => { let _ = c.streams.remove(id) } } }
+    fn disconnect(mut l: Self, conn: u64, code: boq.SessionCode, reason: str) {
+        let .Some(c) = l.conns.get_view(conn) else { return }
+        if c.is_closing || c.is_closed { return }
+        l.closing.push((c.id, Closing { code: session_code(code), reason: reason.clone() }))
+        let _ = l.conns.modify(conn) { mut c => c.is_closing = true }
+    }
+}

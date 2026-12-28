@@ -1,0 +1,58 @@
+/// What needs no network. The rest is tested in `boq.io.loopback`.
+namespace boq.io
+
+priv const CA_KEY: [u8; 32] = [1; 32]
+priv const LEAF_KEY: [u8; 32] = [2; 32]
+priv const NAME: str = "localhost"
+
+/// PEM of a new authority, and of a certificate from it for `localhost`, with its key. Nobody else trusts it.
+priv struct TestPem {
+    priv roots: Vec<u8>
+    priv cert: Vec<u8>
+    priv key: Vec<u8>
+}
+
+priv fn new_pem() -> TestPem needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall()
+    let day: i64 = 86_400_000_000_000
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now.ns - day }, not_after: std.time.Timestamp { ns: now.ns + day } }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "boq test root", key: CA_KEY, serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256(NAME, validity, ca, CA_KEY, LEAF_KEY, [2; 16])?
+    TestPem { roots: tls.cert_pem(ca), cert: tls.cert_pem(leaf), key: tls.p256_pkcs8_pem(LEAF_KEY)? }
+}
+
+test "certificates and keys are read from files, and bad ones are refused" {
+    provide { std.sys.Host } {
+        let pem = new_pem()?
+        let dir = std.r#test.TempDir.with_prefix("boq")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        std.sys.Fs.write("$path/roots", pem.roots)?
+        std.sys.Fs.write("$path/cert", pem.cert)?
+        std.sys.Fs.write("$path/key", pem.key)?
+        assert load_trust_store("$path/roots")?.len() == 1
+        let identity = load_server_identity("$path/cert", "$path/key")?
+        assert identity.chain.len() == 1
+        identity.wipe()
+        assert (try load_trust_store("$path/none")) is .Err(.Read(_))
+        assert (try trust_store_from_pem("nothing")) is .Err(.NoRoots)
+    }
+}
+
+test "only moq-lite-04 is supported" {
+    assert alpn_to_version("moq-lite-04") == .Some(.Lite04)
+    assert alpn_to_version("moql") == .None
+    assert MoqClientConfig {}.into_bquic().alpn == ["moq-lite-04"]
+}
+
+test "errors and codes are translated" {
+    assert link_error(.StreamLimit) == .StreamLimit
+    assert link_error(.StreamReset(5)) == .StreamReset(5)
+    assert link_error(.StreamStopped(6)) == .StreamStopped(6)
+    assert link_error(.Closed(.IdleTimeout)) == .Closed
+    assert link_error(.Gone) == .Closed
+    assert link_error(.Timeout) == .Io
+    assert close_code(.Local) == .None
+    assert stream_code(.Other { code: std.u64.MAX }) == 0
+    assert session_code(.Other { code: std.u64.MAX }) == 1
+}

@@ -1,0 +1,184 @@
+/// A client's connection as a `boq.Link`.
+namespace boq.io
+
+/// Why there is no connection.
+@derive(Eq, Show)
+pub enum ConnectError {
+    Transport { error: bquic.io.Error }
+    /// The server picked a protocol that `alpn_to_version` doesn't know.
+    UnsupportedAlpn { alpn: str }
+}
+
+/// Something that happened on a client. Streams are named by their IDs, for `boq.Link` with `conn` 0.
+@derive(Eq, Show)
+pub enum ClientEvent {
+    /// The server opened a stream.
+    Opened { id: u64, dir: boq.Dir }
+    /// More can be read, or the stream ended or was reset, which `read` says.
+    Readable { id: u64 }
+    /// There is room again, or the server stopped reading, which `writable` says.
+    Writable { id: u64 }
+    /// `open` failed with `StreamLimit`, and now the server allows another stream.
+    StreamsAvailable { dir: boq.Dir }
+    /// Someone called `wake` on a waker.
+    Wake
+    /// The connection ended. This is the last event. What had arrived can still be read.
+    Closed { cause: bquic.CloseCause }
+}
+
+/// A connection to a server. It belongs to the task that made it. Get rid of it with `close`.
+pub linear struct ClientLink {
+    priv client: bquic.io.Client
+    priv version: boq.Version
+    priv streams: Map<u64, bquic.io.Stream>
+    /// Queued by `disconnect`, until `flush`.
+    priv closing: Option<Closing> = .None
+}
+
+/// Connects to `address`, such as `example.com:4443`. See `bquic.io.connect`.
+pub fn ClientLink.connect(address: str, move config: MoqClientConfig) -> ClientLink
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { ConnectError } {
+    let client = bquic.io.connect(address, config.into_bquic()) catch { error => fail .Transport(error) }
+    new_client_link(move client)?
+}
+
+/// Connects to a known address. The server's certificate must be for `name`, a host name or an IP address.
+pub fn ClientLink.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig) -> ClientLink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { ConnectError } {
+    let client = bquic.io.connect_addr(address, name, config.into_bquic()) catch { error => fail .Transport(error) }
+    new_client_link(move client)?
+}
+
+priv fn new_client_link(move client: bquic.io.Client) -> ClientLink needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnectError } {
+    let alpn = client.alpn()
+    let .Some(version) = alpn_to_version(alpn) else {
+        client.disconnect(session_code(.Version), "unsupported protocol")
+        client.close()
+        fail .UnsupportedAlpn(alpn)
+    }
+    ClientLink { client, version, streams: Map.new() }
+}
+
+/// Waits for the next event, and sends and receives meanwhile. It fails with `Timeout` once `limit` has passed. With
+/// no time at all it still looks at what has arrived. `.None` means that the connection has ended and `Closed` was
+/// handed out.
+pub fn ClientLink.next_within(mut l: ClientLink, limit: std.time.Duration) -> Option<ClientEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native }
+    fails { bquic.io.Error } {
+    let until = time_limit(limit)
+    l.flush()
+    loop {
+        let .Some(e) = l.client.next_within(time_left(until))? else { return .None }
+        if client_event(mut l, e) is .Some(e) { return .Some(e) }
+    }
+}
+
+/// `.None` for what the engine needn't know.
+priv fn client_event(mut l: ClientLink, e: bquic.io.Event) -> Option<ClientEvent> {
+    match e {
+        .Opened(s) => .Some(.Opened { id: l.register_stream(s), dir: to_dir(s.dir()) })
+        .Readable(s) => {
+            if l.streams.contains(s.id()) { return .Some(.Readable(s.id())) }
+            // Forgotten. `bquic` keeps a stream until someone has heard how it ended.
+            l.client.stop(s, stream_code(.Cancelled))
+            .None
+        }
+        .Writable(s) => {
+            if l.streams.contains(s.id()) { return .Some(.Writable(s.id())) }
+            // After `finish` this only means that the server stopped reading, so nothing is lost by it.
+            l.client.reset(s, stream_code(.Cancelled))
+            .None
+        }
+        .StreamsAvailable(dir) => .Some(.StreamsAvailable(to_dir(dir)))
+        .MessagesReadable | .MessagesWritable => .None
+        .Wake => .Some(.Wake)
+        .Closed(cause) => .Some(.Closed(cause.clone()))
+    }
+}
+
+/// Sends the end of the connection if `disconnect` queued it. `next_within`, `shutdown` and `close` do that first.
+pub fn ClientLink.flush(mut l: ClientLink) needs { std.sys.Net, std.sys.Clock } {
+    if std.mem.replace(mut l.closing, .None) is .Some(end) { l.client.disconnect(end.code, end.reason) }
+}
+
+/// A handle for other tasks to interrupt `next_within`, which then returns `Wake`. It must be released.
+pub fn ClientLink.waker(mut l: ClientLink) -> bquic.io.Waker fails { bquic.io.Error } { l.client.waker()? }
+
+/// Has the server acknowledge something, which puts off the idle timeout on both sides.
+pub fn ClientLink.ping(mut l: ClientLink) { l.client.ping() }
+
+/// The protocol that was agreed.
+pub fn ClientLink.alpn(l: ClientLink) -> str { l.client.alpn() }
+
+pub fn ClientLink.version(l: ClientLink) -> boq.Version { l.version }
+
+/// Makes a stream of this client's known by its ID, which it returns. `open` and `Opened` have done that already.
+pub fn ClientLink.register_stream(mut l: ClientLink, s: bquic.io.Stream) -> u64 {
+    l.streams.insert(s.id(), s)
+    s.id()
+}
+
+/// How many streams are known: those that were opened by either side and not forgotten.
+pub fn ClientLink.stream_count(l: ClientLink) -> u64 { l.streams.len() }
+
+/// Waits until the server has acknowledged everything that was written, and then closes the connection with code 0.
+/// If `disconnect` was called, that is sent instead, at once. `close` must still follow.
+pub fn ClientLink.shutdown(mut l: ClientLink, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    if l.closing is .Some(_) {
+        l.flush()
+        return
+    }
+    l.client.shutdown(limit)?
+}
+
+/// Frees the client. An open connection is closed first, but nothing waits for what wasn't delivered: that is what
+/// `shutdown` is for.
+pub fn ClientLink.close(move l: ClientLink) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    l.flush()
+    let ClientLink { client, .. } = l
+    client.close()
+}
+
+priv fn client_stream(l: ClientLink, conn: u64, id: u64) -> bquic.io.Stream fails { boq.LinkError } {
+    if conn != 0 { fail .Unknown }
+    l.streams.get_cloned(id) ?? fail .Unknown
+}
+
+/// The same for what can't go on after `disconnect`.
+priv fn open_client_stream(l: ClientLink, conn: u64, id: u64) -> bquic.io.Stream fails { boq.LinkError } {
+    let s = client_stream(l, conn, id)?
+    if l.closing is .Some(_) { fail .Closed }
+    s
+}
+
+impl boq.Link for ClientLink {
+    fn open(mut l: Self, conn: u64, dir: boq.Dir) -> u64 fails { boq.LinkError } {
+        if conn != 0 { fail .Unknown }
+        if l.closing is .Some(_) { fail .Closed }
+        let s = l.client.open(from_dir(dir)) catch { error => fail link_error(error) }
+        l.register_stream(s)
+    }
+    fn read(mut l: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> boq.Got fails { boq.LinkError } {
+        let s = client_stream(l, conn, id)?
+        let r = l.client.read(s, mut out, max) catch { error => fail link_error(error) }
+        got(r, max, l.closing is .Some(_))?
+    }
+    fn write(mut l: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { boq.LinkError } {
+        let s = open_client_stream(l, conn, id)?
+        l.client.write(s, data) catch { error => fail link_error(error) }
+    }
+    fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { boq.LinkError } {
+        let s = open_client_stream(l, conn, id)?
+        l.client.writable(s) catch { error => fail link_error(error) }
+    }
+    fn finish(mut l: Self, conn: u64, id: u64) { if (try client_stream(l, conn, id)) is .Ok(s) { l.client.finish(s) } }
+    fn reset(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try client_stream(l, conn, id)) is .Ok(s) { l.client.reset(s, stream_code(code)) } }
+    fn stop(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try client_stream(l, conn, id)) is .Ok(s) { l.client.stop(s, stream_code(code)) } }
+    fn abandon(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try client_stream(l, conn, id)) is .Ok(s) { l.client.abandon(s, stream_code(code)) } }
+    fn forget(mut l: Self, conn: u64, id: u64) { if conn == 0 { let _ = l.streams.remove(id) } }
+    fn disconnect(mut l: Self, conn: u64, code: boq.SessionCode, reason: str) {
+        if conn == 0 && l.closing is .None { l.closing = .Some(Closing { code: session_code(code), reason: reason.clone() }) }
+    }
+}
