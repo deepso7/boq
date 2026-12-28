@@ -1,0 +1,117 @@
+namespace boq
+
+pub const MAX_VARINT: u64 = 0x3fff_ffff_ffff_ffff
+pub const ALPN_LITE_04: str = "moq-lite-04"
+/// Legacy negotiation name. The MVP offers only ALPN_LITE_04.
+pub const ALPN_LITE: str = "moql"
+
+@derive(Copy, Eq, Show)
+pub enum Version { Lite04 }
+
+@derive(Copy, Eq, Show)
+pub struct InvalidCode { pub code: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum SessionCode {
+    None
+    Internal
+    Unauthorized
+    ProtocolViolation
+    TooManyRequests
+    Version
+    Other { code: u64 }
+}
+
+pub fn SessionCode.from_u64(code: u64) -> SessionCode fails { InvalidCode } {
+    if code > MAX_VARINT { fail InvalidCode { code } }
+    match code {
+        0 => .None,
+        1 => .Internal,
+        2 => .Unauthorized,
+        3 => .ProtocolViolation,
+        7 => .TooManyRequests,
+        0x15 => .Version,
+        _ => .Other { code },
+    }
+}
+
+pub fn SessionCode.to_u64(value: SessionCode) -> u64 fails { InvalidCode } {
+    match value {
+        .None => 0,
+        .Internal => 1,
+        .Unauthorized => 2,
+        .ProtocolViolation => 3,
+        .TooManyRequests => 7,
+        .Version => 0x15,
+        .Other { code } => {
+            if code > MAX_VARINT { fail InvalidCode { code } }
+            code
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamCode {
+    Internal
+    Cancelled
+    SessionClosed
+    GoingAway
+    TooFarBehind
+    NotSupported
+    NotFound
+    Old
+    Unroutable
+    WrongSize
+    FrameTooLarge
+    Other { code: u64 }
+}
+
+pub fn StreamCode.from_u64(code: u64) -> StreamCode fails { InvalidCode } {
+    if code > MAX_VARINT { fail InvalidCode { code } }
+    match code {
+        0 => .Internal,
+        1 => .Cancelled,
+        3 => .SessionClosed,
+        4 => .GoingAway,
+        5 => .TooFarBehind,
+        0x30 => .NotSupported,
+        0x33 => .NotFound,
+        0x34 => .Old,
+        0x36 => .Unroutable,
+        0x37 => .WrongSize,
+        0x38 => .FrameTooLarge,
+        _ => .Other { code },
+    }
+}
+
+pub fn StreamCode.to_u64(value: StreamCode) -> u64 fails { InvalidCode } {
+    match value {
+        .Internal => 0,
+        .Cancelled => 1,
+        .SessionClosed => 3,
+        .GoingAway => 4,
+        .TooFarBehind => 5,
+        .NotSupported => 0x30,
+        .NotFound => 0x33,
+        .Old => 0x34,
+        .Unroutable => 0x36,
+        .WrongSize => 0x37,
+        .FrameTooLarge => 0x38,
+        .Other { code } => {
+            if code > MAX_VARINT { fail InvalidCode { code } }
+            code
+        },
+    }
+}
+
+/// Per-session ceilings. Check lengths before allocating and charge buffered
+/// payloads across all streams against the same byte budget.
+@derive(Copy, Eq, Show)
+pub struct ResourceLimits {
+    pub max_control_bytes: u64 = 65536
+    pub max_frame_bytes: u64 = 1048576
+    pub max_buffered_bytes: u64 = 8388608
+    pub max_streams: u64 = 128
+    pub max_subscriptions: u64 = 64
+    pub max_announcements: u64 = 1024
+}

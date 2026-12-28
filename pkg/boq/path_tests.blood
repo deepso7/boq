@@ -1,0 +1,79 @@
+namespace boq
+
+test "root prefixes every path and is a two-sided join identity" {
+    let root = Path.empty()
+    assert root == Path.parse("")?
+    assert root.as_str().is_empty()
+    assert root.strip_prefix(root) == .Some(root.clone())
+    let path = Path.parse("live/東京")?
+    assert path.has_prefix(root)
+    assert !root.has_prefix(path)
+    assert path.strip_prefix(root) == .Some(path.clone())
+    assert path.strip_prefix(path) == .Some(root.clone())
+    assert root.join(path)? == path
+    assert path.join(root)? == path
+    assert root.join(root)? == root
+}
+
+test "prefixes match whole segments and stripping reverses joining" {
+    let path = Path.parse("音/foobar/live")?
+    for text in ["音/fo", "音/foo", "音/foobar/live/x", "foobar", "音/x"] {
+        let wrong = Path.parse(text)?
+        assert !path.has_prefix(wrong)
+        assert path.strip_prefix(wrong) is .None
+    }
+    let prefix = Path.parse("音")?
+    let .Some(rest) = path.strip_prefix(prefix) else { fail NotFound {} }
+    assert rest.as_str() == "foobar/live"
+    assert prefix.join(rest)? == path
+}
+
+test "wire paths reject empty segments and invalid escapes without normalization" {
+    for text in ["/", "/a", "a/", "a//b", "a///b", r"a\//b", r"a\/"] {
+        assert (try Path.parse(text)) == .Err(.EmptySegment)
+    }
+    for text in [r"a\b", "\\", "a\\"] {
+        assert (try Path.parse(text)) == .Err(.InvalidEscape)
+    }
+    let path = Path.parse(r"a\/b/c")?
+    assert !path.has_prefix(Path.parse("a")?)
+    assert path.strip_prefix(Path.parse(r"a\/b")?) == .Some(Path.parse("c")?)
+    assert Path.parse(r"a\\/b")?.has_prefix(Path.parse(r"a\\")?)
+}
+
+test "UTF-8 is checked before constructing a path and equality preserves spelling" {
+    let bad: Vec<u8> = [0xc0, 0xaf]
+    assert (try Path.from_bytes(bad)) == .Err(.InvalidUtf8)
+    let bytes = std.bytes.of_str("音/é")
+    let path = Path.from_bytes(bytes)?
+    let keys: Set<Path> = Set.new()
+    assert keys.insert(path.clone())
+    assert keys.contains(Path.parse("音/é")?)
+    assert !keys.contains(Path.parse("音/e")?)
+    assert path.as_str() == "音/é"
+}
+
+test "the wire limit counts UTF-8 bytes including join separators" {
+    let text = ""
+    for _ in 0..2047 { text.push("é") }
+    let base = Path.parse(text)?
+    let full = base.join(Path.parse("a")?)?
+    assert full.as_str().len() == 4096
+    text.push("é")
+    assert Path.parse(text)?.as_str() == text
+    text.push("a")
+    assert (try Path.parse(text)) == .Err(.TooLong)
+    assert (try Path.from_bytes(std.bytes.of_str(text))) == .Err(.TooLong)
+    assert (try base.join(Path.parse("é")?)) == .Err(.TooLong)
+}
+
+test "32 wire parts fit and another separator exceeds the limit" {
+    let text = "a"
+    for _ in 0..31 { text.push("/a") }
+    let full = Path.parse(text)?
+    assert full.join(Path.empty())? == full
+    assert (try full.join(Path.parse("a")?)) == .Err(.TooDeep)
+    assert (try Path.parse("$text/a")) == .Err(.TooDeep)
+    text.push(r"\/b")
+    assert (try Path.parse(text)) == .Err(.TooDeep)
+}

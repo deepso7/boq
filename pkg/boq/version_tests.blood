@@ -1,0 +1,44 @@
+namespace boq
+
+test "SessionCode preserves known and unknown wire values within the QUIC range" {
+    let table: Vec<(u64, SessionCode)> = [
+        (0, .None),
+        (1, .Internal),
+        (2, .Unauthorized),
+        (3, .ProtocolViolation),
+        (7, .TooManyRequests),
+        (0x15, .Version),
+        (MAX_VARINT, .Other { code: MAX_VARINT }),
+    ]
+    for (wire, value) in table {
+        assert SessionCode.from_u64(wire)? == value
+        assert value.to_u64()? == wire
+    }
+    let bad: SessionCode = .Other { code: MAX_VARINT + 1 }
+    assert (try bad.to_u64()).is_err()
+    assert (try SessionCode.from_u64(MAX_VARINT + 1)).is_err()
+}
+
+test "StreamCode preserves known and unknown wire values within the QUIC range" {
+    let table: Vec<(u64, StreamCode)> = [
+        (0, .Internal),
+        (1, .Cancelled),
+        (3, .SessionClosed),
+        (4, .GoingAway),
+        (5, .TooFarBehind),
+        (0x30, .NotSupported),
+        (0x33, .NotFound),
+        (0x34, .Old),
+        (0x36, .Unroutable),
+        (0x37, .WrongSize),
+        (0x38, .FrameTooLarge),
+        (MAX_VARINT, .Other { code: MAX_VARINT }),
+    ]
+    for (wire, value) in table {
+        assert StreamCode.from_u64(wire)? == value
+        assert value.to_u64()? == wire
+    }
+    let bad: StreamCode = .Other { code: MAX_VARINT + 1 }
+    assert (try bad.to_u64()).is_err()
+    assert (try StreamCode.from_u64(MAX_VARINT + 1)).is_err()
+}

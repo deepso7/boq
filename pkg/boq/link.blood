@@ -1,0 +1,34 @@
+namespace boq
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Bidi, Uni }
+
+@derive(Copy, Eq, Show)
+pub struct Got {
+    pub len: u64
+    pub fin: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkError {
+    StreamLimit
+    StreamReset { code: u64 }
+    StreamStopped { code: u64 }
+    Closed
+    Unknown
+    Io
+}
+
+/// One connection. Reads append at most max bytes. Zero progress without
+/// FIN means wait for readiness. Writes accept a prefix of data.
+/// The adapter queues disconnect until the driver can perform network I/O.
+pub trait Link {
+    fn open(mut l: Self, dir: Dir) -> u64 fails { LinkError }
+    fn read(mut l: Self, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError }
+    fn write(mut l: Self, id: u64, data: [u8]) -> u64 fails { LinkError }
+    fn finish(mut l: Self, id: u64)
+    fn reset(mut l: Self, id: u64, code: StreamCode)
+    fn stop(mut l: Self, id: u64, code: StreamCode)
+    fn abandon(mut l: Self, id: u64, code: StreamCode)
+    fn disconnect(mut l: Self, code: SessionCode, reason: str)
+}

@@ -1,0 +1,24 @@
+diff -ru -x .blood base/pkg/bquic/io/socket.blood 0.0.26/pkg/bquic/io/socket.blood
+--- base/pkg/bquic/io/socket.blood	2026-12-27 22:11:33
++++ 0.0.26/pkg/bquic/io/socket.blood	2026-12-29 00:50:35
+@@ -134,6 +134,7 @@
+ /// counts as sent, and lost on its way: the usual timers then deal with it. Any other error is about our
+ /// own socket, which is no use any more.
+ priv fn may_pass(kind: std.sys.IoKind) -> bool {
++    if kind is .NotPermitted { return true }
+     match kind {
+         // A firewall's answer.
+         .Denied | .TimedOut => true
+diff -ru -x .blood base/pkg/bquic/tls/message.blood 0.0.26/pkg/bquic/tls/message.blood
+--- base/pkg/bquic/tls/message.blood	2026-12-27 22:11:33
++++ 0.0.26/pkg/bquic/tls/message.blood	2026-12-29 00:49:13
+@@ -376,7 +376,8 @@
+     if left(session_id) != 0 || compression != 0 { fail broken(.IllegalParameter) }
+     let .Some(suite) = tls.CipherSuite.from_code(suite_code) else { fail broken(.IllegalParameter) }
+     // We offer one, which is number 0 (RFC 8446 section 4.2.11).
+-    if ticket is .Some(chosen) {
++    if ticket is .Some(found) {
++        let chosen = found
+         let index = take_u16(mut chosen, msg)?
+         finish(chosen)?
+         if index != 0 { fail broken(.IllegalParameter) }

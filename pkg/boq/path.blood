@@ -1,0 +1,80 @@
+namespace boq
+
+priv const MAX_PATH_BYTES: u64 = 4096
+priv const MAX_PATH_PARTS: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    TooLong
+    TooDeep
+    EmptySegment
+    InvalidEscape
+    InvalidUtf8
+}
+
+/// A canonical MoQ wire path. Blood strings are already valid UTF-8.
+@derive(Eq, Hash)
+pub struct Path {
+    priv text: str
+}
+
+pub fn Path.empty() -> Path { Path { text: "" } }
+
+pub fn Path.as_str(p: Path) -> view str { p.text }
+
+pub fn Path.from_bytes(data: [u8]) -> Path fails { PathError } {
+    if data.len() > MAX_PATH_BYTES { fail .TooLong }
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    validate_path(text)?
+    Path { text: move text }
+}
+
+pub fn Path.parse(text: str) -> Path fails { PathError } {
+    validate_path(text)?
+    Path { text: text.clone() }
+}
+
+priv fn validate_path(text: str) fails { PathError } {
+    if text.len() > MAX_PATH_BYTES { fail .TooLong }
+    if text.is_empty() { return }
+    if text.starts_with("/") || text.ends_with("/") || text.contains("//") { fail .EmptySegment }
+    // moq-net counts even escaped slashes toward the wire depth limit.
+    let parts: u64 = 1
+    let escaped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '/' {
+            parts += 1
+            if parts > MAX_PATH_PARTS { fail .TooDeep }
+        }
+        if escaped {
+            if b != '/' && b != '\\' { fail .InvalidEscape }
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        }
+    }
+    if escaped { fail .InvalidEscape }
+}
+
+pub fn Path.has_prefix(p: Path, prefix: Path) -> bool {
+    let n = prefix.text.len()
+    // A valid prefix cannot end in an unpaired escape.
+    n == 0 || (p.text.starts_with(prefix.text) && (n == p.text.len() || p.text.byte(n) == '/'))
+}
+
+pub fn Path.strip_prefix(p: Path, prefix: Path) -> Option<Path> {
+    if !p.has_prefix(prefix) { return .None }
+    if prefix.text.is_empty() { return .Some(p.clone()) }
+    if p == prefix { return .Some(Path.empty()) }
+    .Some(Path { text: p.text[prefix.text.len() + 1..p.text.len()].clone() })
+}
+
+pub fn Path.join(p: Path, other: Path) -> Path fails { PathError } {
+    if p.text.is_empty() { return other.clone() }
+    if other.text.is_empty() { return p.clone() }
+    if p.text.len() + 1 + other.text.len() > MAX_PATH_BYTES { fail .TooLong }
+    let text = "${p.text}/${other.text}"
+    validate_path(text)?
+    Path { text: move text }
+}

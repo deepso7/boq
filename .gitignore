@@ -1,2 +1,7 @@
 .repos/
 .DS_Store
+.deps/
+target/
+build/
+*.pem
+/boq

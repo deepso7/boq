@@ -1,0 +1,31 @@
+namespace boq
+
+priv linear struct DummyLink { priv next: u64 }
+
+impl Link for DummyLink {
+    fn open(mut l: Self, dir: Dir) -> u64 fails { LinkError } {
+        l.next += 4
+        l.next - 4
+    }
+    fn read(mut l: Self, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError } {
+        Got { len: 0, fin: false }
+    }
+    fn write(mut l: Self, id: u64, data: [u8]) -> u64 fails { LinkError } { data.len() }
+    fn finish(mut l: Self, id: u64) {}
+    fn reset(mut l: Self, id: u64, code: StreamCode) {}
+    fn stop(mut l: Self, id: u64, code: StreamCode) {}
+    fn abandon(mut l: Self, id: u64, code: StreamCode) {}
+    fn disconnect(mut l: Self, code: SessionCode, reason: str) {}
+}
+
+priv fn open_bidi<L: Link + ?Discard>(mut l: L) -> u64 fails { LinkError } {
+    l.open(.Bidi)?
+}
+
+test "a generic link can borrow a linear transport" {
+    let link = DummyLink { next: 0 }
+    let result = try open_bidi(mut link)
+    let DummyLink { next } = move link
+    assert result == .Ok(0)
+    assert next == 4
+}
