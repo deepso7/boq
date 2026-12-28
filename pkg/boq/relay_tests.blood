@@ -7,7 +7,7 @@ priv const RELAY: NodeConfig = NodeConfig { role: .Relay, hop_id: 77 }
 /// A relay with a publisher, on connection 0, and subscribers from node 2 on,
 /// each on the connection before its number. Returns the publisher's track.
 priv fn sim_relay(relay: NodeConfig, subscribers: u64) -> (Sim, TrackId) fails { PathError, OriginError, NotFound } {
-    let configs: Vec<NodeConfig> = [relay]
+    let configs: Vec<NodeConfig> = [relay.clone()]
     for _ in 0..subscribers + 1 { configs.push(NodeConfig {}) }
     let s = sim_new(configs)
     for i in 0..subscribers + 1 { let _ = sim_connect(mut s, i + 1, 0) }
@@ -293,6 +293,8 @@ test "relay passes on that the publisher refused" {
     s.link.abandon(up, sim_streams(s, up, 1, .Bidi)[1], .NotFound)
     sim_run(mut s)?
     assert s.logs[1] == [.SubCancelled { conn: down, sub_id: sub, code: 0x33 }]
+    let .Some(b) = s.nodes[0].origin().find_broadcast(Path.parse("b")?) else { fail NotFound {} }
+    assert s.nodes[0].origin().find_track(b, "video").is_none()
 }
 
 test "relay falls back to another publisher of the same broadcast" {
@@ -374,4 +376,71 @@ test "relay delivers whole frames under random loss of capacity" (seed: u64) {
     sim_run(mut s)?
     for node in 2..5 { assert sim_frames(s, node, 0).contains("41:last") }
     assert s.nodes[1].is_drained() && s.nodes[0].is_drained()
+}
+
+test "relay reclaims four cancelled peer tracks at a four track cap" {
+    let limits = OriginLimits { max_tracks_per_broadcast: 4 }
+    let (s, track) = sim_relay(NodeConfig { origin_limits: limits, ..RELAY }, 1)?
+    let path = Path.parse("live/a")?
+    for i in 0..4 {
+        let _ = s.nodes[2].subscribe(1, path, "junk$i", 0, 0, .None, .None)?
+    }
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].recvs.len() == 4
+    for i in 0..4 { s.nodes[2].unsubscribe(1, i) }
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].recvs.is_empty()
+    let id = sim_join(mut s, 2, VIDEO)?
+    let _ = sim_group(mut s, 1, track, 1, ["real"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 2, id) == ["1:real"]
+}
+
+test "relay waits for a new upstream response for both simultaneous joiners" {
+    let (s, track) = sim_relay(RELAY, 2)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    let _ = sim_group(mut s, 1, track, 1, ["old"])?
+    sim_run(mut s)?
+    s.nodes[2].unsubscribe(1, 0)
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 1, track, 2, ["new"])?
+    let first = sim_subscribe(mut s, 2, 1, "live/a", VIDEO)?
+    let second = sim_subscribe(mut s, 3, 2, "live/a", VIDEO)?
+    sim_run(mut s)?
+    assert sim_frames(s, 2, first) == ["2:new"]
+    assert sim_frames(s, 3, second) == ["2:new"]
+}
+
+test "relay preserves live demand in either join order with a future start" {
+    for live in [2u64, 3] {
+        let (s, track) = sim_relay(RELAY, 2)?
+        for node in 2..4 {
+            let opts = if node == live { VIDEO } else { SubscribeUpdate { start: .Some(1000), ..VIDEO } }
+            let _ = sim_join(mut s, node, opts)?
+        }
+        assert s.nodes[1].sessions[0].serves[0].opts.start.is_none()
+        let _ = sim_group(mut s, 1, track, 5, ["now"])?
+        sim_run(mut s)?
+        assert sim_frames(s, live, 0) == ["5:now"]
+        assert sim_frames(s, 5 - live, 0).is_empty()
+    }
+}
+
+test "relay forwards the key of a rejected group even before upstream OK" {
+    let limits = OriginLimits { max_groups_per_track: 1 }
+    let s = sim_new([NodeConfig { origin_limits: limits, ..RELAY }, NodeConfig {}])
+    let up = sim_connect(mut s, 9, 0)
+    let down = sim_connect(mut s, 1, 0)
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("a")?, hops: [] }, .Lite04)?
+    sim_add(mut s, 9, up, sim_streams(s, up, 1, .Bidi)[0], out, false)?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 1, down, "a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 9, up, .Uni, wire_group(0, 7, ["old"])?, true)?
+    let _ = sim_say(mut s, 9, up, .Uni, wire_group(0, 8, ["new"])?, true)?
+    sim_run(mut s)?
+    assert s.logs[1].contains(.SubscribeDrop { conn: down, sub_id: sub, start: 7, end: 7, code: 0x34 })
+    assert sim_frames(s, 1, sub) == ["8:new"]
 }

@@ -139,6 +139,8 @@ priv struct Recv {
     broadcast: BroadcastId
     track: TrackId
     state: RecvState = .Active
+    /// This request received an OK or a group header.
+    confirmed: bool = false
     /// The options last sent.
     opts: SubscribeUpdate
 }
@@ -262,21 +264,31 @@ priv fn sess_drop_bidi(mut s: Session, i: u64, code: StreamCode) {
         s.acts.push(.Abandon { stream, code })
         s.acts.push(.Forget(stream))
     }
-    let _ = try s.bidis.remove(i)
+    let removed = try s.bidis.remove(i)
+    assert removed.is_ok()
 }
 
 /// Forgets a bidirectional stream once both directions have ended.
 priv fn sess_settle_bidi(mut s: Session, i: u64) {
     if !s.bidis[i].tx_done || !s.bidis[i].rx_done { return }
     if s.bidis[i].stream is .Some(stream) { s.acts.push(.Forget(stream)) }
-    let _ = try s.bidis.remove(i)
+    let removed = try s.bidis.remove(i)
+    assert removed.is_ok()
+}
+
+// Eviction can invalidate a writer before its next sweep.
+priv fn sess_unpin(mut o: Origin, group: GroupId) {
+    if o.group(group).is_none() { return }
+    let result = try o.unpin_group(group)
+    assert result.is_ok()
 }
 
 /// Gives up a writer: the group is stale, or the peer doesn't want it.
 priv fn sess_drop_writer(mut s: Session, mut o: Origin, vi: u64, wi: u64, code: StreamCode) {
     let stream = s.serves[vi].writers[wi].stream
-    let _ = try o.unpin_group(s.serves[vi].writers[wi].item.group)
-    let _ = try s.serves[vi].writers.swap_remove(wi)
+    sess_unpin(mut o, s.serves[vi].writers[wi].item.group)
+    let removed = try s.serves[vi].writers.swap_remove(wi)
+    assert removed.is_ok()
     s.acts.push(.Reset { stream, code })
     s.acts.push(.Forget(stream))
 }
@@ -291,8 +303,12 @@ priv fn sess_drop_serve(mut s: Session, mut o: Origin, vi: u64, ended: bool) -> 
         s.acts.push(.Forget(stream))
     }
     let track = s.serves[vi].track
-    if s.serves[vi].counted { let _ = try o.unsubscribe(track) }
-    let _ = try s.serves.remove(vi)
+    if s.serves[vi].counted && o.track(track).is_some() {
+        let result = try o.unsubscribe(track)
+        assert result.is_ok()
+    }
+    let removed = try s.serves.remove(vi)
+    assert removed.is_ok()
     track
 }
 
@@ -312,7 +328,8 @@ priv fn sess_expiry(item: Item, limit: Option<u64>) -> Option<u64> {
 }
 
 priv fn sess_stale(item: Item, limit: Option<u64>, o: Origin, now: u64) -> bool {
-    if o.group(item.group).is_none() { return true }
+    let .Some(g) = o.group(item.group) else { return true }
+    if g.state == .Aborted { return true }
     if sess_expiry(item, limit) is .Some(at) { at <= now } else { false }
 }
 
@@ -355,7 +372,8 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, cap: u64, now: u64) 
             // Does nothing if the peer has it all.
             s.acts.push(.Reset { stream: f.stream, code: .Old })
             s.acts.push(.Forget(f.stream))
-            let _ = try s.serves[vi].finished.remove(fi)
+            let removed = try s.serves[vi].finished.remove(fi)
+            assert removed.is_ok()
         } else {
             fi += 1
         }

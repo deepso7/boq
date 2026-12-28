@@ -180,7 +180,7 @@ test "origin fans out one payload to 1 10 and 100 readers without allocation" {
 }
 
 test "origin enforces frame group and empty frame limits before allocation" {
-    let o = Origin.new(OriginLimits { max_frame_bytes: 3, max_group_bytes: 4, max_frames_per_group: 2 }, [0; 32])
+    let o = Origin.new(OriginLimits { max_frame_bytes: 3, max_group_bytes: 52, max_frames_per_group: 2 }, [0; 32])
     let t = origin_track(mut o)?
     let g = o.begin_group(t, 1, origin_time(0))?
     assert (try o.begin_frame(g, std.u64.MAX)) == .Err(.FrameTooLarge)
@@ -218,7 +218,7 @@ test "origin forces eviction at track cap and invalidates pinned readers" {
 }
 
 test "origin global pressure evicts unpinned history then pinned history across tracks" {
-    let o = Origin.new(OriginLimits { max_total_bytes: 6 }, [0; 32])
+    let o = Origin.new(OriginLimits { max_total_bytes: 78 }, [0; 32])
     let t = origin_track(mut o)?
     let .Some(b) = o.find_broadcast(Path.empty()) else { fail NotFound {} }
     let audio = o.ensure_track(b, "audio")?
@@ -227,7 +227,7 @@ test "origin global pressure evicts unpinned history then pinned history across 
     let old = filled_group(mut o, t, 2)?
     let latest = filled_group(mut o, t, 3)?
     let g = o.begin_group(audio, 4, origin_time(4))?
-    assert (try o.begin_frame(g, 5)) == .Err(.BudgetExceeded)
+    assert (try o.begin_frame(g, 29)) == .Err(.BudgetExceeded)
     assert o.take_evicted().is_empty() && o.total_bytes() == 6
     let _ = o.begin_frame(g, 2)?
     assert o.take_evicted() == [old]
@@ -245,7 +245,7 @@ test "origin global pressure evicts unpinned history then pinned history across 
 }
 
 test "origin reservations cannot overcommit and abort releases the unfinished remainder" {
-    let o = Origin.new(OriginLimits { max_total_bytes: 4 }, [0; 32])
+    let o = Origin.new(OriginLimits { max_total_bytes: 52 }, [0; 32])
     let t = origin_track(mut o)?
     let .Some(b) = o.find_broadcast(Path.empty()) else { fail NotFound {} }
     let audio = o.ensure_track(b, "audio")?
@@ -253,7 +253,7 @@ test "origin reservations cannot overcommit and abort releases the unfinished re
     let other = o.begin_group(audio, 1, origin_time(0))?
     let _ = o.begin_frame(g, 4)?
     o.append_frame_bytes(g, [1])?
-    assert (try o.begin_frame(other, 1)) == .Err(.BudgetExceeded)
+    assert (try o.begin_frame(other, 5)) == .Err(.BudgetExceeded)
     o.abort_group(g)?
     let .Some(aborted) = o.group(g) else { fail NotFound {} }
     assert aborted.state == .Aborted && aborted.frames[0].received == 1
@@ -265,7 +265,7 @@ test "origin reservations cannot overcommit and abort releases the unfinished re
 }
 
 test "owner cleanup preserves relocated broadcasts tracks and partially received groups" {
-    let o = Origin.new(OriginLimits { max_total_bytes: 8 }, [2; 32])
+    let o = Origin.new(OriginLimits { max_total_bytes: 104 }, [2; 32])
     let a = o.announce(Path.parse("one")?, .Some(7), [])?
     let b = o.announce(Path.parse("two")?, .Some(7), [])?
     let c = o.announce(Path.parse("three")?, .Some(8), [])?
@@ -305,4 +305,34 @@ test "zero history and single group caps never index an empty track" {
     assert o.latest_group(t) == .Some(latest)
     assert o.total_bytes() == 2
     assert_accounting(o)
+}
+
+test "aborted latest group yields its remaining charge under pressure" {
+    let o = Origin.new(OriginLimits { max_total_bytes: 34 }, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 1, origin_time(0))?
+    let _ = o.begin_frame(g, 10)?
+    o.append_frame_bytes(g, [1])?
+    o.abort_group(g)?
+    assert o.charged == 25
+    let b = o.announce(Path.parse("next")?, .None, [])?
+    let other = o.ensure_track(b, "video")?
+    let _ = filled_group(mut o, other, 1)?
+    assert o.take_evicted() == [g]
+    assert o.total_bytes() == 2 && o.charged == 26
+    let .Some(info) = o.track(t) else { fail NotFound {} }
+    assert info.latest_key.is_none()
+}
+
+test "empty frames consume group and global budgets without increasing payload" {
+    let o = Origin.new(OriginLimits { max_group_bytes: 48, max_total_bytes: 48 }, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 1, origin_time(0))?
+    for i in 0..2 { assert o.begin_frame(g, 0)? == i }
+    assert (try o.begin_frame(g, 0)) == .Err(.GroupTooLarge)
+    let b = o.announce(Path.parse("next")?, .None, [])?
+    let other = o.ensure_track(b, "video")?
+    let second = o.begin_group(other, 1, origin_time(0))?
+    assert (try o.begin_frame(second, 0)) == .Err(.BudgetExceeded)
+    assert o.total_bytes() == 0 && o.charged == 48
 }

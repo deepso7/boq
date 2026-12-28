@@ -106,6 +106,7 @@ pub struct Track {
     pub subscriber_count: u64 = 0
     pub latest_key: Option<u64> = .None
     pub ended: bool = false
+    priv app_owned: bool = false
     priv groups: Vec<GroupEntry>
 }
 
@@ -128,6 +129,9 @@ pub struct Group {
     pub bytes: std.bytes.Bytes
     priv charged: u64 = 0
 }
+
+// Three u64 fields per retained FrameSpan, even for empty frames.
+priv const FRAME_COST: u64 = 24
 
 pub struct Origin {
     priv limits: OriginLimits
@@ -155,6 +159,7 @@ pub fn Origin.new(limits: OriginLimits, seed: [u8; 32]) -> Origin {
     }
 }
 
+/// Received payload only. Budgets also include frame metadata and reserved payload.
 pub fn Origin.total_bytes(o: Origin) -> u64 { o.received }
 
 pub fn Origin.broadcast(o: Origin, id: BroadcastId) -> Option<view Broadcast> {
@@ -218,6 +223,24 @@ pub fn Origin.find_track(o: Origin, broadcast: BroadcastId, name: str) -> Option
 
 /// Publishing and subscribing rendezvous on the same named track.
 pub fn Origin.ensure_track(mut o: Origin, broadcast: BroadcastId, name: str) -> TrackId fails { OriginError } {
+    let id = origin_demand_track(mut o, broadcast, name)?
+    let i = o.tracks.resolve(id.slot, id.gen)?
+    o.tracks.data[i].app_owned = true
+    id
+}
+
+// Only demand created by a peer can disappear when the last subscriber leaves.
+priv fn origin_prune_track(mut o: Origin, id: TrackId) {
+    let .Ok(i) = try o.tracks.resolve(id.slot, id.gen) else { return }
+    if o.tracks.data[i].app_owned || o.tracks.data[i].subscriber_count != 0 || !o.tracks.data[i].groups.is_empty() { return }
+    let b = o.tracks.data[i].broadcast
+    let .Ok(bi) = try o.broadcasts.resolve(b.slot, b.gen) else { return }
+    let _ = o.broadcasts.data[bi].tracks.remove(o.tracks.data[i].name)
+    let erased = try o.tracks.erase(i)
+    assert erased.is_ok()
+}
+
+priv fn origin_demand_track(mut o: Origin, broadcast: BroadcastId, name: str) -> TrackId fails { OriginError } {
     let i = o.broadcasts.resolve(broadcast.slot, broadcast.gen)?
     if o.find_track(broadcast, name) is .Some(id) { return id }
     if o.broadcasts.data[i].tracks.len() >= o.limits.max_tracks_per_broadcast { fail .TooManyTracks }
@@ -283,6 +306,10 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
     let track = o.groups.data[i].track
     let t = o.tracks.resolve(track.slot, track.gen)?
     o.tracks.data[t].groups.retain { entry => entry.id != id }
+    if o.tracks.data[t].latest_key == .Some(o.groups.data[i].key) {
+        let count = o.tracks.data[t].groups.len()
+        o.tracks.data[t].latest_key = if count == 0 { .None } else { .Some(o.tracks.data[t].groups[count - 1].key) }
+    }
     o.received -= o.groups.data[i].bytes.len()
     o.charged -= o.groups.data[i].charged
     o.groups.erase(i)?
@@ -355,7 +382,7 @@ priv struct Victim {
 }
 
 // Preflight the whole reservation before dropping any history. Always protect
-// each latest group and the receiving group, prefer unpinned history, then age.
+// each usable latest group and the receiving group, prefer unpinned history, then age.
 priv fn Origin.make_room(mut o: Origin, keep: GroupId, size: u64) fails { OriginError } {
     let free = o.limits.max_total_bytes - o.charged
     if size <= free { return }
@@ -364,8 +391,9 @@ priv fn Origin.make_room(mut o: Origin, keep: GroupId, size: u64) fails { Origin
     let available = free
     for track in o.tracks.data {
         for entry in track.groups {
-            if track.latest_key == .Some(entry.key) || entry.id == keep { continue }
+            if entry.id == keep { continue }
             let .Some(g) = o.group(entry.id) else { fail .Stale }
+            if g.state != .Aborted && track.latest_key == .Some(entry.key) { continue }
             if g.charged == 0 { continue }
             available += g.charged
             candidates.push(Victim {
@@ -403,13 +431,15 @@ pub fn Origin.begin_frame(mut o: Origin, id: GroupId, declared_size: u64) -> u64
     if index >= o.limits.max_frames_per_group { fail .TooManyFrames }
     if declared_size > o.limits.max_frame_bytes { fail .FrameTooLarge }
     let start = g.bytes.len()
-    if declared_size > o.limits.max_group_bytes - start { fail .GroupTooLarge }
-    o.make_room(id, declared_size)?
+    let free = o.limits.max_group_bytes - g.charged
+    if free < FRAME_COST || declared_size > free - FRAME_COST { fail .GroupTooLarge }
+    let cost = declared_size + FRAME_COST
+    o.make_room(id, cost)?
     // Eviction can relocate the dense record.
     let i = o.groups.resolve(id.slot, id.gen)?
     o.groups.data[i].frames.push(FrameSpan { start, declared_size, received: 0 })
-    o.groups.data[i].charged += declared_size
-    o.charged += declared_size
+    o.groups.data[i].charged += cost
+    o.charged += cost
     index
 }
 
@@ -435,10 +465,30 @@ pub fn Origin.finish_group(mut o: Origin, id: GroupId) fails { OriginError } {
 pub fn Origin.abort_group(mut o: Origin, id: GroupId) fails { OriginError } {
     let i = o.groups.resolve(id.slot, id.gen)?
     if o.groups.data[i].state != .Receiving { fail .ClosedGroup }
-    let received = o.groups.data[i].bytes.len()
+    origin_release_frame(mut o, id)
+    o.groups.data[i].state = .Aborted
+}
+
+// A cancelled stream may replay its prefix later. Keep only the bytes and spans.
+priv fn origin_release_frame(mut o: Origin, id: GroupId) {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return }
+    if o.groups.data[i].state != .Receiving || !o.groups.data[i].pending() { return }
+    let received = o.groups.data[i].bytes.len() + FRAME_COST * o.groups.data[i].frames.len()
     o.charged -= o.groups.data[i].charged - received
     o.groups.data[i].charged = received
-    o.groups.data[i].state = .Aborted
+}
+
+// Reacquire the missing tail once, even when several streams replay it.
+priv fn origin_resume_frame(mut o: Origin, id: GroupId) fails { OriginError } {
+    let .Some(g) = o.group(id) else { fail .Stale }
+    if !g.pending() { return }
+    let f = g.frames[g.frames.len() - 1]
+    let missing = f.start + f.declared_size + FRAME_COST * g.frames.len() - g.charged
+    if missing == 0 { return }
+    o.make_room(id, missing)?
+    let i = o.groups.resolve(id.slot, id.gen)?
+    o.groups.data[i].charged += missing
+    o.charged += missing
 }
 
 pub fn Origin.pin_group(mut o: Origin, id: GroupId) fails { OriginError } {

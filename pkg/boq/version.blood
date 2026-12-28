@@ -109,7 +109,7 @@ pub fn StreamCode.to_u64(value: StreamCode) -> u64 fails { InvalidCode } {
 @derive(Copy, Eq, Show)
 pub struct ResourceLimits {
     pub max_control_bytes: u64 = 65536
-    pub max_frame_bytes: u64 = 1048576
+    pub max_frame_bytes: u64 = 16777216
     pub max_buffered_bytes: u64 = 8388608
     pub max_streams: u64 = 128
     pub max_subscriptions: u64 = 64

@@ -509,3 +509,81 @@ test "session survives whatever a peer sends" (seed: u64) {
         }
     }
 }
+
+test "last cancellation releases the unreceived tail and replay reserves it again" {
+    let s = sim_new([NodeConfig { origin_limits: OriginLimits { max_total_bytes: 59 } }])
+    let conn = sim_connect(mut s, 0, 9)
+    let first = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    let second = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    // Keep this broadcast cached across both cancellations.
+    let _ = s.nodes[0].subscribe(conn, Path.parse("a")?, "audio", 0, 0, .None, .None)?
+    let other = sim_subscribe(mut s, 0, conn, "b", VIDEO)?
+    sim_run(mut s)?
+    for sub in [first, second] {
+        let part = wire_group(sub, 1, ["0123456789"])?
+        part.truncate(part.len() - 9)
+        let _ = sim_say(mut s, 9, conn, .Uni, part, false)?
+    }
+    sim_run(mut s)?
+    s.nodes[0].unsubscribe(conn, first)
+    assert s.nodes[0].origin().charged == 34
+    s.nodes[0].unsubscribe(conn, second)
+    assert s.nodes[0].origin().charged == 25 && s.nodes[0].origin().total_bytes() == 1
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(other, 2, ["abcdefghij"])?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, other) == ["2:abcdefghij"]
+    assert s.nodes[0].origin().charged == 59
+    s.nodes[0].unsubscribe(conn, other)
+    let replay = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(replay, 1, ["0123456789"])?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, replay) == ["1:0123456789"]
+    assert s.nodes[0].origin().charged == 34
+}
+
+test "publisher reclaims 63 peer names and keeps application tracks" {
+    let s = sim_pair()
+    let path = Path.parse("a")?
+    let b = s.nodes[0].publish_broadcast(path)?
+    let video = s.nodes[0].ensure_track(b, "video")?
+    for i in 0..63 {
+        let sub = s.nodes[1].subscribe(0, path, "junk$i", 0, 0, .None, .None)?
+        sim_run(mut s)?
+        s.nodes[1].unsubscribe(0, sub)
+        sim_run(mut s)?
+    }
+    let audio = s.nodes[0].ensure_track(b, "audio")?
+    assert audio != video && s.nodes[0].origin().find_track(b, "video") == .Some(video)
+}
+
+test "too old incoming group reports its decoded key without a group handle" {
+    let s = sim_new([NodeConfig { origin_limits: OriginLimits { max_groups_per_track: 1 } }])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 7, ["old"])?, true)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 8, ["new"])?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, sub) == ["8:new"]
+    assert s.logs[0].contains(.SubscribeDrop { conn, sub_id: sub, start: 7, end: 7, code: 0x34 })
+}
+
+test "publisher abort resets a blocked writer and discards queued work" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    s.link.conns[0].window = 8
+    let g = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "more than eight")?
+    sim_run(mut s)?
+    let queued = s.nodes[0].begin_group(track, 2, sim_time(s))?
+    s.nodes[0].abort_group(g)?
+    s.nodes[0].abort_group(queued)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert s.nodes[0].is_drained()
+    let .Some(info) = s.nodes[0].origin().group(g) else { fail NotFound {} }
+    assert info.readers == 0 && info.state == .Aborted
+    assert (try s.nodes[0].finish_group(g)) == .Err(.ClosedGroup)
+}
