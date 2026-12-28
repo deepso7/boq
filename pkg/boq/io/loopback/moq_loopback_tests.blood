@@ -1,0 +1,338 @@
+/// A real relay in the test task. Its clients share another task, which can
+/// deliberately stop polling one of them while continuing to drive the others.
+namespace boq.io.loopback
+
+@derive(Copy, Eq)
+priv enum Scenario { Sparse, Fanout, Credit, Slow, Disconnect, Cancel }
+
+priv struct Network {
+    priv at: std.sys.SocketAddr
+    priv pem: TestPem
+    priv limits: bquic.Limits
+    priv until: u64
+    priv path: boq.Path
+}
+
+priv fn deadline(n: Network) needs { std.sys.Clock } fails { Failed } {
+    if std.sys.Clock.now() >= n.until { fail Failed { why: "MoQ loopback deadline" } }
+}
+
+priv fn peer(n: Network, slow: bool) -> boq.io.Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let config = client_config(n.pem)?.with_limits(n.limits)
+    if slow { config.limits.stream_window = 8192 }
+    boq.io.Client.connect_addr(n.at, NAME, move config, boq.io.ClientOptions {}) catch { e => fail Failed { why: "$e" } }
+}
+
+/// Poll both sockets until the receiving side has something to report.
+priv fn events(n: Network, mut source: boq.io.Client, mut sink: boq.io.Client) -> Vec<boq.NodeEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    loop {
+        deadline(n)?
+        if !source.is_closed() { assert source.step(std.time.nanos(0))? }
+        assert sink.step(std.time.nanos(100_000))?
+        let batch = sink.take_events()
+        if !batch.is_empty() { return batch }
+    }
+}
+
+priv fn watch(n: Network, mut source: boq.io.Client, mut sink: boq.io.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error, boq.NodeError } {
+    let _ = sink.watch_announcements(boq.Path.empty())?
+    let batch = events(n, mut source, mut sink)?
+    assert batch == [.Announced { conn: 0, path: n.path.clone(), active: true, hops: [77] }]
+}
+
+priv fn request(n: Network, mut sink: boq.io.Client, age: u64) -> u64 fails { boq.NodeError } {
+    sink.subscribe(n.path, "seconds", 1, age, .None, .None)?
+}
+
+priv fn ready(n: Network, mut source: boq.io.Client, mut sink: boq.io.Client, age: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error, boq.NodeError } {
+    let id = request(n, mut sink, age)?
+    let batch = events(n, mut source, mut sink)?
+    assert batch == [.SubscribeOk { conn: 0, sub_id: id, priority: 1, max_age_ms: age, start: .None, end: .None }]
+    id
+}
+
+priv fn payload(key: u64, large: bool) -> Vec<u8> {
+    if large { return [(i * 7 + key).to_u8() for i in 0..196_608u64] }
+    std.bytes.of_str("seconds: $key")
+}
+
+priv fn publish(mut source: boq.io.Client, track: boq.TrackId, key: u64, large: bool)
+    needs { std.sys.Clock } fails { boq.OriginError } {
+    let group = source.begin_group(track, key)?
+    assert source.publish_frame(group, payload(key, large))? == 0
+    assert source.publish_frame(group, [0, 255, 1])? == 1
+    source.finish_group(group)?
+}
+
+/// Verify both frames before another turn can evict the group. A late join's
+/// SubscribeOk and group can arrive in either order on independent streams.
+priv fn receive(n: Network, mut source: boq.io.Client, mut sink: boq.io.Client, sub: u64, key: u64, large: bool, joining: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    let ok = !joining
+    let group: Option<boq.GroupId> = .None
+    let frames: u64 = 0
+    let ended = false
+    while !ok || !ended {
+        for event in events(n, mut source, mut sink)? {
+            match event {
+                .SubscribeOk { sub_id, .. } => {
+                    assert !ok && sub_id == sub
+                    ok = true
+                }
+                .GroupStarted { sub_id, group_id, key: got, .. } => {
+                    assert group.is_none() && sub_id == sub && got == key
+                    group = .Some(group_id)
+                }
+                .FrameReceived { sub_id, group_id, frame_idx, size, .. } => {
+                    assert sub_id == sub && group == .Some(group_id) && frame_idx == frames && frames < 2
+                    let expected: Vec<u8> = if frames == 0 { payload(key, large) } else { [0, 255, 1] }
+                    assert size == expected.len()
+                    let bytes = sink.origin().frame_slice(group_id, frame_idx, 0, size) ?? fail Failed { why: "missing frame" }
+                    assert bytes.eq(expected)
+                    frames += 1
+                }
+                .GroupEnded { sub_id, group_id, .. } => {
+                    assert !ended && frames == 2 && sub_id == sub && group == .Some(group_id)
+                    ended = true
+                }
+                _ => fail Failed { why: "unexpected group event for $key" }
+            }
+        }
+    }
+}
+
+priv fn fanout(n: Network, mut source: boq.io.Client, track: boq.TrackId, mut a: boq.io.Client, sub: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.OriginError, boq.NodeError } {
+    for key in [10u64, 20] {
+        publish(mut source, track, key, false)?
+        receive(n, mut source, mut a, sub, key, false, false)?
+    }
+    let b = peer(n, false)?
+    defer b.close()
+    let late = request(n, mut b, 60_000)?
+    receive(n, mut source, mut b, late, 20, false, true)?
+    publish(mut source, track, 30, false)?
+    receive(n, mut source, mut a, sub, 30, false, false)?
+    receive(n, mut source, mut b, late, 30, false, false)?
+}
+
+priv fn stalled(n: Network, mut source: boq.io.Client, track: boq.TrackId, mut fast: boq.io.Client, sub: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.OriginError, boq.NodeError } {
+    let slow = peer(n, true)?
+    defer slow.close()
+    let other = ready(n, mut source, mut slow, 0)?
+    publish(mut source, track, 1, true)?
+    let first = events(n, mut source, mut slow)?
+    assert first.len() == 1 && first[0] is .GroupStarted { key: 1, .. }
+    receive(n, mut source, mut fast, sub, 1, true, false)?
+    for key in 2..=6u64 {
+        publish(mut source, track, key, true)?
+        receive(n, mut source, mut fast, sub, key, true, false)?
+    }
+    let dropped = false
+    let latest: Option<boq.GroupId> = .None
+    let complete = false
+    while !dropped || !complete {
+        for e in events(n, mut source, mut slow)? {
+            match e {
+                .SubscribeDrop { sub_id, start, end, code, .. } => {
+                    assert sub_id == other && code == 0x34
+                    if start == 1 && end == 1 { dropped = true }
+                }
+                .GroupStarted { group_id, key: 6, .. } => { latest = .Some(group_id) }
+                .GroupEnded { group_id, .. } if latest == .Some(group_id) => {
+                    let bytes = slow.origin().frame_slice(group_id, 0, 0, std.u64.MAX) ?? fail Failed { why: "missing latest frame" }
+                    assert bytes.eq(payload(6, true))
+                    complete = true
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn exercise(n: Network, scenario: Scenario)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.OriginError, boq.NodeError } {
+    let source = peer(n, false)?
+    defer source.close()
+    let sink = peer(n, false)?
+    defer sink.close()
+    assert sink.version() == .Lite04
+    let broadcast = source.publish_broadcast(n.path)?
+    let track = source.ensure_track(broadcast, "seconds")?
+    watch(n, mut source, mut sink)?
+    let sub = ready(n, mut source, mut sink, 60_000)?
+    if scenario == .Fanout { return fanout(n, mut source, track, mut sink, sub)? }
+    if scenario == .Slow { return stalled(n, mut source, track, mut sink, sub)? }
+    let count: u64 = if scenario == .Credit { 256 } else if scenario == .Sparse { 3 } else { 1 }
+    let streams = sink.stream_count()
+    let sending = source.stream_count()
+    for i in 0..count {
+        let key = 1000 + i * 4000
+        publish(mut source, track, key, false)?
+        receive(n, mut source, mut sink, sub, key, false, false)?
+        assert sink.stream_count() == streams
+    }
+    if scenario == .Disconnect {
+        assert source.is_drained()
+        source.shutdown(std.time.seconds(2))?
+        loop {
+            for e in events(n, mut source, mut sink)? {
+                if e is .Announced { path, active: false, .. } {
+                    assert path == n.path
+                    return
+                }
+            }
+        }
+    }
+    if scenario == .Cancel {
+        assert source.origin().track(track) is .Some(t) && t.subscriber_count == 1
+        sink.unsubscribe(sub)
+        while source.origin().track(track) is .Some(t) && t.subscriber_count != 0 {
+            deadline(n)?
+            assert sink.step(std.time.nanos(0))?
+            assert source.step(std.time.nanos(100_000))?
+        }
+        assert source.origin().track(track) is .Some(t) && t.subscriber_count == 0
+        return
+    }
+    source.end_track(track)?
+    assert events(n, mut source, mut sink)? == [.TrackEnded { conn: 0, sub_id: sub }]
+    assert source.is_drained()
+    // Each side retains its announcement streams. The subscription and the
+    // publisher's short window of resettable group streams must be gone.
+    while source.stream_count() >= sending || sink.stream_count() >= streams {
+        deadline(n)?
+        assert source.step(std.time.nanos(100_000))?
+        assert sink.step(std.time.nanos(0))?
+    }
+    assert source.stream_count() + 1 == sending && sink.stream_count() + 1 == streams
+    source.unpublish_broadcast(broadcast)?
+    source.shutdown(std.time.seconds(2))?
+}
+
+priv fn check_network(scenario: Scenario)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.io.ConfigError, tls.CertWriteError, boq.PathError } {
+    let pem = new_pem()?
+    let limits = boq.io.DEFAULT_LIMITS
+    if scenario == .Credit { limits.uni_streams = 4 }
+    let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_limits(limits)
+    let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions { hop_id: 77 })?
+    defer relay.close()
+    let n = Network { at: relay.local_address(), pem, limits, until: std.sys.Clock.now() + 20_000_000_000, path: boq.Path.parse("demo/clock")? }
+    let waker = relay.waker()?
+    defer waker.release()
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    scope {
+        let clients = fork {
+            defer {
+                stop.notify_all()
+                waker.wake()
+            }
+            try { exercise(n, scenario)? } catch {
+                Failed { why } => fail Failed { why }
+                _ => fail Failed { why: "MoQ client operation failed" }
+            }
+        }
+        let served = true
+        let stored = false
+        while !stop.is_set() {
+            if std.sys.Clock.now() >= n.until || (try relay.step(std.time.seconds(1))) != .Ok(true) {
+                served = false
+                break
+            }
+            if relay.origin_bytes() > 0 { stored = true }
+            let _ = relay.take_events()
+        }
+        clients.join()?
+        assert served
+        if scenario == .Disconnect {
+            assert stored
+            assert relay.origin_bytes() == 0
+        }
+    }
+    relay.shutdown(std.time.seconds(2))?
+}
+
+test "MoQ: sparse groups, exact frames and track end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Sparse)? }
+}
+
+test "MoQ: late subscriber starts at the latest group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Fanout)? }
+}
+
+test "MoQ: 256 groups through four unidirectional streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Credit)? }
+}
+
+test "MoQ: stalled subscriber loses old groups while the fast one keeps up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Slow)? }
+}
+
+test "MoQ: publisher disconnect withdraws the broadcast and releases bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Disconnect)? }
+}
+
+test "MoQ: last subscriber cancels upstream demand" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Cancel)? }
+}
+
+/// Stay idle past the negotiated timeout, then have the relay close first.
+priv fn quiet_watcher(at: std.sys.SocketAddr, pem: TestPem, stop: std.sync.WaitFlag, waker: bquic.io.Waker)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    defer {
+        stop.notify_all()
+        waker.wake()
+    }
+    let config = client_config(pem)?
+    config.idle_timeout = std.time.nanos(500_000_000)
+    let options = boq.io.ClientOptions { keepalive: std.time.nanos(50_000_000) }
+    let c = boq.io.Client.connect_addr(at, NAME, move config, options) catch { e => fail Failed { why: "$e" } }
+    defer c.close()
+    let _ = c.watch_announcements(boq.Path.empty()) catch { e => fail Failed { why: "$e" } }
+    let until = std.sys.Clock.now() + 1_100_000_000
+    while std.sys.Clock.now() < until {
+        let open = c.step(std.time.seconds(2)) catch { e => fail Failed { why: "$e" } }
+        assert open
+    }
+    stop.notify_all()
+    waker.wake()
+    while !c.is_closed() {
+        if std.sys.Clock.now() > until + 3_000_000_000 { fail Failed { why: "relay did not close" } }
+        let _ = c.step(std.time.seconds(1)) catch { e => fail Failed { why: "$e" } }
+    }
+    assert c.take_events().is_empty()
+    assert (try c.step(std.time.nanos(0))) == .Ok(false)
+    assert c.take_events() == [.SessionClosed(0)]
+}
+
+test "MoQ: keepalive sustains a quiet watch until the relay wakes and closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+        let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions {})?
+        defer relay.close()
+        let at = relay.local_address()
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        let waker = relay.waker()?
+        defer waker.release()
+        scope {
+            let client = fork { quiet_watcher(at, pem, stop, waker)? }
+            let run = try relay.run_until(stop)
+            let shutdown = try relay.shutdown(std.time.seconds(2))
+            client.join()?
+            assert run == .Ok(()) && shutdown == .Ok(())
+        }
+    }
+}

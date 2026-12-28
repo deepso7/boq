@@ -66,6 +66,7 @@ pub fn ServerLink.next_within(mut l: ServerLink, limit: std.time.Duration) -> Op
         if server_event(mut l, e) is .Some(e) { return .Some(e) }
         // A client may have been turned away.
         l.flush()
+        if std.sys.Clock.now() >= until { fail .Timeout }
     }
 }
 

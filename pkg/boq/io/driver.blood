@@ -1,0 +1,266 @@
+/// One task owns a driver. Other tasks can interrupt its wait with a waker.
+namespace boq.io
+
+pub struct RelayOptions {
+    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay }
+    /// Overrides node.hop_id. If both are zero, listen picks a random identity.
+    pub hop_id: u64 = 0
+}
+
+pub struct ClientOptions {
+    pub node: boq.NodeConfig = boq.NodeConfig {}
+    /// Ping after this long without traffic. Zero disables pings.
+    pub keepalive: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+}
+
+pub linear struct Relay {
+    priv link: ServerLink
+    priv node: boq.Node
+    priv runnable: bool = false
+    priv stopped: bool = false
+}
+
+pub linear struct Client {
+    priv link: ClientLink
+    priv node: boq.Node
+    priv runnable: bool
+    priv keepalive: std.time.Duration
+    priv next_ping: std.time.Instant
+    priv closed: bool = false
+    priv pending_close: bool = false
+}
+
+priv fn instant() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+priv fn new_node(config: boq.NodeConfig, role: boq.NodeRole) -> boq.Node needs { std.sys.Random } fails { bquic.io.Error } {
+    let bytes = std.sys.Random.bytes(40) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    let settings = config
+    settings.role = role
+    if role == .Relay && (settings.hop_id & boq.MAX_VARINT) == 0 {
+        let id: u64 = 0
+        for i in 32..40 { id = (id << 8) | bytes[i].to_u64() }
+        settings.hop_id = std.num.max<u64>(1, id & boq.MAX_VARINT)
+    }
+    boq.Node.new(settings, seed)
+}
+
+priv fn poll_wait(node: boq.Node, runnable: bool, until: u64) -> std.time.Duration needs { std.sys.Clock } {
+    if runnable { return std.time.nanos(0) }
+    if node.next_deadline(instant()) is .Some(at) { return time_left(std.num.min(at.ns, until)) }
+    time_left(until)
+}
+
+/// The transport keeps buffered bytes only until the next poll. Bound the work
+/// even for a one-byte pump budget. on_closed also does a final unbudgeted read.
+priv fn drain_reads<L: boq.Link + ?Discard>(mut node: boq.Node, mut link: L, now: std.time.Instant) -> bool {
+    for _ in 0..1024 { if !node.pump(mut link, now) { return true } }
+    false
+}
+
+pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerConfig, options: RelayOptions) -> Relay
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
+    let config = options.node
+    if options.hop_id != 0 { config.hop_id = options.hop_id }
+    let link = ServerLink.listen(address, move server_config)?
+    errdefer link.close()
+    let node = new_node(config, .Relay)?
+    Relay { node, link }
+}
+
+pub fn Relay.local_address(r: Relay) -> std.sys.SocketAddr { r.link.local_address() }
+pub fn Relay.waker(mut r: Relay) -> bquic.io.Waker fails { bquic.io.Error } { r.link.waker()? }
+pub fn Relay.conn_count(r: Relay) -> u64 { r.link.conn_count() }
+pub fn Relay.origin_bytes(r: Relay) -> u64 { r.node.origin().total_bytes() }
+pub fn Relay.take_events(mut r: Relay) -> Vec<boq.NodeEvent> { r.node.take_events() }
+
+/// Runs one turn. False means that shutdown has left no more events.
+pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    if r.stopped { return false }
+    let until = time_limit(max_wait)
+    let more = r.node.pump(mut r.link, instant())
+    let wait = poll_wait(r.node, more || r.runnable, until)
+    let event = r.link.next_within(wait) catch {
+        bquic.io.Error.Timeout => .Some(.Wake)
+        e => fail e
+    }
+    let now = instant()
+    match event {
+        .None => { r.stopped = true }
+        .Some(.Connected { conn, version }) => r.node.on_connected(conn, version, now)
+        .Some(.Opened { conn, id, dir }) => r.node.on_opened(conn, id, dir, now)
+        .Some(.Readable { conn, id }) => r.node.on_readable(conn, id, now)
+        .Some(.Writable { conn, id }) => r.node.on_writable(conn, id, now)
+        .Some(.StreamsAvailable { conn, dir }) => r.node.on_streams_available(conn, dir, now)
+        .Some(.Closed { conn, .. }) => {
+            let _ = drain_reads(mut r.node, mut r.link, now)
+            r.node.on_closed(mut r.link, conn, now)
+            r.link.cleanup_conn(conn)
+        }
+        .Some(.Wake) => {}
+    }
+    r.runnable = r.node.pump(mut r.link, now)
+    !r.stopped
+}
+
+/// Set stop with notify_all, then wake the relay. This discards application
+/// events each turn. Use step instead to inspect them.
+pub fn Relay.run_until(mut r: Relay, stop: std.sync.WaitFlag)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    while !stop.is_set() && r.step(std.time.seconds(30))? { let _ = r.take_events() }
+}
+
+pub fn Relay.shutdown(mut r: Relay, limit: std.time.Duration)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    r.link.shutdown(limit)?
+}
+
+pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Relay { link, .. } = r
+    link.close()
+}
+
+pub fn Client.connect(address: str, move config: MoqClientConfig, options: ClientOptions) -> Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
+    let node = new_node(options.node, .Client) catch { e => fail .Transport(e) }
+    start_client(ClientLink.connect(address, move config)?, move node, options.keepalive)
+}
+
+pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig, options: ClientOptions) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
+    let node = new_node(options.node, .Client) catch { e => fail .Transport(e) }
+    start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive)
+}
+
+priv fn start_client(move link: ClientLink, move node: boq.Node, keepalive: std.time.Duration) -> Client needs { std.sys.Clock } {
+    let now = instant()
+    node.on_connected(0, link.version(), now)
+    let runnable = node.pump(mut link, now)
+    Client { link, node, runnable, keepalive, next_ping: std.time.Instant { ns: time_limit(keepalive) } }
+}
+
+pub fn Client.waker(mut c: Client) -> bquic.io.Waker fails { bquic.io.Error } { c.link.waker()? }
+pub fn Client.version(c: Client) -> boq.Version { c.link.version() }
+pub fn Client.is_closed(c: Client) -> bool { c.closed }
+pub fn Client.is_drained(c: Client) -> bool { c.node.is_drained() }
+pub fn Client.stream_count(c: Client) -> u64 { c.link.stream_count() }
+pub fn Client.take_events(mut c: Client) -> Vec<boq.NodeEvent> { c.node.take_events() }
+pub fn Client.origin(c: Client) -> view boq.Origin { c.node.origin() }
+
+priv fn finalize(mut c: Client) needs { std.sys.Clock } {
+    if c.pending_close {
+        c.node.on_closed(mut c.link, 0, instant())
+        c.pending_close = false
+    }
+}
+
+/// Run one turn, then take events even on false. On peer close the final frames
+/// stay readable until the next step (which emits SessionClosed) or close.
+pub fn Client.step(mut c: Client, max_wait: std.time.Duration) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    if c.closed {
+        finalize(mut c)
+        return false
+    }
+    // A tiny pump budget may take several turns to read the final frames.
+    // Never poll the transport again once it has reported Closed.
+    if c.pending_close {
+        c.closed = drain_reads(mut c.node, mut c.link, instant())
+        return !c.closed
+    }
+    let until = time_limit(max_wait)
+    let more = c.node.pump(mut c.link, instant())
+    if c.keepalive.ns > 0 { until = std.num.min(until, c.next_ping.ns) }
+    let wait = poll_wait(c.node, more || c.runnable, until)
+    let event = c.link.next_within(wait) catch {
+        bquic.io.Error.Timeout => .Some(.Wake)
+        e => fail e
+    }
+    let now = instant()
+    match event {
+        .None | .Some(.Closed(_)) => {
+            c.pending_close = true
+            c.closed = drain_reads(mut c.node, mut c.link, now)
+            return !c.closed
+        }
+        .Some(.Opened { id, dir }) => c.node.on_opened(0, id, dir, now)
+        .Some(.Readable(id)) => c.node.on_readable(0, id, now)
+        .Some(.Writable(id)) => c.node.on_writable(0, id, now)
+        .Some(.StreamsAvailable(dir)) => c.node.on_streams_available(0, dir, now)
+        .Some(.Wake) => {}
+    }
+    if c.keepalive.ns > 0 {
+        if !(event is .Some(.Wake)) {
+            c.next_ping.ns = time_limit(c.keepalive)
+        } else if now.ns >= c.next_ping.ns {
+            c.link.ping()
+            c.next_ping.ns = time_limit(c.keepalive)
+        }
+    }
+    c.runnable = c.node.pump(mut c.link, now)
+    true
+}
+
+/// Give the engine and transport a single shared budget to finish delivery.
+/// A timeout during engine drain leaves the client open for another attempt.
+pub fn Client.shutdown(mut c: Client, limit: std.time.Duration)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    if c.closed { return }
+    let until = time_limit(limit)
+    c.runnable = c.node.pump(mut c.link, instant())
+    while !c.is_drained() {
+        if std.sys.Clock.now() >= until { fail .Timeout }
+        if !c.step(time_left(until))? { fail .Gone }
+    }
+    c.closed = true
+    c.pending_close = true
+    c.link.shutdown(time_left(until))?
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    finalize(mut c)
+    let Client { link, .. } = c
+    link.close()
+}
+
+pub fn Client.publish_broadcast(mut c: Client, path: boq.Path) -> boq.BroadcastId fails { boq.OriginError } {
+    c.node.publish_broadcast(path)?
+}
+
+pub fn Client.unpublish_broadcast(mut c: Client, id: boq.BroadcastId) fails { boq.OriginError } {
+    c.node.unpublish_broadcast(id)?
+}
+
+pub fn Client.ensure_track(mut c: Client, broadcast: boq.BroadcastId, name: str) -> boq.TrackId fails { boq.OriginError } {
+    c.node.ensure_track(broadcast, name)?
+}
+
+pub fn Client.begin_group(mut c: Client, track: boq.TrackId, key: u64) -> boq.GroupId needs { std.sys.Clock } fails { boq.OriginError } {
+    c.node.begin_group(track, key, instant())?
+}
+
+pub fn Client.publish_frame(mut c: Client, group: boq.GroupId, payload: [u8]) -> u64 fails { boq.OriginError } {
+    c.node.publish_frame(group, payload)?
+}
+
+pub fn Client.finish_group(mut c: Client, group: boq.GroupId) fails { boq.OriginError } {
+    c.node.finish_group(group)?
+}
+
+pub fn Client.end_track(mut c: Client, track: boq.TrackId) fails { boq.OriginError } {
+    c.node.end_track(track)?
+}
+
+pub fn Client.subscribe(mut c: Client, broadcast: boq.Path, track: str, priority: i8, max_age_ms: u64, start: Option<u64>, end: Option<u64>) -> u64 fails { boq.NodeError } {
+    c.node.subscribe(0, broadcast, track, priority, max_age_ms, start, end)?
+}
+
+pub fn Client.unsubscribe(mut c: Client, sub_id: u64) {
+    c.node.unsubscribe(0, sub_id)
+}
+
+pub fn Client.watch_announcements(mut c: Client, prefix: boq.Path) -> u64 fails { boq.NodeError } {
+    c.node.watch_announcements(0, prefix)?
+}

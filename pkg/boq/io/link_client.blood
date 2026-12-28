@@ -72,6 +72,7 @@ pub fn ClientLink.next_within(mut l: ClientLink, limit: std.time.Duration) -> Op
     loop {
         let .Some(e) = l.client.next_within(time_left(until))? else { return .None }
         if client_event(mut l, e) is .Some(e) { return .Some(e) }
+        if std.sys.Clock.now() >= until { fail .Timeout }
     }
 }
 
