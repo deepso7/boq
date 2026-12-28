@@ -11,24 +11,46 @@ pub struct Got {
 
 @derive(Copy, Eq, Show)
 pub enum LinkError {
+    /// The peer allows no more streams for now. The driver reports when it does.
     StreamLimit
     StreamReset { code: u64 }
     StreamStopped { code: u64 }
+    /// The connection has ended, or `disconnect` was called on it.
     Closed
+    /// No such connection, or no such stream on it.
     Unknown
     Io
 }
 
-/// One connection. Reads append at most max bytes. Zero progress without
-/// FIN means wait for readiness. Writes accept a prefix of data.
-/// The adapter queues disconnect until the driver can perform network I/O.
+/// The streams of one or more connections, named by numbers. A client has one connection, `conn` 0.
+/// A server numbers its connections and never uses a number twice.
+///
+/// Calls never wait, and never do network I/O: the driver does that between events. The operations that can't
+/// fail do nothing if the connection or the stream is unknown, or if there is nothing left to do. A code that is
+/// too large for QUIC is sent as `Internal`.
 pub trait Link {
-    fn open(mut l: Self, dir: Dir) -> u64 fails { LinkError }
-    fn read(mut l: Self, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError }
-    fn write(mut l: Self, id: u64, data: [u8]) -> u64 fails { LinkError }
-    fn finish(mut l: Self, id: u64)
-    fn reset(mut l: Self, id: u64, code: StreamCode)
-    fn stop(mut l: Self, id: u64, code: StreamCode)
-    fn abandon(mut l: Self, id: u64, code: StreamCode)
-    fn disconnect(mut l: Self, code: SessionCode, reason: str)
+    /// Opens a stream, which stays known until `forget`.
+    fn open(mut l: Self, conn: u64, dir: Dir) -> u64 fails { LinkError }
+    /// Adds at most `max` bytes to the end of `out`. Data and `fin` can come together. No bytes without `fin`
+    /// means wait until the stream is readable.
+    fn read(mut l: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError }
+    /// Takes a prefix of `data` and returns its length. If that is short, wait until the stream is writable.
+    fn write(mut l: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { LinkError }
+    /// How many bytes `write` would take now. Call it when the stream is reported writable, even with nothing to
+    /// write: this is how to learn that the peer stopped reading, which fails with `StreamStopped`, once.
+    fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError }
+    /// Says that nothing more will be written. What was written is still delivered.
+    fn finish(mut l: Self, conn: u64, id: u64)
+    /// Gives up sending. What the peer doesn't have yet may be lost.
+    fn reset(mut l: Self, conn: u64, id: u64, code: StreamCode)
+    /// Gives up reading, and asks the peer to stop sending.
+    fn stop(mut l: Self, conn: u64, id: u64, code: StreamCode)
+    /// `reset` and `stop`.
+    fn abandon(mut l: Self, conn: u64, id: u64, code: StreamCode)
+    /// Drops the stream's handle. Call it for every stream, once each direction has ended: read to `fin` or a
+    /// reset, or stopped; and finished or reset. Data that was written before `finish` is still delivered. The ID
+    /// is unknown afterwards, and has no more events.
+    fn forget(mut l: Self, conn: u64, id: u64)
+    /// Queues the end of the connection, which the driver sends. Only the first call counts.
+    fn disconnect(mut l: Self, conn: u64, code: SessionCode, reason: str)
 }

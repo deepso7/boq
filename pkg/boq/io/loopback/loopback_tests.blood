@@ -1,0 +1,596 @@
+/// Client and server over real UDP on this machine, with real time and tasks. The server runs in the test's own
+/// task and its client in another. Every wait has a limit, and nothing sleeps.
+namespace boq.io.loopback
+
+/// What a step in a task failed with.
+@derive(Eq, Show)
+priv struct Failed { priv why: str }
+
+priv const CA_KEY: [u8; 32] = [1; 32]
+priv const LEAF_KEY: [u8; 32] = [2; 32]
+priv const NAME: str = "localhost"
+
+/// PEM of a new authority, and of a certificate from it for `localhost`, with its key. Nobody else trusts it.
+priv struct TestPem {
+    priv roots: Vec<u8>
+    priv cert: Vec<u8>
+    priv key: Vec<u8>
+}
+
+priv fn new_pem() -> TestPem needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall()
+    let day: i64 = 86_400_000_000_000
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now.ns - day }, not_after: std.time.Timestamp { ns: now.ns + day } }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "boq test root", key: CA_KEY, serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256(NAME, validity, ca, CA_KEY, LEAF_KEY, [2; 16])?
+    TestPem { roots: tls.cert_pem(ca), cert: tls.cert_pem(leaf), key: tls.p256_pkcs8_pem(LEAF_KEY)? }
+}
+
+priv fn local_server(pem: TestPem, move alpn: Vec<str>, limits: bquic.Limits) -> boq.io.ServerLink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, bquic.io.Native } fails { bquic.io.Error, boq.io.ConfigError } {
+    let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_alpn(move alpn).with_limits(limits)
+    boq.io.ServerLink.listen(std.sys.SocketAddr.localhost(0), move config)?
+}
+
+priv fn client_config(pem: TestPem) -> boq.io.MoqClientConfig fails { Failed } {
+    let roots = boq.io.trust_store_from_pem(pem.roots) catch { e => fail Failed { why: "$e" } }
+    let config = boq.io.MoqClientConfig {}.with_roots(move roots)
+    config.timeout = std.time.seconds(10)
+    config
+}
+
+priv fn connect_to(address: std.sys.SocketAddr, pem: TestPem) -> boq.io.ClientLink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let config = client_config(pem)?
+    boq.io.ClientLink.connect_addr(address, NAME, move config) catch { e => fail Failed { why: "$e" } }
+}
+
+/// The next event, or a failure if there is none for ten seconds or the connection has ended.
+priv fn client_next(mut l: boq.io.ClientLink) -> boq.io.ClientEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    let e = l.next_within(std.time.seconds(10)) catch { e => fail Failed { why: "client: $e" } }
+    e ?? fail Failed { why: "client: no more events" }
+}
+
+priv fn server_next(mut l: boq.io.ServerLink) -> boq.io.ServerEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    let e = l.next_within(std.time.seconds(10)) catch { e => fail Failed { why: "server: $e" } }
+    e ?? fail Failed { why: "server: no more events" }
+}
+
+/// Waits for the server to close the connection, and says with what code.
+priv fn client_close_code(mut l: boq.io.ClientLink) -> Option<boq.SessionCode> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    loop {
+        if client_next(mut l)? is .Closed(cause) { return boq.io.close_code(cause) }
+    }
+}
+
+// What follows works on either side.
+
+/// Sends what is left of `data`, and the end after it. Returns whether that was all.
+priv fn send_rest<L: boq.Link + ?Discard>(mut l: L, conn: u64, id: u64, data: [u8], mut sent: u64) -> bool fails { Failed } {
+    sent += l.write(conn, id, data[sent..]) catch { e => fail Failed { why: "write: $e" } }
+    if sent < data.len() { return false }
+    l.finish(conn, id)
+    true
+}
+
+/// Adds what has arrived to `out`. Returns whether that was all.
+priv fn read_rest<L: boq.Link + ?Discard>(mut l: L, conn: u64, id: u64, mut out: std.bytes.Bytes) -> bool fails { Failed } {
+    loop {
+        let r = l.read(conn, id, mut out, 65_536) catch { e => fail Failed { why: "read: $e" } }
+        if r.fin { return true }
+        if r.len == 0 { return false }
+    }
+}
+
+priv fn open_with<L: boq.Link + ?Discard>(mut l: L, conn: u64, dir: boq.Dir, data: [u8]) -> u64 fails { Failed } {
+    let id = l.open(conn, dir) catch { e => fail Failed { why: "open: $e" } }
+    l.write(conn, id, data) catch { e => fail Failed { why: "write: $e" } }
+    id
+}
+
+/// One side of an exchange on one stream.
+priv struct Transfer {
+    priv id: u64
+    priv sent: u64 = 0
+    priv is_sent: bool = false
+    priv is_read: bool = false
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Sends `data` and reads the peer's, as far as it goes now. Returns whether both are through, and then forgets the stream.
+priv fn move_on<L: boq.Link + ?Discard>(mut l: L, conn: u64, mut t: Transfer, data: [u8]) -> bool fails { Failed } {
+    if !t.is_sent { t.is_sent = send_rest(mut l, conn, t.id, data, mut t.sent)? }
+    if !t.is_read { t.is_read = read_rest(mut l, conn, t.id, mut t.buf)? }
+    if !t.is_sent || !t.is_read { return false }
+    l.forget(conn, t.id)
+    true
+}
+
+/// More than a stream's send buffer and window hold, so both sides have to wait for room.
+priv fn long_text(seed: u64) -> Vec<u8> { [(i * 7 + seed).to_u8() for i in 0..2_000_000u64] }
+
+/// Has one stream opened by the client and one by the server, with 2 MB each way on both.
+priv fn exchange_as_client(address: std.sys.SocketAddr, pem: TestPem) -> (bool, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let l = connect_to(address, pem)?
+    defer l.close()
+    if l.alpn() != "moq-lite-04" || l.version() != .Lite04 { fail Failed { why: "wrong protocol" } }
+    let ours = long_text(1)
+    let theirs = long_text(2)
+    let own = l.open(0, .Bidi) catch { e => fail Failed { why: "open: $e" } }
+    let transfers: Vec<Transfer> = [Transfer { id: own }]
+    let done: u64 = 0
+    if move_on(mut l, 0, mut transfers[0], ours)? { done += 1 }
+    let is_equal = true
+    while done < 2 {
+        match client_next(mut l)? {
+            .Opened { id, dir } => {
+                if dir != .Bidi || id != 1 { fail Failed { why: "wrong stream" } }
+                transfers.push(Transfer { id })
+            }
+            .Readable(id) | .Writable(id) => for t in mut transfers {
+                if t.id == id && move_on(mut l, 0, mut t, ours)? {
+                    done += 1
+                    is_equal = is_equal && t.buf.view_of().eq(theirs)
+                }
+            }
+            _ => {}
+        }
+    }
+    let left = l.stream_count()
+    // The server closes once it has everything too.
+    if client_close_code(mut l)? != .Some(.None) { fail Failed { why: "wrong code" } }
+    (is_equal, left)
+}
+
+priv fn exchange_as_server(mut l: boq.io.ServerLink) -> (bool, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    let ours = long_text(2)
+    let theirs = long_text(1)
+    let transfers: Vec<Transfer> = []
+    let done: u64 = 0
+    let is_equal = true
+    let left: u64 = 0
+    loop {
+        match server_next(mut l)? {
+            .Connected { conn, version } => {
+                if version != .Lite04 || l.version(conn) != .Some(.Lite04) { fail Failed { why: "wrong version" } }
+                let id = l.open(conn, .Bidi) catch { e => fail Failed { why: "open: $e" } }
+                let t = Transfer { id }
+                move_on(mut l, conn, mut t, ours)?
+                transfers.push(move t)
+            }
+            .Opened { id, .. } => transfers.push(Transfer { id })
+            .Readable { conn, id } | .Writable { conn, id } => {
+                for t in mut transfers {
+                    if t.id == id && move_on(mut l, conn, mut t, ours)? {
+                        done += 1
+                        is_equal = is_equal && t.buf.view_of().eq(theirs)
+                    }
+                }
+                if done == 2 {
+                    left = l.stream_count(conn)
+                    done = 0
+                    if (try l.shutdown(std.time.seconds(10))) is .Err(e) { fail Failed { why: "shutdown: $e" } }
+                }
+            }
+            .Closed { conn, .. } => {
+                l.cleanup_conn(conn)
+                return (is_equal, left)
+            }
+            _ => {}
+        }
+    }
+}
+
+test "streams of either side carry data both ways, and the protocol is agreed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let server = local_server(pem, [boq.ALPN_LITE_04], boq.io.DEFAULT_LIMITS)?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let client = fork { exchange_as_client(at, pem)? }
+            let served = try exchange_as_server(mut server)
+            let asked = client.join()
+            assert served == .Ok((true, 0))
+            assert asked == .Ok((true, 0))
+        }
+        assert server.conn_count() == 0
+    }
+}
+
+/// What connecting fails with.
+priv fn refusal(address: std.sys.SocketAddr, pem: TestPem, alpn: str) -> Option<boq.io.ConnectError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let l: Result<boq.io.ClientLink, boq.io.ConnectError> = try boq.io.ClientLink.connect_addr(address, NAME, client_config(pem)?.with_alpn([alpn.clone()]))
+    match move l {
+        .Ok(l) => {
+            l.close()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+/// Serves until `done` is set and the server woken. Returns how many events the engine would have seen.
+priv fn count_events(mut l: boq.io.ServerLink, done: std.sync.Atomic<bool>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } {
+    let count: u64 = 0
+    loop {
+        let e = try l.next_within(std.time.seconds(10))
+        if e is .Ok(.Some(.Wake)) && done.load(.Acquire) { return count }
+        if !(e is .Ok(.Some(_))) { return std.u64.MAX }
+        count += 1
+    }
+}
+
+test "a client that offers another protocol fails the handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let server = local_server(pem, [boq.ALPN_LITE_04], boq.io.DEFAULT_LIMITS)?
+        defer server.close()
+        let at = server.local_address()
+        let waker = server.waker()?
+        defer waker.release()
+        let done = std.sync.Atomic.new(false)
+        scope {
+            let client = fork {
+                defer {
+                    done.store(true, .Release)
+                    waker.wake()
+                }
+                refusal(at, pem, "h3")?
+            }
+            assert count_events(mut server, done) == 0
+            let refused = client.join()
+            // The alert no_application_protocol (RFC 7301 section 3.2).
+            assert refused is .Ok(.Some(.Transport(.Closed(.Transport { error: .Crypto(120), by_peer: true, .. }))))
+        }
+    }
+}
+
+/// How the server ends a connection with this protocol, seen by a client that knows nothing of MoQ.
+priv fn turned_away_with(address: std.sys.SocketAddr, pem: TestPem, alpn: str) -> Option<boq.SessionCode>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let config = client_config(pem)?.with_alpn([alpn.clone()])
+    let c = bquic.io.connect_addr(address, NAME, config.into_bquic()) catch { e => fail Failed { why: "$e" } }
+    defer c.close()
+    loop {
+        let e = c.next_within(std.time.seconds(10)) catch { e => fail Failed { why: "$e" } }
+        if e is .Some(.Closed(cause)) { return boq.io.close_code(cause) }
+        if e is .None { return .None }
+    }
+}
+
+test "a protocol that was agreed but isn't supported ends the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let server = local_server(pem, ["echo"], boq.io.DEFAULT_LIMITS)?
+        defer server.close()
+        let at = server.local_address()
+        let waker = server.waker()?
+        defer waker.release()
+        let done = std.sync.Atomic.new(false)
+        scope {
+            let client = fork {
+                defer {
+                    done.store(true, .Release)
+                    waker.wake()
+                }
+                turned_away_with(at, pem, "echo")?
+            }
+            assert count_events(mut server, done) == 0
+            let code = client.join()
+            assert code == .Ok(.Some(.Version))
+        }
+        assert server.conn_count() == 0
+    }
+}
+
+priv const GROUPS: u64 = 256
+
+/// Sends each number on a stream of its own. Returns how often it had to wait for a stream, the most that were known
+/// at once, and how many are at the end.
+priv fn send_groups(address: std.sys.SocketAddr, pem: TestPem) -> (u64, u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let l = connect_to(address, pem)?
+    defer l.close()
+    let waits: u64 = 0
+    let most: u64 = 0
+    let i: u64 = 0
+    while i < GROUPS {
+        match try l.open(0, .Uni) {
+            .Ok(id) => {
+                let sent: u64 = 0
+                if !send_rest(mut l, 0, id, "group $i", mut sent)? { fail Failed { why: "no room" } }
+                most = std.num.max<u64>(most, l.stream_count())
+                l.forget(0, id)
+                i += 1
+            }
+            .Err(.StreamLimit) => {
+                waits += 1
+                while client_next(mut l)? != .StreamsAvailable(.Uni) {}
+            }
+            .Err(e) => fail Failed { why: "open: $e" }
+        }
+    }
+    if client_close_code(mut l)? != .Some(.None) { fail Failed { why: "wrong code" } }
+    (waits, most, l.stream_count())
+}
+
+/// Reads them all. Returns what they said, the most that were known at once, and how many are at the end.
+priv fn receive_groups(mut l: boq.io.ServerLink) -> (Set<str>, u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    let bufs: Map<u64, std.bytes.Bytes> = Map.new()
+    let groups: Set<str> = Set.new()
+    let most: u64 = 0
+    loop {
+        match server_next(mut l)? {
+            .Opened { conn, id, dir } => {
+                if dir != .Uni { fail Failed { why: "wrong direction" } }
+                bufs.insert(id, std.bytes.Bytes.new())
+                most = std.num.max<u64>(most, l.stream_count(conn))
+            }
+            .Readable { conn, id } => {
+                let buf = bufs.remove(id) ?? fail Failed { why: "unknown stream" }
+                if !read_rest(mut l, conn, id, mut buf)? {
+                    bufs.insert(id, move buf)
+                    continue
+                }
+                l.forget(conn, id)
+                groups.insert(buf.to_str() ?? fail Failed { why: "not text" })
+                if groups.len() == GROUPS {
+                    let left = l.stream_count(conn)
+                    l.disconnect(conn, .None, "done")
+                    // Sends that, and has the last word about the connection.
+                    while !(server_next(mut l)? is .Closed { .. }) {}
+                    l.cleanup_conn(conn)
+                    return (groups, most, left)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+test "256 unidirectional streams go through a limit of 4, and none stays known" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let server = local_server(pem, [boq.ALPN_LITE_04], bquic.Limits { uni_streams: 4, ..boq.io.DEFAULT_LIMITS })?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let client = fork { send_groups(at, pem)? }
+            let received = try receive_groups(mut server)
+            let sent = client.join()
+            assert received is .Ok((_, _, _))
+            if received is .Ok((groups, most, left)) {
+                assert groups.len() == GROUPS
+                for i in 0..GROUPS { assert groups.contains("group $i") }
+                assert most <= 4
+                assert left == 0
+            }
+            assert sent is .Ok((_, _, _))
+            if sent is .Ok((waits, most, left)) {
+                // The first 4 are free, and each wait can bring at most 4 more.
+                assert waits >= (GROUPS - 4) / 4
+                assert most == 1
+                assert left == 0
+            }
+        }
+        assert server.conn_count() == 0
+    }
+}
+
+/// Opens a stream for the server to reset, and stops two that the server opened. Returns what `read` failed with.
+priv fn reset_and_stop(address: std.sys.SocketAddr, pem: TestPem) -> Option<boq.LinkError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let l = connect_to(address, pem)?
+    defer l.close()
+    let own = open_with(mut l, 0, .Bidi, "x")?
+    let found: Option<boq.LinkError> = .None
+    let buf = std.bytes.Bytes.new()
+    loop {
+        match client_next(mut l)? {
+            .Readable(id) if id == own => match try l.read(0, id, mut buf, 100) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    found = .Some(e)
+                    l.finish(0, id)
+                    l.forget(0, id)
+                }
+            }
+            .Readable(id) => {
+                l.stop(0, id, .Cancelled)
+                l.forget(0, id)
+            }
+            .Closed(_) => return if l.stream_count() == 0 { found } else { .None }
+            _ => {}
+        }
+    }
+}
+
+/// Resets the client's stream, and returns what `writable` and `write` failed with on the two that it stopped. Nothing
+/// waits to be written on them.
+priv fn be_stopped(mut l: boq.io.ServerLink) -> (Option<boq.LinkError>, Option<boq.LinkError>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    let first: u64 = 0
+    let second: u64 = 0
+    let of_writable: Option<boq.LinkError> = .None
+    let of_write: Option<boq.LinkError> = .None
+    let was_reset = false
+    loop {
+        match server_next(mut l)? {
+            .Connected { conn, .. } => {
+                first = open_with(mut l, conn, .Uni, "a")?
+                second = open_with(mut l, conn, .Uni, "b")?
+            }
+            .Readable { conn, id } if !was_reset => {
+                l.reset(conn, id, .Old)
+                l.stop(conn, id, .Old)
+                l.forget(conn, id)
+                was_reset = true
+            }
+            .Writable { conn, id } => {
+                if id == first { of_writable = (try l.writable(conn, id)).err() }
+                if id == second { of_write = (try l.write(conn, id, "more")).err() }
+                l.forget(conn, id)
+            }
+            .Closed { conn, .. } => {
+                l.cleanup_conn(conn)
+                return (of_writable, of_write)
+            }
+            _ => {}
+        }
+        if was_reset && of_writable is .Some(_) && of_write is .Some(_) {
+            // Waits until the client has heard of the reset, and closes.
+            if (try l.shutdown(std.time.seconds(10))) is .Err(e) { fail Failed { why: "shutdown: $e" } }
+        }
+    }
+}
+
+test "the codes of reset and stop reach the peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let server = local_server(pem, [boq.ALPN_LITE_04], boq.io.DEFAULT_LIMITS)?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let client = fork { reset_and_stop(at, pem)? }
+            let stopped = try be_stopped(mut server)
+            let was_reset = client.join()
+            assert stopped == .Ok((.Some(.StreamStopped(1)), .Some(.StreamStopped(1))))
+            assert was_reset == .Ok(.Some(.StreamReset(0x34)))
+        }
+    }
+}
+
+/// Sends a stream, and closes once the server has acknowledged it. Returns what calls fail with after `disconnect`.
+priv fn send_and_leave(address: std.sys.SocketAddr, pem: TestPem) -> Vec<Option<boq.LinkError>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let l = connect_to(address, pem)?
+    defer l.close()
+    let id = open_with(mut l, 0, .Uni, "last words")?
+    l.finish(0, id)
+    if (try l.next_within(std.time.millis(0))) is .Err(e) && e != .Timeout { fail Failed { why: "$e" } }
+    // The server says when it has them.
+    while !(client_next(mut l)? is .Opened { .. }) {}
+    let of_conn = (try l.open(1, .Uni)).err()
+    let of_stream = (try l.writable(0, 999)).err()
+    l.disconnect(0, .Other { code: 77 }, "bye")
+    l.disconnect(0, .Internal, "ignored")
+    let after = [of_conn, of_stream, (try l.open(0, .Uni)).err(), (try l.writable(0, id)).err()]
+    l.forget(0, id)
+    after
+}
+
+/// What a server finds once a client that it didn't read from has gone.
+@derive(Eq, Show)
+priv struct Leftover {
+    priv code: Option<boq.SessionCode>
+    priv text: str
+    priv of_open: Option<boq.LinkError>
+    priv streams: u64
+    /// After `cleanup_conn`.
+    priv of_read: Option<boq.LinkError>
+    priv streams_after: u64
+}
+
+priv fn read_leftover(mut l: boq.io.ServerLink) -> Leftover needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    let stream: Option<u64> = .None
+    loop {
+        match server_next(mut l)? {
+            .Opened { id, .. } => stream = .Some(id)
+            // It isn't read yet, but the client may go.
+            .Readable { conn, .. } => { let _ = open_with(mut l, conn, .Uni, "go")? }
+            .Closed { conn, cause } => {
+                let id = stream ?? fail Failed { why: "no stream" }
+                let buf = std.bytes.Bytes.new()
+                if !read_rest(mut l, conn, id, mut buf)? { fail Failed { why: "no end" } }
+                let of_open = (try l.open(conn, .Uni)).err()
+                let streams = l.stream_count(conn)
+                l.cleanup_conn(conn)
+                let of_read = (try l.read(conn, id, mut buf, 1)).err()
+                let text = buf.to_str() ?? fail Failed { why: "not text" }
+                return Leftover { code: boq.io.close_code(cause), text, of_open, streams, of_read, streams_after: l.stream_count(conn) }
+            }
+            _ => {}
+        }
+    }
+}
+
+test "what had arrived can be read when the connection has ended, until it is cleaned up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let server = local_server(pem, [boq.ALPN_LITE_04], boq.io.DEFAULT_LIMITS)?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let client = fork { send_and_leave(at, pem)? }
+            let found = try read_leftover(mut server)
+            let after = client.join()
+            assert found == .Ok(Leftover {
+                code: .Some(.Other { code: 77 })
+                text: "last words"
+                of_open: .Some(.Closed)
+                streams: 2
+                of_read: .Some(.Unknown)
+                streams_after: 0
+            })
+            assert after == .Ok([.Some(.Unknown), .Some(.Unknown), .Some(.Closed), .Some(.Closed)])
+        }
+        assert server.conn_count() == 0
+    }
+}
+
+/// Says its name on a stream, and returns the answer.
+priv fn ask(address: std.sys.SocketAddr, pem: TestPem, name: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let l = connect_to(address, pem)?
+    defer l.close()
+    let t = Transfer { id: l.open(0, .Bidi) catch { e => fail Failed { why: "open: $e" } } }
+    while !move_on(mut l, 0, mut t, name)? { let _ = client_next(mut l)? }
+    t.buf.to_str() ?? fail Failed { why: "not text" }
+}
+
+/// Answers `clients` streams, all with ID 0, with what they say and the number of the connection.
+priv fn answer(mut l: boq.io.ServerLink, clients: u64) -> Set<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed } {
+    let bufs: Map<u64, std.bytes.Bytes> = Map.new()
+    let ended: Set<u64> = Set.new()
+    while ended.len() < clients {
+        match server_next(mut l)? {
+            .Opened { conn, .. } => bufs.insert(conn, std.bytes.Bytes.new())
+            .Readable { conn, id } => {
+                let buf = bufs.remove(conn) ?? fail Failed { why: "unknown connection" }
+                if read_rest(mut l, conn, id, mut buf)? {
+                    let sent: u64 = 0
+                    let text = buf.to_str() ?? fail Failed { why: "not text" }
+                    if !send_rest(mut l, conn, id, "$text $conn", mut sent)? { fail Failed { why: "no room" } }
+                    l.forget(conn, id)
+                } else { bufs.insert(conn, move buf) }
+            }
+            .Closed { conn, .. } => {
+                l.cleanup_conn(conn)
+                ended.insert(conn)
+            }
+            _ => {}
+        }
+    }
+    ended
+}
+
+test "connections with the same stream IDs are kept apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let server = local_server(pem, [boq.ALPN_LITE_04], boq.io.DEFAULT_LIMITS)?
+        defer server.close()
+        let at = server.local_address()
+        scope {
+            let a = fork { ask(at, pem, "a")? }
+            let b = fork { ask(at, pem, "b")? }
+            let ended = try answer(mut server, 2)
+            let a = a.join()
+            let b = b.join()
+            assert ended is .Ok(s) && s.contains(1) && s.contains(2)
+            assert (a == .Ok("a 1") && b == .Ok("b 2")) || (a == .Ok("a 2") && b == .Ok("b 1"))
+        }
+        assert server.conn_count() == 0
+    }
+}

@@ -1,1 +1,48 @@
+/// `boq.Link` over `bquic.io`: `ClientLink` for one connection, `ServerLink` for all those of a server.
+///
+/// Each belongs to one task, which waits in `next_within`, lets the engine handle the event, and comes back. All
+/// sending and receiving happens while it waits. The caller must provide `bquic.io.Native`.
 namespace boq.io
+
+/// The end of a connection that waits to be sent. `boq.Link.disconnect` can do no I/O.
+priv struct Closing {
+    priv code: u64
+    priv reason: str
+}
+
+priv fn to_dir(dir: bquic.Dir) -> boq.Dir { if dir is .Bidi { .Bidi } else { .Uni } }
+
+priv fn from_dir(dir: boq.Dir) -> bquic.Dir { if dir is .Bidi { .Bidi } else { .Uni } }
+
+/// The code to send. One that is too large would trap in `bquic`, so it becomes `Internal`.
+priv fn stream_code(code: boq.StreamCode) -> u64 { code.to_u64() ?? 0 }
+
+priv fn session_code(code: boq.SessionCode) -> u64 { code.to_u64() ?? 1 }
+
+/// What the engine is told of an error of the transport's.
+pub fn link_error(error: bquic.io.Error) -> boq.LinkError {
+    match error {
+        .StreamLimit => .StreamLimit
+        .StreamReset(code) => .StreamReset(code)
+        .StreamStopped(code) => .StreamStopped(code)
+        .Closed(_) | .Gone => .Closed
+        _ => .Io
+    }
+}
+
+/// The code that the peer closed the session with. `.None` if it wasn't the peer's application that did.
+pub fn close_code(cause: bquic.CloseCause) -> Option<boq.SessionCode> {
+    let .Application { code, .. } = cause else { return .None }
+    (try boq.SessionCode.from_u64(code)).ok()
+}
+
+/// What `read` found, once a `disconnect` may be queued: then nothing more can come.
+priv fn got(r: bquic.Read, max: u64, is_closing: bool) -> boq.Got fails { boq.LinkError } {
+    if is_closing && r.len == 0 && max > 0 && !r.fin { fail .Closed }
+    boq.Got { len: r.len, fin: r.fin }
+}
+
+/// The time left until `until`, a reading of the clock.
+priv fn time_left(until: u64) -> std.time.Duration needs { std.sys.Clock } { std.time.nanos(until.saturating_sub(std.sys.Clock.now())) }
+
+priv fn time_limit(limit: std.time.Duration) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(std.num.max<i64>(limit.ns, 0).to_u64()) }
