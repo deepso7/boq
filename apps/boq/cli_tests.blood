@@ -1,0 +1,142 @@
+/// Command lines, the clock's text, and the lines in and out. The live side is in `scripts/interop.sh`.
+namespace boq_cli
+
+/// The exit status and message of a command line that isn't run.
+priv fn refused(line: str) -> (u8, str) {
+    match try parse_args(line.split(" ")) {
+        .Ok(_) => (255, "accepted")
+        .Err(u) => (u.code, cli.show(u.clone()))
+    }
+}
+
+test "relay takes its address, certificate and hop ID" {
+    let .Relay(a) = parse_args(["relay", "--listen", "127.0.0.1:4443", "--cert", "c.pem", "--key", "k.pem", "--hop-id", "77"])? else { fail std.NotFound {} }
+    assert a.listen == "127.0.0.1:4443" && a.cert == "c.pem" && a.key == "k.pem" && a.hop_id == .Some(77)
+    let .Relay(b) = parse_args(["relay", "--listen", "[::1]:0", "--cert", "c", "--key", "k"])? else { fail std.NotFound {} }
+    assert b.hop_id == .None
+}
+
+test "publish takes options on either side of its operands" {
+    let .Publish(a) = parse_args(["publish", "--ca", "ca.pem", "localhost:4443", "demo/clock", "seconds", "--clock", "--count", "5", "--sni", "example.com"])? else { fail std.NotFound {} }
+    assert a.addr == "localhost:4443" && a.broadcast == "demo/clock" && a.track == "seconds"
+    assert a.ca == .Some("ca.pem") && a.sni == .Some("example.com") && a.clock && a.count == .Some(5) && a.group_every == .None
+    let .Publish(b) = parse_args(["publish", "127.0.0.1:1", "b", "t", "--group-every=3"])? else { fail std.NotFound {} }
+    assert !b.clock && b.count == .None && b.group_every == .Some(3) && b.ca == .None && b.sni == .None
+}
+
+test "subscribe and announced" {
+    let .Subscribe(a) = parse_args(["subscribe", "127.0.0.1:1", "clock", "seconds", "--clock", "--count", "3"])? else { fail std.NotFound {} }
+    assert a.broadcast == "clock" && a.track == "seconds" && a.clock && a.count == .Some(3)
+    let .Announced(b) = parse_args(["announced", "127.0.0.1:1"])? else { fail std.NotFound {} }
+    assert b.prefix == "" && b.count == .None
+    let .Announced(c) = parse_args(["announced", "127.0.0.1:1", "demo", "--count", "1"])? else { fail std.NotFound {} }
+    assert c.prefix == "demo" && c.count == .Some(1)
+}
+
+test "bad command lines exit with 2" {
+    for line in [
+        "",
+        "serve",
+        "relay --listen 127.0.0.1:1 --cert c",
+        "relay --listen localhost:1 --cert c --key k",
+        "relay --listen 127.0.0.1:1 --cert c --key k --hop-id 0",
+        "relay --listen 127.0.0.1:1 --cert c --key k --hop-id 4611686018427387904",
+        "publish 127.0.0.1:1 b",
+        "publish 127.0.0.1:1 b t extra",
+        "publish 127.0.0.1:1 /b t",
+        "publish 127.0.0.1:1 b t --count 0",
+        "publish 127.0.0.1:1 b t --count many",
+        "publish 127.0.0.1:1 b t --group-every 0",
+        "publish 127.0.0.1:1 b t --group-every 4097",
+        "publish 127.0.0.1:1 b t --clock --group-every 2",
+        "subscribe 127.0.0.1:1 b t --nope",
+        "subscribe 127.0.0.1:1 b//c t",
+        "announced 127.0.0.1:1 p --count -1",
+    ] {
+        let (code, message) = refused(line)
+        assert code == 2 && !message.is_empty()
+    }
+    assert refused("publish 127.0.0.1:1 b t --count 0").1 == "error: --count must be at least 1\n"
+}
+
+test "help exits with 0 and names every command" {
+    for line in ["--help", "-h"] {
+        let (code, text) = refused(line)
+        assert code == 0
+        for name in ["relay", "publish", "subscribe", "announced"] { assert text.contains(name) }
+    }
+    let (code, text) = refused("publish --help")
+    assert code == 0 && text.contains("--group-every <N>") && text.contains("--sni <NAME>")
+}
+
+test "host and port" {
+    assert split_host("localhost:4443") == .Some(("localhost", 4443))
+    for bad in ["localhost", ":1", "h:0", "h:65536", "h:x", "::1:4443"] { assert split_host(bad) == .None }
+}
+
+priv fn clock_text(seconds: u64) -> str { "${minute_prefix(seconds)}${second_text(seconds)}" }
+
+test "the clock in UTC" {
+    assert clock_text(0) == "1970-01-01 00:00:00"
+    // The time that the upstream example is tested with.
+    assert clock_text(1_798_213_798) == "2026-12-25 15:49:58"
+    assert minute_prefix(1_798_213_798).len() == 17
+    assert second_text(1_798_213_749) == "09"
+    assert unix_seconds(std.time.Timestamp { ns: 1_999_999_999 }) == 1
+    assert unix_seconds(std.time.Timestamp { ns: -5 }) == 0
+}
+
+test "minutes, days and years roll over" {
+    assert clock_text(1_798_213_799) == "2026-12-25 15:49:59"
+    assert clock_text(1_798_213_800) == "2026-12-25 15:50:00"
+    assert clock_text(1_798_761_599) == "2026-12-31 23:59:59"
+    assert clock_text(1_798_761_600) == "2027-01-01 00:00:00"
+}
+
+test "leap days" {
+    // 2000 was a leap year, and 2100 won't be one.
+    assert clock_text(951_782_400) == "2000-02-29 00:00:00"
+    assert clock_text(1_709_251_199) == "2024-02-29 23:59:59"
+    assert clock_text(1_709_251_200) == "2024-03-01 00:00:00"
+    assert clock_text(1_677_628_799) == "2023-02-28 23:59:59"
+    assert clock_text(1_677_628_800) == "2023-03-01 00:00:00"
+    assert clock_text(4_107_542_399) == "2100-02-28 23:59:59"
+    assert clock_text(4_107_542_400) == "2100-03-01 00:00:00"
+}
+
+test "the calendar agrees with std for every day until 2262" {
+    for day in 0..106_000u64 {
+        let date = std.time.format_date(std.time.civil_from_days(day.to_i64()))
+        assert minute_prefix(day * 86_400) == "$date 00:00:"
+    }
+}
+
+test "a clock's lines, with two minutes under way" {
+    let a = boq.GroupId { slot: 0, gen: 1 }
+    let b = boq.GroupId { slot: 1, gen: 1 }
+    let p = Printer.new(true)
+    assert p.line(a, 0, "2026-12-25 15:49:").is_none()
+    assert p.line(b, 0, "2026-12-25 15:50:").is_none()
+    assert p.line(b, 1, "00") is .Some(l) && l.view_of().eq("2026-12-25 15:50:00\n")
+    assert p.line(a, 11, "59") is .Some(l) && l.view_of().eq("2026-12-25 15:49:59\n")
+    p.forget(a)
+    assert p.line(a, 12, "60").is_none()
+}
+
+test "raw lines are the frames" {
+    let p = Printer.new(false)
+    let g = boq.GroupId { slot: 0, gen: 1 }
+    assert p.line(g, 0, "one") is .Some(l) && l.view_of().eq("one\n")
+    assert p.line(g, 1, [255u8, 0]) is .Some(l) && l.view_of().eq([255u8, 0, 10])
+}
+
+test "stdin splits into lines, and keeps what has no newline yet" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("one\n\ntwo\nthr")
+    let lines = take_lines(mut buf)
+    assert lines.len() == 3
+    assert lines[0].view_of().eq("one") && lines[1].is_empty() && lines[2].view_of().eq("two")
+    assert buf.view_of().eq("thr")
+    assert take_lines(mut buf).is_empty()
+    assert buf.view_of().eq("thr")
+}

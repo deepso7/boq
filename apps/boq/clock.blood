@@ -1,0 +1,50 @@
+/// The clock track of moq-dev/moq's `clock` example: a group for each UTC minute, whose first frame is
+/// `YYYY-MM-DD HH:MM:` and whose others are the seconds.
+namespace boq_cli
+
+pub const NS_PER_SECOND: i64 = 1_000_000_000
+
+/// Whole seconds since the epoch.
+pub fn unix_seconds(t: std.time.Timestamp) -> u64 { std.num.max<i64>(t.ns / NS_PER_SECOND, 0).to_u64() }
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..std.num.max<u64>(width, digits.len()) { out.push("0") }
+    out.push(digits)
+}
+
+/// `YYYY-MM-DD HH:MM:` in UTC, for seconds since the epoch.
+pub fn minute_prefix(seconds: u64) -> str {
+    let minutes = seconds / 60
+    // civil_from_days of https://howardhinnant.github.io/date_algorithms.html. Its years start in March, so that a
+    // leap day comes last, and repeat every 400, which is an era. 719468 days lie between 0000-03-01 and the epoch.
+    let days = minutes / 1440 + 719_468
+    let era = days / 146_097
+    let day_of_era = days % 146_097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let from_march = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * from_march + 2) / 5 + 1
+    let month = if from_march < 10 { from_march + 3 } else { from_march - 9 }
+    let year = era * 400 + year_of_era + (if month <= 2 { 1u64 } else { 0u64 })
+
+    let out = ""
+    push_padded(mut out, year, 4)
+    out.push("-")
+    push_padded(mut out, month, 2)
+    out.push("-")
+    push_padded(mut out, day, 2)
+    out.push(" ")
+    push_padded(mut out, minutes / 60 % 24, 2)
+    out.push(":")
+    push_padded(mut out, minutes % 60, 2)
+    out.push(":")
+    out
+}
+
+/// `00` to `59`.
+pub fn second_text(seconds: u64) -> str {
+    let out = ""
+    push_padded(mut out, seconds % 60, 2)
+    out
+}

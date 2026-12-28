@@ -1,7 +1,7 @@
 Package {
     name: "boq_cli"
     entry: "boq_cli.main"
-    caps: [.Fs, .Net, .Clock, .Random, .Env, .Stdio, .Scheduler]
+    caps: [.Fs, .Net, .Clock, .Random, .Env, .Stdio, .Process, .Scheduler]
     deps: [
         Dep { name: "boq" }
         Dep { name: "boq.io", caps: [.Fs, .Net, .Clock, .Random] }

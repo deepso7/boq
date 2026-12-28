@@ -1,0 +1,152 @@
+/// `boq subscribe` and `boq announced`.
+namespace boq_cli
+
+/// What upstream sends for "groups never get too old": the largest integer that JavaScript counts exactly.
+priv const NO_MAX_AGE_MS: u64 = 9_007_199_254_740_991
+
+/// The first frame of a clock group.
+priv struct Prefix {
+    priv group: boq.GroupId
+    priv text: Vec<u8>
+}
+
+/// Turns the frames of a track into lines.
+pub struct Printer {
+    priv clock: bool
+    priv prefixes: Vec<Prefix> = []
+}
+
+pub fn Printer.new(clock: bool) -> Printer { Printer { clock } }
+
+/// The line for a frame. `.None` for the prefix of a clock group, or a second of one whose prefix never came.
+pub fn Printer.line(mut p: Printer, group: boq.GroupId, index: u64, data: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 18)
+    if p.clock {
+        if index == 0 {
+            p.prefixes.push(Prefix { group, text: std.slice.to_vec(data) })
+            return .None
+        }
+        let .Some(at) = p.prefixes.find_index({ x => x.group == group }) else { return .None }
+        out.push_bytes(p.prefixes[at].text)
+    }
+    out.push_bytes(data)
+    out.push_byte('\n')
+    .Some(move out)
+}
+
+/// Lets go of the prefixes of groups that are over.
+pub fn Printer.forget(mut p: Printer, group: boq.GroupId) { p.prefixes.retain { x => x.group != group } }
+
+/// Closes the connection. All that was asked for has been printed, so trouble here is only worth a note.
+priv fn leave(mut c: boq.io.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bquic.io.Native } {
+    c.shutdown(GOODBYE) catch { e => note("shutdown: $e") }
+}
+
+/// Writes at once, for whoever reads along. False if nobody does any more.
+priv fn print(data: [u8]) -> bool needs { std.sys.Stdio } fails { Failure } {
+    std.sys.Stdio.write_out_or_broken_pipe(data) catch { e => fail Failure { why: "$e" } }
+}
+
+/// Whether an end that wasn't the publisher's own is a failure: if it came before anything, or before what was asked for.
+priv fn check_end(why: str, printed: u64, count: Option<u64>) needs { std.sys.Stdio } fails { Failure } {
+    if printed == 0 || count.is_some() { fail Failure { why: "$why after $printed lines" } }
+    note(why)
+}
+
+priv fn print_track(mut c: boq.io.Client, sub: u64, args: SubscribeArgs, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
+    let printer = Printer.new(args.clock)
+    let printed: u64 = 0
+    loop {
+        // The last events come when the connection has already ended.
+        let open = turn(mut c, TURN)?
+        for event in c.take_events() {
+            match event {
+                .FrameReceived { group_id, frame_idx, size, .. } => {
+                    let .Some(data) = c.origin().frame_slice(group_id, frame_idx, 0, size) else {
+                        note("a frame was dropped before it could be printed")
+                        continue
+                    }
+                    let .Some(line) = printer.line(group_id, frame_idx, data) else { continue }
+                    if !print(line)? { return }
+                    printed += 1
+                    if args.count == .Some(printed) { return }
+                }
+                .GroupEnded { group_id, .. } => printer.forget(group_id)
+                .GroupStarted { .. } => printer.prefixes.retain { x => c.origin().group(x.group).is_some() }
+                .SubscribeDrop { start, end, code, .. } => note("groups $start to $end were dropped (code $code)")
+                .TrackEnded { sub_id, .. } if sub_id == sub => {
+                    if args.count.is_some() { check_end("the track ended", printed, args.count)? }
+                    return
+                }
+                .SubCancelled { sub_id, code, .. } if sub_id == sub => {
+                    check_end("the subscription was cancelled (code $code)", printed, args.count)?
+                    return
+                }
+                .SessionClosed(_) => {
+                    check_end("the relay closed the connection", printed, args.count)?
+                    return
+                }
+                .Goaway { .. } => note("the relay is going away")
+                _ => {}
+            }
+        }
+        if !open {
+            check_end("the relay closed the connection", printed, args.count)?
+            return
+        }
+        if is_stopped(signals) { return }
+    }
+}
+
+pub fn subscribe(args: SubscribeArgs)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, bquic.io.Native }
+    fails { Failure } {
+    let path = parse_path(args.broadcast)?
+    let c = connect(args.addr, args.ca, args.sni)?
+    defer c.close()
+    let signals = watch_signals()?
+    defer unwatch_signals(move signals)
+    // A closed pipe is then an error from write, and the connection can end properly.
+    std.sys.Process.ignore_sigpipe()
+    let sub = c.subscribe(path, args.track, 0, NO_MAX_AGE_MS, .None, .None) catch { e => fail Failure { why: "subscribe: $e" } }
+    print_track(mut c, sub, args, signals)?
+    c.unsubscribe(sub)
+    leave(mut c)
+}
+
+priv fn print_announcements(mut c: boq.io.Client, count: Option<u64>, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
+    let printed: u64 = 0
+    loop {
+        let open = turn(mut c, TURN)?
+        for event in c.take_events() {
+            match event {
+                .Announced { path, active, .. } => {
+                    let sign = if active { "+" } else { "-" }
+                    if !print("$sign ${path.as_str()}\n")? { return }
+                    printed += 1
+                    if count == .Some(printed) { return }
+                }
+                .Goaway { .. } => note("the relay is going away")
+                _ => {}
+            }
+        }
+        if !open || c.is_closed() { fail Failure { why: "the relay closed the connection" } }
+        if is_stopped(signals) { return }
+    }
+}
+
+pub fn announced(args: AnnouncedArgs)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, bquic.io.Native }
+    fails { Failure } {
+    let prefix = parse_path(args.prefix)?
+    let c = connect(args.addr, args.ca, args.sni)?
+    defer c.close()
+    let signals = watch_signals()?
+    defer unwatch_signals(move signals)
+    std.sys.Process.ignore_sigpipe()
+    let _ = c.watch_announcements(prefix) catch { e => fail Failure { why: "announcements: $e" } }
+    print_announcements(mut c, args.count, signals)?
+    leave(mut c)
+}

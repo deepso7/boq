@@ -1,0 +1,117 @@
+/// The command line of `boq`.
+namespace boq_cli
+
+@derive(cli.Command)
+pub struct RelayArgs {
+    @cli.Command(value_name: "IP:PORT", help: "UDP address to serve on; port 0 picks a free one")
+    pub listen: str
+    @cli.Command(value_name: "PEM", help: "Certificate chain, the server's own first")
+    pub cert: str
+    @cli.Command(value_name: "PEM", help: "Private key of the certificate")
+    pub key: str
+    @cli.Command(value_name: "ID", help: "Relay ID for loop detection, 1 to 2^62-1 (default: random)")
+    pub hop_id: Option<u64>
+}
+
+@derive(cli.Command)
+pub struct PublishArgs {
+    @cli.Command(positional: true, help: "Relay to connect to, as ip:port or host:port")
+    pub addr: str
+    @cli.Command(positional: true, help: "Path of the broadcast")
+    pub broadcast: str
+    @cli.Command(positional: true, help: "Name of the track")
+    pub track: str
+    @cli.Command(value_name: "PEM", help: "Trust these certificates instead of the system's")
+    pub ca: Option<str>
+    @cli.Command(value_name: "NAME", help: "Name the relay's certificate must have (default: the host, or localhost for an IP)")
+    pub sni: Option<str>
+    @cli.Command(help: "Publish the UTC time every second instead of lines from stdin")
+    pub clock: bool
+    @cli.Command(value_name: "N", help: "Stop after N ticks or lines")
+    pub count: Option<u64>
+    @cli.Command(value_name: "N", help: "Lines per group, up to 4096 (default: 10)", conflicts: "clock")
+    pub group_every: Option<u64>
+}
+
+@derive(cli.Command)
+pub struct SubscribeArgs {
+    @cli.Command(positional: true, help: "Relay to connect to, as ip:port or host:port")
+    pub addr: str
+    @cli.Command(positional: true, help: "Path of the broadcast")
+    pub broadcast: str
+    @cli.Command(positional: true, help: "Name of the track")
+    pub track: str
+    @cli.Command(value_name: "PEM", help: "Trust these certificates instead of the system's")
+    pub ca: Option<str>
+    @cli.Command(value_name: "NAME", help: "Name the relay's certificate must have (default: the host, or localhost for an IP)")
+    pub sni: Option<str>
+    @cli.Command(help: "Print each frame after the first of its group, which is their prefix")
+    pub clock: bool
+    @cli.Command(value_name: "N", help: "Stop after N lines")
+    pub count: Option<u64>
+}
+
+@derive(cli.Command)
+pub struct AnnouncedArgs {
+    @cli.Command(positional: true, help: "Relay to connect to, as ip:port or host:port")
+    pub addr: str
+    @cli.Command(positional: true, default: "", help: "Only broadcasts at or under this path")
+    pub prefix: str
+    @cli.Command(value_name: "PEM", help: "Trust these certificates instead of the system's")
+    pub ca: Option<str>
+    @cli.Command(value_name: "NAME", help: "Name the relay's certificate must have (default: the host, or localhost for an IP)")
+    pub sni: Option<str>
+    @cli.Command(value_name: "N", help: "Stop after N announcements")
+    pub count: Option<u64>
+}
+
+/// Publish, relay and subscribe to media over QUIC (moq-lite-04).
+@derive(cli.Command)
+@cli.Command(name: "boq", about: "Publish, relay and subscribe over QUIC with moq-lite-04")
+pub enum Command {
+    @cli.Command(help: "Serve publishers and subscribers")
+    Relay(RelayArgs)
+    @cli.Command(help: "Publish a track, from stdin or the clock")
+    Publish(PublishArgs)
+    @cli.Command(help: "Print the frames of a track")
+    Subscribe(SubscribeArgs)
+    @cli.Command(help: "Print broadcasts as they come (+) and go (-)")
+    Announced(AnnouncedArgs)
+}
+
+/// Reads the arguments, without the program's name, and checks what can be checked before any I/O.
+pub fn parse_args(words: Vec<str>) -> Command fails { cli.Usage } {
+    let command = cli.parse<Command>(words)?
+    match command {
+        .Relay(a) => {
+            if (try std.sys.SocketAddr.parse(a.listen)).is_err() { fail cli.refuse("error: --listen takes ip:port, not '${a.listen}'\n") }
+            if a.hop_id is .Some(id) && (id == 0 || id > boq.MAX_VARINT) { fail cli.refuse("error: --hop-id must be from 1 to ${boq.MAX_VARINT}\n") }
+        }
+        .Publish(a) => {
+            check_path(a.broadcast, false)?
+            check_positive("--count", a.count)?
+            check_positive("--group-every", a.group_every)?
+            // The most frames that boq keeps of a group.
+            let most = boq.OriginLimits {}.max_frames_per_group
+            if (a.group_every ?? 1) > most { fail cli.refuse("error: --group-every can be at most $most\n") }
+        }
+        .Subscribe(a) => {
+            check_path(a.broadcast, false)?
+            check_positive("--count", a.count)?
+        }
+        .Announced(a) => {
+            check_path(a.prefix, true)?
+            check_positive("--count", a.count)?
+        }
+    }
+    command
+}
+
+priv fn check_path(text: str, may_be_empty: bool) fails { cli.Usage } {
+    if text.is_empty() && !may_be_empty { fail cli.refuse("error: the broadcast path is empty\n") }
+    let _ = boq.Path.parse(text) catch { e => fail cli.refuse("error: invalid path '$text': $e\n") }
+}
+
+priv fn check_positive(name: str, n: Option<u64>) fails { cli.Usage } {
+    if n == .Some(0) { fail cli.refuse("error: $name must be at least 1\n") }
+}
