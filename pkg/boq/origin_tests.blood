@@ -1,0 +1,308 @@
+namespace boq
+
+priv fn origin_time(ns: u64) -> std.time.Instant { std.time.Instant { ns } }
+
+priv fn origin_track(mut o: Origin) -> TrackId fails { OriginError } {
+    let b = o.announce(Path.empty(), .None, [])?
+    o.ensure_track(b, "video")?
+}
+
+priv fn assert_accounting(o: Origin) {
+    let total: u64 = 0
+    for b in o.announcements(Path.empty(), .None) {
+        for name in ["video", "audio"] {
+            if o.find_track(b, name) is .Some(t) {
+                for id in o.groups_in_range(t, .None, .None) {
+                    if o.group(id) is .Some(g) { total += g.bytes.len() } else { assert false }
+                }
+            }
+        }
+    }
+    assert total == o.total_bytes()
+}
+
+test "origin announces by segment prefix and filters looping relays" {
+    let o = Origin.new(OriginLimits { max_broadcasts: 3 }, [1; 32])
+    let path = Path.parse("live/a")?
+    let a = o.announce(path, .Some(7), [3, 4])?
+    assert (try o.announce(path, .None, [])) == .Err(.DuplicateBroadcast)
+    assert o.find_broadcast(path) == .Some(a)
+    let b = o.announce(Path.parse("live/b")?, .Some(7), [4])?
+    let c = o.announce(Path.parse("lively")?, .None, [])?
+    assert (try o.announce(Path.empty(), .None, [])) == .Err(.TooManyBroadcasts)
+    let prefix = Path.parse("live")?
+    assert o.announcements(prefix, .None).len() == 2
+    assert o.announcements(prefix, .Some(3)) == [b]
+    assert o.announcements(prefix, .Some(4)).is_empty()
+    let .Some(info) = o.broadcast(a) else { fail NotFound {} }
+    assert info.path.strip_prefix(prefix) == .Some(Path.parse("a")?)
+    assert info.hops == [3, 4]
+    let removed = o.remove_by_owner(.Some(7))?
+    assert removed.len() == 2
+    assert removed[0].id != removed[1].id
+    assert o.find_broadcast(path).is_none()
+    assert o.announcements(Path.empty(), .None) == [c]
+    assert o.remove_by_owner(.Some(7))?.is_empty()
+}
+
+test "origin generations guard reused slots at every level" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    let .Some(b) = o.find_broadcast(Path.empty()) else { fail NotFound {} }
+    let g = o.begin_group(t, 1, origin_time(0))?
+    let _ = o.begin_frame(g, 3)?
+    o.append_frame_bytes(g, [1, 2])?
+    let removed = o.unannounce(b)?
+    assert removed.path == Path.empty()
+    assert removed.id == b
+    assert o.total_bytes() == 0
+    assert o.take_evicted() == [g]
+    let next = origin_track(mut o)?
+    let .Some(b2) = o.find_broadcast(Path.empty()) else { fail NotFound {} }
+    let g2 = o.begin_group(next, 1, origin_time(1))?
+    assert b.slot == b2.slot && b.gen != b2.gen
+    assert t.slot == next.slot && t.gen != next.gen
+    assert g.slot == g2.slot && g.gen != g2.gen
+    assert o.broadcast(b).is_none() && o.track(t).is_none() && o.group(g).is_none()
+    assert (try o.ensure_track(b, "audio")) == .Err(.Stale)
+    assert (try o.subscribe(t)) == .Err(.Stale)
+    assert (try o.begin_frame(g, 0)) == .Err(.Stale)
+    assert o.group(GroupId { slot: std.u64.MAX, gen: 1 }).is_none()
+    assert o.latest_group(next) == .Some(g2)
+}
+
+test "origin tracks demand before data and preserves terminal FIN" {
+    let o = Origin.new(OriginLimits { max_tracks_per_broadcast: 1 }, [0; 32])
+    let b = o.announce(Path.empty(), .Some(2), [])?
+    let t = o.ensure_track(b, "video")?
+    assert o.ensure_track(b, "video")? == t
+    assert (try o.ensure_track(b, "audio")) == .Err(.TooManyTracks)
+    let .Some(idle) = o.track(t) else { fail NotFound {} }
+    assert idle.demand == .Idle && idle.subscriber_count == 0
+    assert o.subscribe(t)? == .Wanted
+    assert o.subscribe(t)? == .Wanted
+    o.mark_live(t)?
+    assert o.unsubscribe(t)? == .Live
+    assert o.unsubscribe(t)? == .Idle
+    assert (try o.unsubscribe(t)) == .Err(.InvalidCount)
+    assert o.subscribe(t)? == .Wanted
+    let g = o.begin_group(t, 7, origin_time(0))?
+    let .Some(live) = o.track(t) else { fail NotFound {} }
+    assert live.demand == .Live && live.subscriber_count == 1
+    o.end_track(t)?
+    assert o.unsubscribe(t)? == .Ended
+    assert (try o.subscribe(t)) == .Err(.Ended)
+    assert (try o.begin_group(t, 8, origin_time(1))) == .Err(.Ended)
+    o.finish_group(g)?
+}
+
+test "origin sparse delayed groups preserve latest and inclusive range order" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    let a = o.begin_group(t, 1700000000000, origin_time(0))?
+    let b = o.begin_group(t, 1700000001000, origin_time(1))?
+    let c = o.begin_group(t, 1699999999000, origin_time(2))?
+    let .Some(track) = o.track(t) else { fail NotFound {} }
+    assert track.latest_key == .Some(1700000001000)
+    assert o.latest_group(t) == .Some(b)
+    assert o.groups_in_range(t, .None, .None) == [c, a, b]
+    assert o.groups_in_range(t, .Some(1700000000000), .Some(1700000001000)) == [a, b]
+    assert (try o.begin_group(t, 1700000000000, origin_time(3))) == .Err(.DuplicateGroup)
+    let last = o.begin_group(t, std.u64.MAX, origin_time(4))?
+    assert o.latest_group(t) == .Some(last)
+    assert (try o.begin_group(t, 0, origin_time(5))) == .Err(.TooOld)
+}
+
+test "origin streams partial frames to independent cursors with checked offsets" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 0, origin_time(0))?
+    let cursor = GroupCursor { group: g }
+    assert (try o.append_frame_bytes(g, [0])).is_err()
+    assert o.begin_frame(g, 5)? == 0
+    o.append_frame_bytes(g, [1, 2])?
+    let .Some(first) = o.frame_slice(g, 0, 0, std.u64.MAX) else { fail NotFound {} }
+    assert first.len() == 2 && first[1] == 2
+    cursor.byte_offset += first.len()
+    let .Some(empty) = o.frame_slice(g, 0, 2, 5) else { fail NotFound {} }
+    assert empty.len() == 0
+    assert o.frame_slice(g, 0, std.u64.MAX, 1).is_none()
+    assert o.frame_slice(g, std.u64.MAX, 0, 1).is_none()
+    let .Some(partial) = o.group(g) else { fail NotFound {} }
+    assert partial.state == .Receiving
+    assert partial.frames[0] == FrameSpan { start: 0, declared_size: 5, received: 2 }
+    assert (try o.finish_group(g)).is_err()
+    assert (try o.begin_frame(g, 1)) == .Err(.IncompleteFrame)
+    assert (try o.append_frame_bytes(g, [3, 4, 5, 6])).is_err()
+    assert o.total_bytes() == 2
+    o.append_frame_bytes(g, [3, 4, 5])?
+    let .Some(next) = o.frame_slice(cursor.group, cursor.frame_idx, cursor.byte_offset, 2) else { fail NotFound {} }
+    assert next.len() == 2 && next[0] == 3 && next[1] == 4
+    assert o.begin_frame(g, 1)? == 1
+    o.append_frame_bytes(g, [9])?
+    o.finish_group(g)?
+    let .Some(done) = o.group(g) else { fail NotFound {} }
+    assert done.state == .Complete && done.frames[1].start == 5
+    let .Some(last) = o.frame_slice(g, 1, 0, 10) else { fail NotFound {} }
+    assert last.len() == 1 && last[0] == 9
+    assert (try o.begin_frame(g, 0)) == .Err(.ClosedGroup)
+    assert_accounting(o)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_fanout(o: Origin, cursors: Vec<GroupCursor>) fails { NotFound } {
+    for c in cursors {
+        let .Some(data) = o.frame_slice(c.group, c.frame_idx, c.byte_offset, 64) else { fail NotFound {} }
+        assert data.len() == 64 && data[63] == 42
+    }
+}
+
+test "origin fans out one payload to 1 10 and 100 readers without allocation" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 0, origin_time(0))?
+    let _ = o.begin_frame(g, 64)?
+    let payload: [u8; 64] = [42; 64]
+    o.append_frame_bytes(g, payload)?
+    let counts: Vec<u64> = [1, 10, 100]
+    for count in counts {
+        let cursors: Vec<GroupCursor> = []
+        for _ in 0..count {
+            o.pin_group(g)?
+            cursors.push(GroupCursor { group: g })
+        }
+        check_fanout(o, cursors)?
+        let .Some(group) = o.group(g) else { fail NotFound {} }
+        assert group.readers == count && o.total_bytes() == 64
+        for cursor in cursors { o.unpin_group(cursor.group)? }
+    }
+    assert (try o.unpin_group(g)).is_err()
+}
+
+test "origin enforces frame group and empty frame limits before allocation" {
+    let o = Origin.new(OriginLimits { max_frame_bytes: 3, max_group_bytes: 4, max_frames_per_group: 2 }, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 1, origin_time(0))?
+    assert (try o.begin_frame(g, std.u64.MAX)) == .Err(.FrameTooLarge)
+    assert o.begin_frame(g, 3)? == 0
+    o.append_frame_bytes(g, [1, 2, 3])?
+    assert (try o.begin_frame(g, 2)) == .Err(.GroupTooLarge)
+    assert o.begin_frame(g, 0)? == 1
+    assert (try o.begin_frame(g, 0)) == .Err(.TooManyFrames)
+    assert o.total_bytes() == 3
+    assert_accounting(o)
+}
+
+priv fn filled_group(mut o: Origin, t: TrackId, key: u64) -> GroupId fails { OriginError } {
+    let g = o.begin_group(t, key, origin_time(key))?
+    let _ = o.begin_frame(g, 2)?
+    o.append_frame_bytes(g, [1, 2])?
+    o.finish_group(g)?
+    g
+}
+
+test "origin forces eviction at track cap and invalidates pinned readers" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 2 }, [0; 32])
+    let t = origin_track(mut o)?
+    let old = filled_group(mut o, t, 1)?
+    o.pin_group(old)?
+    let newest = filled_group(mut o, t, 100)?
+    let delayed = filled_group(mut o, t, 50)?
+    assert o.take_evicted() == [old]
+    assert o.take_evicted().is_empty()
+    assert o.group(old).is_none() && o.frame_slice(old, 0, 0, 1).is_none()
+    assert (try o.unpin_group(old)).is_err()
+    assert o.groups_in_range(t, .None, .None) == [delayed, newest]
+    assert o.total_bytes() == 4
+    assert_accounting(o)
+}
+
+test "origin global pressure evicts unpinned history then pinned history across tracks" {
+    let o = Origin.new(OriginLimits { max_total_bytes: 6 }, [0; 32])
+    let t = origin_track(mut o)?
+    let .Some(b) = o.find_broadcast(Path.empty()) else { fail NotFound {} }
+    let audio = o.ensure_track(b, "audio")?
+    let pinned = filled_group(mut o, t, 1)?
+    o.pin_group(pinned)?
+    let old = filled_group(mut o, t, 2)?
+    let latest = filled_group(mut o, t, 3)?
+    let g = o.begin_group(audio, 4, origin_time(4))?
+    assert (try o.begin_frame(g, 5)) == .Err(.BudgetExceeded)
+    assert o.take_evicted().is_empty() && o.total_bytes() == 6
+    let _ = o.begin_frame(g, 2)?
+    assert o.take_evicted() == [old]
+    o.append_frame_bytes(g, [3, 4])?
+    assert_accounting(o)
+    let _ = o.begin_frame(g, 2)?
+    assert o.take_evicted() == [pinned]
+    o.append_frame_bytes(g, [5, 6])?
+    assert o.latest_group(t) == .Some(latest)
+    assert o.total_bytes() == 6
+    assert_accounting(o)
+    let _ = o.remove_by_owner(.None)?
+    assert o.total_bytes() == 0
+    assert_accounting(o)
+}
+
+test "origin reservations cannot overcommit and abort releases the unfinished remainder" {
+    let o = Origin.new(OriginLimits { max_total_bytes: 4 }, [0; 32])
+    let t = origin_track(mut o)?
+    let .Some(b) = o.find_broadcast(Path.empty()) else { fail NotFound {} }
+    let audio = o.ensure_track(b, "audio")?
+    let g = o.begin_group(t, 1, origin_time(0))?
+    let other = o.begin_group(audio, 1, origin_time(0))?
+    let _ = o.begin_frame(g, 4)?
+    o.append_frame_bytes(g, [1])?
+    assert (try o.begin_frame(other, 1)) == .Err(.BudgetExceeded)
+    o.abort_group(g)?
+    let .Some(aborted) = o.group(g) else { fail NotFound {} }
+    assert aborted.state == .Aborted && aborted.frames[0].received == 1
+    assert (try o.append_frame_bytes(g, [2])).is_err()
+    let _ = o.begin_frame(other, 3)?
+    o.append_frame_bytes(other, [2, 3, 4])?
+    assert o.total_bytes() == 4
+    assert_accounting(o)
+}
+
+test "owner cleanup preserves relocated broadcasts tracks and partially received groups" {
+    let o = Origin.new(OriginLimits { max_total_bytes: 8 }, [2; 32])
+    let a = o.announce(Path.parse("one")?, .Some(7), [])?
+    let b = o.announce(Path.parse("two")?, .Some(7), [])?
+    let c = o.announce(Path.parse("three")?, .Some(8), [])?
+    for id in [a, b, c] {
+        let t = o.ensure_track(id, "video")?
+        let _ = filled_group(mut o, t, 10)?
+    }
+    let audio = o.ensure_track(c, "audio")?
+    let g = o.begin_group(audio, 0, origin_time(0))?
+    let _ = o.begin_frame(g, 2)?
+    o.append_frame_bytes(g, [1])?
+    assert_accounting(o)
+    assert o.remove_by_owner(.Some(7))?.len() == 2
+    assert o.take_evicted().len() == 2
+    assert o.total_bytes() == 3
+    assert o.find_track(c, "audio") == .Some(audio)
+    assert_accounting(o)
+    o.append_frame_bytes(g, [2])?
+    let _ = o.begin_frame(g, 4)?
+    o.append_frame_bytes(g, [3, 4, 5, 6])?
+    assert o.total_bytes() == 8
+    assert_accounting(o)
+    let _ = o.unannounce(c)?
+    assert o.total_bytes() == 0
+}
+
+test "zero history and single group caps never index an empty track" {
+    let disabled = Origin.new(OriginLimits { max_groups_per_track: 0 }, [0; 32])
+    let track = origin_track(mut disabled)?
+    assert (try disabled.begin_group(track, 0, origin_time(0))) == .Err(.TooOld)
+    assert disabled.latest_group(track).is_none()
+    let o = Origin.new(OriginLimits { max_groups_per_track: 1 }, [0; 32])
+    let t = origin_track(mut o)?
+    let old = filled_group(mut o, t, 1)?
+    let latest = filled_group(mut o, t, std.u64.MAX)?
+    assert o.take_evicted() == [old]
+    assert o.latest_group(t) == .Some(latest)
+    assert o.total_bytes() == 2
+    assert_accounting(o)
+}
