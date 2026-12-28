@@ -1,0 +1,272 @@
+namespace boq
+
+// Every step call takes the unread part of one transport read, plus whether FIN
+// followed that read. A step consumes only what its event needs, so call it with
+// the same cursor until it asks for more. A failure is final and repeats.
+
+/// Accumulates one varint. Every byte sequence is a valid prefix.
+@derive(Copy)
+priv struct PartialVarint {
+    value: u64 = 0
+    /// Bytes still to come; meaningful once started.
+    missing: u64 = 0
+    started: bool = false
+}
+
+priv fn PartialVarint.step(mut p: PartialVarint, mut input: Cursor) -> Option<u64> {
+    while (try decode_u8(mut input)).ok() is .Some(byte) {
+        if p.started {
+            p.value = (p.value << 8) | byte.to_u64()
+            p.missing -= 1
+        } else {
+            p = PartialVarint {
+                value: (byte & 0x3f).to_u64(),
+                missing: varint_size(byte) - 1,
+                started: true,
+            }
+        }
+        if p.missing == 0 {
+            let value = p.value
+            p = PartialVarint {}
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// Reads the varint that opens every stream. Pass the result to
+/// BidiType.from_u64 or UniType.from_u64, and the rest of the input to the
+/// stream's own decoder.
+@derive(Copy)
+pub struct StreamTypeDecoder {
+    priv partial: PartialVarint
+    priv value: Option<u64>
+}
+
+pub fn StreamTypeDecoder.new() -> StreamTypeDecoder {
+    StreamTypeDecoder { partial: PartialVarint {}, value: .None }
+}
+
+/// None asks for more input. Once decoded, the type repeats without reading.
+/// Fails Truncated when FIN arrives first.
+pub fn StreamTypeDecoder.step(
+    mut d: StreamTypeDecoder,
+    mut input: Cursor,
+    fin: bool,
+) -> Option<u64> fails { CodecError } {
+    if d.value is .None {
+        d.value = d.partial.step(mut input)
+        if fin && d.value is .None { fail .Truncated }
+    }
+    d.value
+}
+
+@derive(Copy, Eq, Show)
+pub enum MsgEvent {
+    NeedMore
+    /// A whole body is in payload() until the next step. The kind is set only
+    /// by a typed decoder.
+    Ready { kind: Option<u64> }
+    /// FIN arrived between messages.
+    End
+}
+
+@derive(Copy)
+priv enum MsgState {
+    Kind
+    Size { kind: Option<u64> }
+    Body { kind: Option<u64>, size: u64 }
+    Ready
+    Failed { error: CodecError }
+}
+
+/// Splits a control stream into message bodies, buffering at most one.
+pub struct FrameMsgDecoder {
+    priv typed: bool
+    priv max: u64
+    priv partial: PartialVarint
+    priv state: MsgState
+    priv body: std.bytes.Bytes
+}
+
+/// Decode length-prefixed messages. A limit over MAX_MESSAGE_BYTES is lowered to it.
+pub fn FrameMsgDecoder.new(max_control_bytes: u64) -> FrameMsgDecoder {
+    new_msg_decoder(false, max_control_bytes)
+}
+
+/// Decode messages that carry a type varint before the length, such as SubscribeReply.
+pub fn FrameMsgDecoder.new_typed(max_control_bytes: u64) -> FrameMsgDecoder {
+    new_msg_decoder(true, max_control_bytes)
+}
+
+priv fn new_msg_decoder(typed: bool, max: u64) -> FrameMsgDecoder {
+    FrameMsgDecoder {
+        typed,
+        max: std.num.min(max, MAX_MESSAGE_BYTES),
+        partial: PartialVarint {},
+        state: first_state(typed),
+        body: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn first_state(typed: bool) -> MsgState {
+    if typed { .Kind } else { .Size { kind: .None } }
+}
+
+/// The body of the message the last step reported Ready.
+pub fn FrameMsgDecoder.payload(d: FrameMsgDecoder) -> [u8] from { d } { d.body.view_of() }
+
+pub fn FrameMsgDecoder.step(
+    mut d: FrameMsgDecoder,
+    mut input: Cursor,
+    fin: bool,
+) -> MsgEvent fails { CodecError } {
+    advance_msg(mut d, mut input, fin) catch {
+        error => {
+            d.state = .Failed { error }
+            fail error
+        },
+    }
+}
+
+priv fn advance_msg(
+    mut d: FrameMsgDecoder,
+    mut input: Cursor,
+    fin: bool,
+) -> MsgEvent fails { CodecError } {
+    if d.state is .Ready {
+        d.body.clear()
+        d.state = first_state(d.typed)
+    }
+    loop {
+        match d.state {
+            .Kind => {
+                let .Some(kind) = d.partial.step(mut input) else { break }
+                d.state = .Size { kind: .Some(kind) }
+            },
+            .Size { kind } => {
+                let .Some(size) = d.partial.step(mut input) else { break }
+                if size > d.max { fail .TooLarge }
+                d.state = .Body { kind, size }
+            },
+            .Body { kind, size } => {
+                // Grow with the bytes that arrive, not the size the peer claims.
+                let n = std.num.min(size - d.body.len(), input.remaining())
+                d.body.push_bytes(input.take(n)?)
+                if d.body.len() < size { break }
+                d.state = .Ready
+                return .Ready { kind }
+            },
+            .Ready => break,
+            .Failed { error } => fail error,
+        }
+    }
+    if !fin { return .NeedMore }
+    let between = match d.state {
+        .Kind => true,
+        .Size { kind } => kind is .None,
+        _ => false,
+    }
+    if d.partial.started || !between { fail .Truncated }
+    .End
+}
+
+@derive(Copy)
+pub enum GroupEvent {
+    NeedMore
+    Header { header: GroupHeader }
+    FrameStart { size: u64 }
+    /// The next payload bytes, borrowed from the input. Never empty.
+    Chunk { data: [u8] }
+    FrameEnd
+    /// FIN arrived between frames.
+    GroupComplete
+}
+
+@derive(Copy)
+priv enum GroupState {
+    Header
+    FrameSize
+    Frame { left: u64 }
+    Complete
+    Failed { error: CodecError }
+}
+
+/// Two varints, so a longer group header is malformed.
+priv const MAX_GROUP_HEADER_BYTES: u64 = 16
+
+/// Reads a group stream after its type varint. Payloads are never buffered.
+pub struct GroupStreamDecoder {
+    priv version: Version
+    priv max_frame_bytes: u64
+    priv header: FrameMsgDecoder
+    priv partial: PartialVarint
+    priv state: GroupState
+}
+
+pub fn GroupStreamDecoder.new(version: Version, max_frame_bytes: u64) -> GroupStreamDecoder {
+    GroupStreamDecoder {
+        version,
+        max_frame_bytes,
+        header: FrameMsgDecoder.new(MAX_GROUP_HEADER_BYTES),
+        partial: PartialVarint {},
+        state: .Header,
+    }
+}
+
+pub fn GroupStreamDecoder.step(
+    mut d: GroupStreamDecoder,
+    mut input: Cursor,
+    fin: bool,
+) -> GroupEvent from { input } fails { CodecError } {
+    advance_group(mut d, mut input, fin) catch {
+        error => {
+            d.state = .Failed { error }
+            fail error
+        },
+    }
+}
+
+priv fn advance_group(
+    mut d: GroupStreamDecoder,
+    mut input: Cursor,
+    fin: bool,
+) -> GroupEvent from { input } fails { CodecError } {
+    match d.state {
+        .Header => match d.header.step(mut input, fin)? {
+            .NeedMore => .NeedMore,
+            .End => fail .Truncated,
+            .Ready { .. } => {
+                let header = decode_payload<GroupHeader>(d.header.payload(), d.version)?
+                d.state = .FrameSize
+                .Header { header }
+            },
+        },
+        .FrameSize => {
+            if d.partial.step(mut input) is .Some(size) {
+                if size > d.max_frame_bytes { fail .TooLarge }
+                d.state = .Frame { left: size }
+                return .FrameStart { size }
+            }
+            if !fin { return .NeedMore }
+            if d.partial.started { fail .Truncated }
+            d.state = .Complete
+            .GroupComplete
+        },
+        .Frame { left } => {
+            if left == 0 {
+                d.state = .FrameSize
+                return .FrameEnd
+            }
+            let n = std.num.min(left, input.remaining())
+            if n == 0 {
+                if fin { fail .Truncated }
+                return .NeedMore
+            }
+            d.state = .Frame { left: left - n }
+            .Chunk { data: input.take(n)? }
+        },
+        .Complete => .GroupComplete,
+        .Failed { error } => fail error,
+    }
+}

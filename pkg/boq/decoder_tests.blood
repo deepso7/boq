@@ -1,0 +1,266 @@
+namespace boq
+
+/// Splits data after every cut and feeds each piece until the decoder wants
+/// more, with FIN on the last. The trace joins payload chunks, so it must not
+/// depend on the cuts.
+priv fn trace_group(data: [u8], cuts: [u64], max_frame: u64) -> str {
+    let d = GroupStreamDecoder.new(.Lite04, max_frame)
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..cuts.len() + 1 {
+        let last = i == cuts.len()
+        let to = if last { data.len() } else { cuts[i] }
+        let input = Cursor.new(data[from..to])
+        from = to
+        loop {
+            match try d.step(mut input, last) {
+                .Ok(event) => match event {
+                    .NeedMore => {
+                        assert input.is_empty() && !last
+                        break
+                    },
+                    .Header { header } => out.push_str("H${header.subscribe_id},${header.group_key} "),
+                    .FrameStart { size } => out.push_str("[$size:"),
+                    .Chunk { data: chunk } => {
+                        assert !chunk.is_empty()
+                        for b in chunk { out.push_hex(b.to_u64(), 2, .Lower) }
+                    },
+                    .FrameEnd => out.push_str("] "),
+                    .GroupComplete => {
+                        out.push_str("done")
+                        break
+                    },
+                },
+                .Err(e) => {
+                    // A failure repeats.
+                    assert (try d.step(mut input, last)).err() == .Some(e)
+                    out.push_str("$e")
+                    return out.to_str() ?? "bad trace"
+                },
+            }
+        }
+    }
+    out.to_str() ?? "bad trace"
+}
+
+priv fn trace_msgs(data: [u8], cuts: [u64], typed: bool, max: u64) -> str {
+    let d = if typed { FrameMsgDecoder.new_typed(max) } else { FrameMsgDecoder.new(max) }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..cuts.len() + 1 {
+        let last = i == cuts.len()
+        let to = if last { data.len() } else { cuts[i] }
+        let input = Cursor.new(data[from..to])
+        from = to
+        loop {
+            match try d.step(mut input, last) {
+                .Ok(event) => match event {
+                    .NeedMore => {
+                        assert input.is_empty() && !last
+                        break
+                    },
+                    .Ready { kind } => {
+                        assert kind.is_some() == typed
+                        if kind is .Some(k) { out.push_str("$k") }
+                        out.push_str("<")
+                        for b in d.payload() { out.push_hex(b.to_u64(), 2, .Lower) }
+                        out.push_str("> ")
+                    },
+                    .End => {
+                        out.push_str("end")
+                        break
+                    },
+                },
+                .Err(e) => {
+                    assert (try d.step(mut input, last)).err() == .Some(e)
+                    out.push_str("$e")
+                    return out.to_str() ?? "bad trace"
+                },
+            }
+        }
+    }
+    out.to_str() ?? "bad trace"
+}
+
+/// Cuts after every byte.
+priv fn every_byte(data: [u8]) -> Vec<u64> { [i for i in 0..data.len()] }
+
+priv fn check_group(text: str, max_frame: u64, want: str) fails { std.Malformed } {
+    let data = hex(text)?
+    assert trace_group(data, [], max_frame) == want
+    assert trace_group(data, every_byte(data), max_frame) == want
+    for cut in 0..data.len() + 1 { assert trace_group(data, [cut], max_frame) == want }
+}
+
+priv fn check_msgs(text: str, typed: bool, max: u64, want: str) fails { std.Malformed } {
+    let data = hex(text)?
+    assert trace_msgs(data, [], typed, max) == want
+    assert trace_msgs(data, every_byte(data), typed, max) == want
+    for cut in 0..data.len() + 1 { assert trace_msgs(data, [cut], typed, max) == want }
+}
+
+priv fn next_random(mut state: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state
+}
+
+test "stream types decode at every split and leave the rest of the input" {
+    for text in ["02", "4002", "80000002", "c000000000000002"] {
+        let wire = hex("$text ff")?
+        let size = wire.len() - 1
+        for cut in 0..size {
+            let d = StreamTypeDecoder.new()
+            let head = Cursor.new(wire.view_of()[..cut])
+            assert d.step(mut head, false)? is .None
+            let tail = Cursor.new(wire.view_of()[cut..])
+            assert d.step(mut tail, true)? == .Some(2)
+            assert tail.remaining() == 1
+            // The answer repeats without reading.
+            assert d.step(mut tail, true)? == .Some(2)
+            assert tail.remaining() == 1
+
+            let cut_off = StreamTypeDecoder.new()
+            let head = Cursor.new(wire.view_of()[..cut])
+            assert (try cut_off.step(mut head, true)) == .Err(.Truncated)
+        }
+    }
+}
+
+test "captured control messages decode at every split, alone and concatenated" {
+    let active = "11 01 04 726f6f6d 02 7039 c01b2b30bc9a1568"
+    let ended = "07 00 04 726f6f6d 00"
+    let active_out = "<0104726f6f6d027039c01b2b30bc9a1568> "
+    let ended_out = "<0004726f6f6d00> "
+    check_msgs(active, false, 65535, "${active_out}end")?
+    check_msgs("$active $ended $active", false, 65535, "$active_out$ended_out${active_out}end")?
+    check_msgs(
+        "12 00 04 726f6f6d 05 766964656f 80 00 43e8 00 00",
+        false,
+        65535,
+        "<0004726f6f6d05766964656f800043e80000> end",
+    )?
+    check_msgs("09 00 c01b2b30bc9a1568", false, 65535, "<00c01b2b30bc9a1568> end")?
+    check_msgs("", false, 65535, "end")?
+    check_msgs("00 00", false, 65535, "<> <> end")?
+}
+
+test "typed replies decode at every split and parse from the yielded body" {
+    check_msgs(
+        "00 05 80 00 00 00 00 01 03 02 05 00",
+        true,
+        65535,
+        "0<8000000000> 1<020500> end",
+    )?
+    let wire = hex("01 03 02 05 00")?
+    let d = FrameMsgDecoder.new_typed(100)
+    let input = Cursor.new(wire)
+    let event = d.step(mut input, false)?
+    assert event == .Ready { kind: .Some(1) }
+    let want: SubscribeReply = .Drop { start: 2, end: 5, code: 0 }
+    assert SubscribeReply.decode_payload(1, d.payload(), .Lite04)? == want
+}
+
+test "FIN inside a control message is an error" {
+    check_msgs("02 00", false, 100, "CodecError.Truncated")?
+    check_msgs("40", false, 100, "CodecError.Truncated")?
+    check_msgs("01 aa 02 bb", false, 100, "<aa> CodecError.Truncated")?
+    // A type with no length, a split type and a split length.
+    check_msgs("01", true, 100, "CodecError.Truncated")?
+    check_msgs("40", true, 100, "CodecError.Truncated")?
+    check_msgs("01 40", true, 100, "CodecError.Truncated")?
+}
+
+test "control messages are limited by their length prefix" {
+    check_msgs("04 01020304", false, 4, "<01020304> end")?
+    check_msgs("05", false, 4, "CodecError.TooLarge")?
+    check_msgs("01 05", true, 4, "CodecError.TooLarge")?
+    check_msgs("ffffffffffffffff", false, 65535, "CodecError.TooLarge")?
+    // The configured limit cannot exceed the protocol's.
+    check_msgs("80010000", false, std.u64.MAX, "CodecError.TooLarge")?
+}
+
+test "groups decode at every split" {
+    // The captured stream after its type byte.
+    check_group("02 00 00 04 67306630 04 67306631", 100, "H0,0 [4:67306630] [4:67306631] done")?
+    check_group("02 03 05", 100, "H3,5 done")?
+    check_group("02 00 00 00 01 aa 00", 100, "H0,0 [0:] [1:aa] [0:] done")?
+    check_group("03 4040 01 4002 aabb", 100, "H64,1 [2:aabb] done")?
+}
+
+test "FIN inside a group header, frame size or payload is an error" {
+    check_group("", 100, "CodecError.Truncated")?
+    check_group("40", 100, "CodecError.Truncated")?
+    check_group("02 00", 100, "CodecError.Truncated")?
+    check_group("02 00 00 40", 100, "H0,0 CodecError.Truncated")?
+    check_group("02 00 00 04", 100, "H0,0 [4:CodecError.Truncated")?
+    check_group("02 00 00 04 6730", 100, "H0,0 [4:6730CodecError.Truncated")?
+}
+
+test "malformed group headers and oversized frames are refused" {
+    check_group("03 00 00 00", 100, "CodecError.TrailingBytes")?
+    check_group("01 00", 100, "CodecError.Truncated")?
+    check_group("11", 100, "CodecError.TooLarge")?
+    check_group("02 00 00 02 aabb 03", 2, "H0,0 [2:aabb] CodecError.TooLarge")?
+    check_group("02 00 00 ffffffffffffffff", 1048576, "H0,0 CodecError.TooLarge")?
+}
+
+test "payload chunks borrow the input and cost no allocation" {
+    let wire = hex("02 00 00 04 67306630")?
+    let d = GroupStreamDecoder.new(.Lite04, 100)
+    let input = Cursor.new(wire)
+    let _ = d.step(mut input, false)?
+    let before = std.perf.heap_allocs()
+    let _ = d.step(mut input, false)?
+    let .Chunk { data } = d.step(mut input, false)? else { fail NotFound {} }
+    let after = std.perf.heap_allocs()
+    assert data.eq(std.bytes.of_str("g0f0"))
+    assert before == after
+}
+
+test "random input never traps and decodes the same however it is split" (seed: u64) {
+    let state = (seed + 1) * 0x9e37_79b9
+    let golden = hex("02 00 00 04 67306630 04 67306631 07 00 04 726f6f6d 00 05 80 00 00 00 00")?
+    for round in 0..200u64 {
+        let data: Vec<u8> = []
+        if round % 2 == 0 {
+            for _ in 0..next_random(mut state) % 40 {
+                // Small bytes reach further than uniform ones.
+                let raw = next_random(mut state)
+                data.push(if raw & 0x300 == 0 { (raw & 255).to_u8() } else { (raw & 7).to_u8() })
+            }
+        } else {
+            for b in golden.view_of() {
+                let raw = next_random(mut state)
+                data.push(if raw & 0x700 == 0 { (raw & 255).to_u8() } else { b })
+            }
+        }
+        let cuts: Vec<u64> = []
+        for i in 0..data.len() {
+            if next_random(mut state) % 3 == 0 { cuts.push(i) }
+        }
+        let bytes = every_byte(data)
+        let group = trace_group(data, [], 64)
+        assert trace_group(data, cuts, 64) == group
+        assert trace_group(data, bytes, 64) == group
+        for typed in [false, true] {
+            let msgs = trace_msgs(data, [], typed, 32)
+            assert trace_msgs(data, cuts, typed, 32) == msgs
+            assert trace_msgs(data, bytes, typed, 32) == msgs
+        }
+
+        let c = Cursor.new(data)
+        let errors = [
+            decode_error<AnnounceInterest>(mut c),
+            decode_error<Announce>(mut c),
+            decode_error<Subscribe>(mut c),
+            decode_error<SubscribeUpdate>(mut c),
+            decode_error<Goaway>(mut c),
+            decode_error<GroupHeader>(mut c),
+            (try SubscribeReply.decode(mut c, .Lite04)).err(),
+        ]
+        assert errors.len() == 7
+        assert c.pos() <= data.len()
+    }
+}

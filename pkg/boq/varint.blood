@@ -1,0 +1,135 @@
+namespace boq
+
+/// Why wire bytes were refused. Payloads stay numeric: failures that can hold
+/// text trip Blood's view_escapes check on borrowed slices (blood#10811).
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    /// The input ends inside a value. More bytes may complete it.
+    Incomplete
+    /// A complete body or a finished stream ends inside a value.
+    Truncated
+    /// An integer or length exceeds its limit.
+    TooLarge
+    InvalidUtf8
+    InvalidPath { error: PathError }
+    InvalidStatus { status: u8 }
+    InvalidRange
+    TooManyHops
+    DuplicateHop
+    UnknownMessage { kind: u64 }
+    /// A body holds bytes after its last field.
+    TrailingBytes
+}
+
+/// A read position in borrowed bytes. A failed read leaves it in place.
+@derive(Copy)
+pub struct Cursor {
+    priv data: [u8]
+    priv at: u64
+}
+
+pub fn Cursor.new(data: [u8]) -> Cursor from { data } { Cursor { data, at: 0 } }
+
+pub fn Cursor.pos(c: Cursor) -> u64 { c.at }
+
+pub fn Cursor.remaining(c: Cursor) -> u64 { c.data.len() - c.at }
+
+pub fn Cursor.is_empty(c: Cursor) -> bool { c.at == c.data.len() }
+
+/// Borrow the next n bytes.
+pub fn Cursor.take(mut c: Cursor, n: u64) -> [u8] from { c } fails { CodecError } {
+    if n > c.remaining() { fail .Incomplete }
+    let from = c.at
+    c.at += n
+    c.data[from..from + n]
+}
+
+/// Require that every byte was read.
+pub fn Cursor.expect_end(c: Cursor) fails { CodecError } {
+    if !c.is_empty() { fail .TrailingBytes }
+}
+
+pub fn encode_u8(mut out: std.bytes.Bytes, value: u8) { out.push_byte(value) }
+
+pub fn decode_u8(mut c: Cursor) -> u8 fails { CodecError } {
+    if c.is_empty() { fail .Incomplete }
+    let value = c.data[c.at]
+    c.at += 1
+    value
+}
+
+/// Append the shortest QUIC varint, or fail TooLarge past MAX_VARINT.
+pub fn encode_varint(mut out: std.bytes.Bytes, value: u64) fails { CodecError } {
+    if value > MAX_VARINT { fail .TooLarge }
+    if value < 0x40 {
+        out.push_byte(value.to_u8())
+    } else if value < 0x4000 {
+        out.push_u16_be((value | 0x4000).to_u16())
+    } else if value < 0x4000_0000 {
+        out.push_u32_be((value | 0x8000_0000).to_u32())
+    } else {
+        out.push_u64_be(value | 0xc000_0000_0000_0000)
+    }
+}
+
+/// Read a QUIC varint. Longer encodings than necessary are valid.
+pub fn decode_varint(mut c: Cursor) -> u64 fails { CodecError } {
+    if c.is_empty() { fail .Incomplete }
+    let first = c.data[c.at]
+    let size = varint_size(first)
+    if size > c.remaining() { fail .Incomplete }
+    let value = (first & 0x3f).to_u64()
+    for i in 1..size { value = (value << 8) | c.data[c.at + i].to_u64() }
+    c.at += size
+    value
+}
+
+/// Total encoded bytes of the varint starting with first.
+priv fn varint_size(first: u8) -> u64 { 1u64 << (first >> 6).to_u64() }
+
+/// None is 0 and Some(v) is v + 1, so Some(MAX_VARINT) fails TooLarge.
+pub fn encode_opt_u64(mut out: std.bytes.Bytes, value: Option<u64>) fails { CodecError } {
+    match value {
+        .None => encode_varint(mut out, 0)?,
+        .Some(v) => {
+            if v >= MAX_VARINT { fail .TooLarge }
+            encode_varint(mut out, v + 1)?
+        },
+    }
+}
+
+pub fn decode_opt_u64(mut c: Cursor) -> Option<u64> fails { CodecError } {
+    let raw = decode_varint(mut c)?
+    if raw == 0 { .None } else { .Some(raw - 1) }
+}
+
+pub fn encode_str(mut out: std.bytes.Bytes, text: str, max_len: u64) fails { CodecError } {
+    if text.len() > max_len { fail .TooLarge }
+    encode_varint(mut out, text.len())?
+    out.push_str(text)
+}
+
+/// Borrow a varint-prefixed byte string. A length past max_len fails TooLarge
+/// as soon as the prefix is readable.
+pub fn decode_bytes(mut c: Cursor, max_len: u64) -> [u8] from { c } fails { CodecError } {
+    let probe = c
+    let size = decode_varint(mut probe)?
+    if size > max_len { fail .TooLarge }
+    if size > probe.remaining() { fail .Incomplete }
+    c.at = probe.at
+    c.take(size)?
+}
+
+/// Read a varint-prefixed UTF-8 string, checking max_len before allocating.
+pub fn decode_str(mut c: Cursor, max_len: u64) -> str fails { CodecError } {
+    let start = c.at
+    let data = decode_bytes(mut c, max_len)?
+    let text = try std.text.from_utf8_slice(data)
+    match move text {
+        .Ok(value) => value,
+        .Err(_) => {
+            c.at = start
+            fail .InvalidUtf8
+        },
+    }
+}

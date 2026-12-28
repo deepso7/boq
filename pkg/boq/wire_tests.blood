@@ -1,0 +1,245 @@
+namespace boq
+
+priv const RELAY_HOP: u64 = 0x1b_2b30_bc9a_1568
+
+/// The message encodes to exactly these bytes and decodes back from them, and
+/// every strict prefix is Incomplete.
+priv fn check_golden<M: Message + std.Eq>(
+    message: M,
+    text: str,
+) fails { CodecError, std.Malformed } {
+    let wire = hex(text)?
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, message, .Lite04)?
+    assert out.view_of().eq(wire)
+    let c = Cursor.new(wire)
+    assert decode_message<M>(mut c, .Lite04)? == message
+    assert c.is_empty()
+    for n in 0..wire.len() {
+        let short = Cursor.new(wire.view_of()[..n])
+        assert decode_error<M>(mut short) == .Some(.Incomplete)
+        assert short.pos() == 0
+    }
+}
+
+priv fn decode_error<M: Message>(mut c: Cursor) -> Option<CodecError> {
+    (try decode_message<M>(mut c, .Lite04)).err()
+}
+
+priv fn check_refused<M: Message>(text: str, want: CodecError) fails { std.Malformed } {
+    let wire = hex(text)?
+    let c = Cursor.new(wire)
+    assert decode_error<M>(mut c) == .Some(want)
+}
+
+priv fn check_reply(reply: SubscribeReply, text: str) fails { CodecError, std.Malformed } {
+    let wire = hex(text)?
+    let out = std.bytes.Bytes.new()
+    reply.encode(mut out, .Lite04)?
+    assert out.view_of().eq(wire)
+    let c = Cursor.new(wire)
+    assert SubscribeReply.decode(mut c, .Lite04)? == reply
+    assert c.is_empty()
+    for n in 0..wire.len() {
+        let short = Cursor.new(wire.view_of()[..n])
+        assert (try SubscribeReply.decode(mut short, .Lite04)) == .Err(.Incomplete)
+    }
+}
+
+priv fn reply_error(text: str) -> Option<CodecError> fails { std.Malformed } {
+    let wire = hex(text)?
+    let c = Cursor.new(wire)
+    (try SubscribeReply.decode(mut c, .Lite04)).err()
+}
+
+test "stream types match the captured first bytes and keep unknown values" {
+    let bidi: Vec<(u64, BidiType)> = [
+        (1, .Announce),
+        (2, .Subscribe),
+        (3, .Fetch),
+        (4, .Probe),
+        (5, .Goaway),
+        (0, .Unknown { raw: 0 }),
+        (6, .Unknown { raw: 6 }),
+    ]
+    for (raw, kind) in bidi {
+        assert BidiType.from_u64(raw) == kind
+        assert kind.to_u64() == raw
+    }
+    let uni: Vec<(u64, UniType)> = [(0, .Group), (1, .Unknown { raw: 1 })]
+    for (raw, kind) in uni {
+        assert UniType.from_u64(raw) == kind
+        assert kind.to_u64() == raw
+    }
+}
+
+test "messages match bytes captured from moq-relay" {
+    check_golden(
+        AnnounceInterest { prefix: Path.empty(), exclude_hop: RELAY_HOP },
+        "09 00 c01b2b30bc9a1568",
+    )?
+    let room = Path.parse("room")?
+    check_golden(
+        Announce { active: true, suffix: room.clone(), hops: [12345, RELAY_HOP] },
+        "11 01 04 726f6f6d 02 7039 c01b2b30bc9a1568",
+    )?
+    check_golden(
+        Announce { active: false, suffix: room.clone(), hops: [] },
+        "07 00 04 726f6f6d 00",
+    )?
+    check_golden(
+        Subscribe {
+            id: 0,
+            broadcast: room.clone(),
+            track: "video",
+            priority: 0,
+            max_age_ms: 1000,
+            start: .None,
+            end: .None,
+        },
+        "12 00 04 726f6f6d 05 766964656f 80 00 43e8 00 00",
+    )?
+    check_golden(GroupHeader { subscribe_id: 0, group_key: 0 }, "02 00 00")?
+    check_reply(
+        .Ok { priority: 0, max_age_ms: 0, start: .None, end: .None },
+        "00 05 80 00 00 00 00",
+    )?
+}
+
+test "every message carries its largest and optional values" {
+    let top = MAX_VARINT
+    check_golden(AnnounceInterest { prefix: Path.parse("a/b")?, exclude_hop: 0 }, "05 03 612f62 00")?
+    // Unknown hops repeat.
+    check_golden(Announce { active: true, suffix: Path.empty(), hops: [0, 0, 7] }, "06 01 00 03 000007")?
+    check_golden(
+        Subscribe {
+            id: top,
+            broadcast: Path.empty(),
+            track: "",
+            priority: -128,
+            max_age_ms: top,
+            start: .Some(0),
+            end: .Some(top - 1),
+        },
+        "1d ffffffffffffffff 00 00 00 00 ffffffffffffffff 01 ffffffffffffffff",
+    )?
+    check_golden(
+        SubscribeUpdate { priority: 127, max_age_ms: 5, start: .Some(3), end: .Some(9) },
+        "05 ff 00 05 04 0a",
+    )?
+    check_golden(Goaway { uri: "" }, "01 00")?
+    check_golden(Goaway { uri: "moq" }, "04 03 6d6f71")?
+    check_golden(
+        GroupHeader { subscribe_id: 64, group_key: top },
+        "0a 4040 ffffffffffffffff",
+    )?
+    check_reply(
+        .Ok { priority: -1, max_age_ms: 64, start: .Some(1), end: .Some(2) },
+        "00 06 7f 00 4040 02 03",
+    )?
+    check_reply(.Drop { start: 2, end: 5, code: 64 }, "01 04 02 05 4040")?
+}
+
+test "priority bytes keep the signed order" {
+    let table: Vec<(i8, u8)> = [(-128, 0), (-1, 0x7f), (0, 0x80), (1, 0x81), (127, 255)]
+    for (priority, raw) in table {
+        assert priority_to_wire(priority) == raw
+        assert priority_from_wire(raw) == priority
+    }
+}
+
+test "the retired order byte is ignored" {
+    let wire = hex("05 80 07 00 00 00")?
+    let c = Cursor.new(wire)
+    let want = SubscribeUpdate { priority: 0, max_age_ms: 0, start: .None, end: .None }
+    assert decode_message<SubscribeUpdate>(mut c, .Lite04)? == want
+}
+
+test "a body must hold exactly its fields" {
+    check_refused<AnnounceInterest>("03 00 00 00", .TrailingBytes)?
+    check_refused<Announce>("04 01 00 00 00", .TrailingBytes)?
+    check_refused<Subscribe>("09 00 00 00 80 00 00 00 00 00", .TrailingBytes)?
+    check_refused<SubscribeUpdate>("06 80 00 00 00 00 00", .TrailingBytes)?
+    check_refused<Goaway>("02 00 00", .TrailingBytes)?
+    check_refused<GroupHeader>("03 00 00 00", .TrailingBytes)?
+    assert reply_error("00 06 80 00 00 00 00 00")? == .Some(.TrailingBytes)
+    assert reply_error("01 04 00 00 00 00")? == .Some(.TrailingBytes)
+
+    // The whole body is here, so more input cannot complete it.
+    check_refused<GroupHeader>("01 00", .Truncated)?
+    check_refused<GroupHeader>("00", .Truncated)?
+    check_refused<Goaway>("02 05 61", .Truncated)?
+    assert reply_error("00 01 80")? == .Some(.Truncated)
+}
+
+test "announcements reject bad statuses, paths and hop chains" {
+    check_refused<Announce>("03 02 00 00", .InvalidStatus { status: 2 })?
+    check_refused<Announce>("03 ff 00 00", .InvalidStatus { status: 255 })?
+    check_refused<Announce>("05 01 02 c0af 00", .InvalidPath { error: .InvalidUtf8 })?
+    check_refused<Announce>("04 01 01 2f 00", .InvalidPath { error: .EmptySegment })?
+    check_refused<Announce>("05 01 00 02 07 07", .DuplicateHop)?
+    // The count alone is enough to refuse.
+    check_refused<Announce>("03 01 00 21", .TooManyHops)?
+    check_refused<Announce>("0a 01 00 ffffffffffffffff", .TooManyHops)?
+
+    let hops: Vec<u64> = [i + 1 for i in 0..32]
+    let out = std.bytes.Bytes.new()
+    let full = Announce { active: true, suffix: Path.empty(), hops: hops.clone() }
+    encode_message(mut out, full, .Lite04)?
+    let c = Cursor.new(out)
+    assert decode_message<Announce>(mut c, .Lite04)? == full
+
+    out.clear()
+    let twice = Announce { active: true, suffix: Path.empty(), hops: [7, 7] }
+    assert (try encode_message(mut out, twice, .Lite04)) == .Err(.DuplicateHop)
+    hops.push(33)
+    let long = Announce { active: true, suffix: Path.empty(), hops: move hops }
+    assert (try encode_message(mut out, long, .Lite04)) == .Err(.TooManyHops)
+    assert out.is_empty()
+}
+
+test "strings and bodies are refused by their length prefix" {
+    // A path of 4097, a URI of 8193 and a body of 65536, none of which arrived.
+    check_refused<AnnounceInterest>("02 5001", .TooLarge)?
+    check_refused<Goaway>("02 6001", .TooLarge)?
+    check_refused<Goaway>("80010000", .TooLarge)?
+    assert reply_error("00 80010000")? == .Some(.TooLarge)
+    check_refused<Subscribe>("09 00 00 01 ff 80 00 00 00 00", .InvalidUtf8)?
+
+    let uri = ""
+    for _ in 0..8192 { uri.push("a") }
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, Goaway { uri: uri.clone() }, .Lite04)?
+    let c = Cursor.new(out)
+    assert decode_message<Goaway>(mut c, .Lite04)?.uri == uri
+    uri.push("a")
+    out.clear()
+    assert (try encode_message(mut out, Goaway { uri: uri.clone() }, .Lite04)) == .Err(.TooLarge)
+
+    // Each field fits, but the body does not.
+    let track = ""
+    for _ in 0..65535 { track.push("a") }
+    let subscribe = Subscribe {
+        id: 0,
+        broadcast: Path.empty(),
+        track: move track,
+        priority: 0,
+        max_age_ms: 0,
+        start: .None,
+        end: .None,
+    }
+    assert (try encode_message(mut out, subscribe, .Lite04)) == .Err(.TooLarge)
+    assert out.is_empty()
+}
+
+test "replies reject unknown types and backwards drop ranges" {
+    assert reply_error("02 00")? == .Some(.UnknownMessage { kind: 2 })
+    assert reply_error("01 03 05 03 00")? == .Some(.InvalidRange)
+    check_reply(.Drop { start: 5, end: 4, code: 0 }, "01 03 05 04 00")?
+    let out = std.bytes.Bytes.new()
+    let backwards: SubscribeReply = .Drop { start: 5, end: 3, code: 0 }
+    assert (try backwards.encode(mut out, .Lite04)) == .Err(.InvalidRange)
+    let huge: SubscribeReply = .Drop { start: 0, end: std.u64.MAX, code: 0 }
+    assert (try huge.encode(mut out, .Lite04)) == .Err(.TooLarge)
+    assert out.is_empty()
+}

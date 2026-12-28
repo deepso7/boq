@@ -1,0 +1,453 @@
+namespace boq
+
+/// Largest message body, whatever the configured limit.
+pub const MAX_MESSAGE_BYTES: u64 = 65535
+pub const MAX_HOPS: u64 = 32
+pub const MAX_GOAWAY_URI_BYTES: u64 = 8192
+
+/// The first varint on a bidirectional stream.
+@derive(Copy, Eq, Show)
+pub enum BidiType {
+    Announce
+    Subscribe
+    Fetch
+    Probe
+    Goaway
+    Unknown { raw: u64 }
+}
+
+pub fn BidiType.from_u64(raw: u64) -> BidiType {
+    match raw {
+        1 => .Announce,
+        2 => .Subscribe,
+        3 => .Fetch,
+        4 => .Probe,
+        5 => .Goaway,
+        _ => .Unknown { raw },
+    }
+}
+
+pub fn BidiType.to_u64(value: BidiType) -> u64 {
+    match value {
+        .Announce => 1,
+        .Subscribe => 2,
+        .Fetch => 3,
+        .Probe => 4,
+        .Goaway => 5,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// The first varint on a unidirectional stream.
+@derive(Copy, Eq, Show)
+pub enum UniType {
+    Group
+    Unknown { raw: u64 }
+}
+
+pub fn UniType.from_u64(raw: u64) -> UniType {
+    if raw == 0 { .Group } else { .Unknown { raw } }
+}
+
+pub fn UniType.to_u64(value: UniType) -> u64 {
+    match value {
+        .Group => 0,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// The fields of a message that travels behind a varint body length.
+/// Use encode_message, decode_message and decode_payload to apply the framing.
+pub trait Message {
+    fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError }
+    /// Takes the body rather than a Cursor: Blood 0.0.26 refuses a mut struct
+    /// that holds a slice when a generic function passes it to a trait operation.
+    fn decode_body(body: [u8], version: Version) -> Self fails { CodecError }
+}
+
+/// Append a length-prefixed message. A failure leaves out unchanged.
+pub fn encode_message<M: Message>(
+    mut out: std.bytes.Bytes,
+    message: M,
+    version: Version,
+) fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    message.encode_body(mut body, version)?
+    push_body(mut out, body)?
+}
+
+/// Read a length-prefixed message. Incomplete means the message has not fully
+/// arrived; every other failure is final. A failure leaves c in place.
+pub fn decode_message<M: Message>(mut c: Cursor, version: Version) -> M fails { CodecError } {
+    let probe = c
+    let message = decode_payload<M>(decode_bytes(mut probe, MAX_MESSAGE_BYTES)?, version)?
+    c.at = probe.at
+    message
+}
+
+/// Read a message from its complete body, such as FrameMsgDecoder.payload.
+pub fn decode_payload<M: Message>(body: [u8], version: Version) -> M fails { CodecError } {
+    M.decode_body(body, version) catch { e => fail complete(e) }
+}
+
+priv fn push_body(mut out: std.bytes.Bytes, body: std.bytes.Bytes) fails { CodecError } {
+    if body.len() > MAX_MESSAGE_BYTES { fail .TooLarge }
+    encode_varint(mut out, body.len())?
+    out.push_bytes(body)
+}
+
+/// Nothing can follow a complete body, so running short inside it is final.
+priv fn complete(error: CodecError) -> CodecError {
+    if error is .Incomplete { .Truncated } else { error }
+}
+
+priv fn encode_path(mut out: std.bytes.Bytes, path: Path) fails { CodecError } {
+    encode_str(mut out, path.as_str(), MAX_PATH_BYTES)?
+}
+
+priv fn decode_path(mut c: Cursor) -> Path fails { CodecError } {
+    let data = decode_bytes(mut c, MAX_PATH_BYTES)?
+    Path.from_bytes(data) catch { error => fail .InvalidPath { error } }
+}
+
+/// The wire orders priorities as unsigned bytes: -128 is 0, 0 is 0x80, 127 is 255.
+priv fn priority_to_wire(priority: i8) -> u8 { (priority.to_i16() + 128).to_u8() }
+
+priv fn priority_from_wire(raw: u8) -> i8 { (raw.to_i16() - 128).to_i8() }
+
+/// Ask for announcements under prefix. A non-zero exclude_hop asks the peer to
+/// skip announcements that passed through that hop.
+@derive(Eq)
+pub struct AnnounceInterest {
+    pub prefix: Path
+    pub exclude_hop: u64
+}
+
+impl Message for AnnounceInterest {
+    fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError } {
+        match version {
+            .Lite04 => {
+                encode_path(mut out, m.prefix)?
+                encode_varint(mut out, m.exclude_hop)?
+            },
+        }
+    }
+
+    fn decode_body(body: [u8], version: Version) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        match version {
+            .Lite04 => {
+                let prefix = decode_path(mut c)?
+                let exclude_hop = decode_varint(mut c)?
+                c.expect_end()?
+                AnnounceInterest { prefix: move prefix, exclude_hop }
+            },
+        }
+    }
+}
+
+/// A broadcast started or ended. Hops run oldest first; 0 is an unknown hop and
+/// may repeat.
+@derive(Eq)
+pub struct Announce {
+    pub active: bool
+    pub suffix: Path
+    pub hops: Vec<u64>
+}
+
+priv fn check_hop(earlier: [u64], hop: u64) fails { CodecError } {
+    if hop == 0 { return }
+    for other in earlier {
+        if other == hop { fail .DuplicateHop }
+    }
+}
+
+impl Message for Announce {
+    fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError } {
+        match version {
+            .Lite04 => {
+                if m.hops.len() > MAX_HOPS { fail .TooManyHops }
+                encode_u8(mut out, if m.active { 1 } else { 0 })
+                encode_path(mut out, m.suffix)?
+                encode_varint(mut out, m.hops.len())?
+                for i in 0..m.hops.len() {
+                    check_hop(m.hops.view_of()[..i], m.hops[i])?
+                    encode_varint(mut out, m.hops[i])?
+                }
+            },
+        }
+    }
+
+    fn decode_body(body: [u8], version: Version) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        match version {
+            .Lite04 => {
+                let status = decode_u8(mut c)?
+                if status > 1 { fail .InvalidStatus { status } }
+                let suffix = decode_path(mut c)?
+                let count = decode_varint(mut c)?
+                if count > MAX_HOPS { fail .TooManyHops }
+                let hops: Vec<u64> = []
+                for _ in 0..count {
+                    let hop = decode_varint(mut c)?
+                    check_hop(hops, hop)?
+                    hops.push(hop)
+                }
+                c.expect_end()?
+                Announce { active: status == 1, suffix: move suffix, hops: move hops }
+            },
+        }
+    }
+}
+
+/// The options shared by Subscribe, SubscribeUpdate and SubscribeReply.Ok.
+@derive(Copy)
+priv struct Delivery {
+    priority: i8
+    max_age_ms: u64
+    start: Option<u64>
+    end: Option<u64>
+}
+
+priv fn encode_delivery(mut out: std.bytes.Bytes, d: Delivery) fails { CodecError } {
+    encode_u8(mut out, priority_to_wire(d.priority))
+    // The retired group-order byte: always 0, ignored on receipt.
+    encode_u8(mut out, 0)
+    encode_varint(mut out, d.max_age_ms)?
+    encode_opt_u64(mut out, d.start)?
+    encode_opt_u64(mut out, d.end)?
+}
+
+priv fn decode_delivery(mut c: Cursor) -> Delivery fails { CodecError } {
+    let priority = priority_from_wire(decode_u8(mut c)?)
+    let _ = decode_u8(mut c)?
+    let max_age_ms = decode_varint(mut c)?
+    let start = decode_opt_u64(mut c)?
+    let end = decode_opt_u64(mut c)?
+    Delivery { priority, max_age_ms, start, end }
+}
+
+/// Request a track's groups. The end group is inclusive.
+@derive(Eq)
+pub struct Subscribe {
+    pub id: u64
+    pub broadcast: Path
+    pub track: str
+    pub priority: i8
+    pub max_age_ms: u64
+    pub start: Option<u64>
+    pub end: Option<u64>
+}
+
+impl Message for Subscribe {
+    fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError } {
+        match version {
+            .Lite04 => {
+                encode_varint(mut out, m.id)?
+                encode_path(mut out, m.broadcast)?
+                encode_str(mut out, m.track, MAX_MESSAGE_BYTES)?
+                encode_delivery(mut out, Delivery {
+                    priority: m.priority,
+                    max_age_ms: m.max_age_ms,
+                    start: m.start,
+                    end: m.end,
+                })?
+            },
+        }
+    }
+
+    fn decode_body(body: [u8], version: Version) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        match version {
+            .Lite04 => {
+                let id = decode_varint(mut c)?
+                let broadcast = decode_path(mut c)?
+                let track = decode_str(mut c, MAX_MESSAGE_BYTES)?
+                let Delivery { priority, max_age_ms, start, end } = decode_delivery(mut c)?
+                c.expect_end()?
+                Subscribe {
+                    id,
+                    broadcast: move broadcast,
+                    track: move track,
+                    priority,
+                    max_age_ms,
+                    start,
+                    end,
+                }
+            },
+        }
+    }
+}
+
+/// Replace a live subscription's options.
+@derive(Copy, Eq, Show)
+pub struct SubscribeUpdate {
+    pub priority: i8
+    pub max_age_ms: u64
+    pub start: Option<u64>
+    pub end: Option<u64>
+}
+
+impl Message for SubscribeUpdate {
+    fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError } {
+        match version {
+            .Lite04 => encode_delivery(mut out, Delivery {
+                priority: m.priority,
+                max_age_ms: m.max_age_ms,
+                start: m.start,
+                end: m.end,
+            })?,
+        }
+    }
+
+    fn decode_body(body: [u8], version: Version) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        match version {
+            .Lite04 => {
+                let Delivery { priority, max_age_ms, start, end } = decode_delivery(mut c)?
+                c.expect_end()?
+                SubscribeUpdate { priority, max_age_ms, start, end }
+            },
+        }
+    }
+}
+
+/// Ask the peer to leave, optionally for another URI. The URI can carry
+/// credentials, so this type has no Show.
+@derive(Eq)
+pub struct Goaway {
+    pub uri: str
+}
+
+impl Message for Goaway {
+    fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError } {
+        match version {
+            .Lite04 => encode_str(mut out, m.uri, MAX_GOAWAY_URI_BYTES)?,
+        }
+    }
+
+    fn decode_body(body: [u8], version: Version) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        match version {
+            .Lite04 => {
+                let uri = decode_str(mut c, MAX_GOAWAY_URI_BYTES)?
+                c.expect_end()?
+                Goaway { uri: move uri }
+            },
+        }
+    }
+}
+
+/// Opens a group stream. Frames follow it until FIN.
+@derive(Copy, Eq, Show)
+pub struct GroupHeader {
+    pub subscribe_id: u64
+    pub group_key: u64
+}
+
+impl Message for GroupHeader {
+    fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError } {
+        match version {
+            .Lite04 => {
+                encode_varint(mut out, m.subscribe_id)?
+                encode_varint(mut out, m.group_key)?
+            },
+        }
+    }
+
+    fn decode_body(body: [u8], version: Version) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        match version {
+            .Lite04 => {
+                let subscribe_id = decode_varint(mut c)?
+                let group_key = decode_varint(mut c)?
+                c.expect_end()?
+                GroupHeader { subscribe_id, group_key }
+            },
+        }
+    }
+}
+
+/// A publisher's answer on a subscribe stream: a type varint, then a
+/// length-prefixed body.
+@derive(Copy, Eq, Show)
+pub enum SubscribeReply {
+    Ok { priority: i8, max_age_ms: u64, start: Option<u64>, end: Option<u64> }
+    /// Groups start through end will not arrive. As upstream allows, end can be
+    /// start - 1, which names no group.
+    Drop { start: u64, end: u64, code: u64 }
+}
+
+/// Append a typed reply. A failure leaves out unchanged.
+pub fn SubscribeReply.encode(
+    reply: SubscribeReply,
+    mut out: std.bytes.Bytes,
+    version: Version,
+) fails { CodecError } {
+    match version {
+        .Lite04 => {
+            let body = std.bytes.Bytes.new()
+            let kind: u64 = match reply {
+                .Ok { priority, max_age_ms, start, end } => {
+                    encode_delivery(mut body, Delivery { priority, max_age_ms, start, end })?
+                    0
+                },
+                .Drop { start, end, code } => {
+                    encode_varint(mut body, start)?
+                    encode_varint(mut body, end)?
+                    if start > end + 1 { fail .InvalidRange }
+                    encode_varint(mut body, code)?
+                    1
+                },
+            }
+            encode_varint(mut out, kind)?
+            push_body(mut out, body)?
+        },
+    }
+}
+
+/// Read a typed reply, with the failure rules of decode_message.
+pub fn SubscribeReply.decode(
+    mut c: Cursor,
+    version: Version,
+) -> SubscribeReply fails { CodecError } {
+    let probe = c
+    let kind = decode_varint(mut probe)?
+    if kind > 1 { fail .UnknownMessage { kind } }
+    let body = decode_bytes(mut probe, MAX_MESSAGE_BYTES)?
+    let reply = SubscribeReply.decode_payload(kind, body, version)?
+    c.at = probe.at
+    reply
+}
+
+/// Read a reply from the type and complete body FrameMsgDecoder yields.
+pub fn SubscribeReply.decode_payload(
+    kind: u64,
+    body: [u8],
+    version: Version,
+) -> SubscribeReply fails { CodecError } {
+    match version {
+        .Lite04 => {
+            let c = Cursor.new(body)
+            let reply = decode_reply_body(kind, mut c) catch { e => fail complete(e) }
+            c.expect_end()?
+            reply
+        },
+    }
+}
+
+priv fn decode_reply_body(kind: u64, mut c: Cursor) -> SubscribeReply fails { CodecError } {
+    match kind {
+        0 => {
+            let Delivery { priority, max_age_ms, start, end } = decode_delivery(mut c)?
+            .Ok { priority, max_age_ms, start, end }
+        },
+        1 => {
+            let start = decode_varint(mut c)?
+            let end = decode_varint(mut c)?
+            if start > end + 1 { fail .InvalidRange }
+            .Drop { start, end, code: decode_varint(mut c)? }
+        },
+        _ => fail .UnknownMessage { kind },
+    }
+}
