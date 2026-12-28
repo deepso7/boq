@@ -1,0 +1,84 @@
+/// What the client commands share: connecting, and noticing that it is time to stop.
+namespace boq_cli
+
+/// Why a command gave up, for the user.
+@derive(Eq, Show)
+pub struct Failure { pub why: str }
+
+/// How long a wait lasts at most, so that signals are noticed.
+pub const TURN: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+/// How long the end may take, to deliver what is left.
+pub const GOODBYE: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+/// Tells the user of something that is no reason to stop.
+pub fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("boq: $text") }
+
+pub fn parse_path(text: str) -> boq.Path fails { Failure } {
+    boq.Path.parse(text) catch { e => fail Failure { why: "invalid path '$text': $e" } }
+}
+
+/// From here on SIGINT and SIGTERM only make `is_stopped` true.
+pub fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Failure } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { e => fail Failure { why: "signals: $e" } }
+}
+
+pub fn unwatch_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    w.close() catch { e => note("signals: $e") }
+}
+
+pub fn is_stopped(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) }
+
+/// `host` and `port` of `host:port`.
+pub fn split_host(addr: str) -> Option<(str, u16)> {
+    let parts = addr.split(":")
+    if parts.len() != 2 || parts[0].is_empty() { return .None }
+    let port: Option<u64> = try std.num.parse_u64(parts[1])
+    let port = port?
+    if port == 0 || port > 65_535 { return .None }
+    .Some((parts[0].clone(), port.to_u16()))
+}
+
+priv fn client_config(ca: Option<str>) -> boq.io.MoqClientConfig needs { std.sys.Fs } fails { Failure } {
+    let config = boq.io.MoqClientConfig {}
+    config.timeout = std.time.seconds(10)
+    if ca is .Some(path) {
+        let roots = boq.io.load_trust_store(path) catch { e => fail Failure { why: "--ca $path: $e" } }
+        return config.with_roots(move roots)
+    }
+    config
+}
+
+/// Connects to `ip:port` or `host:port`. `sni` is the name that the certificate must have. Without it that is the host,
+/// or `localhost` for an IP address.
+pub fn connect(addr: str, ca: Option<str>, sni: Option<str>) -> boq.io.Client
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failure } {
+    let options = boq.io.ClientOptions {}
+    let config = client_config(ca)?
+    let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(addr)
+    if literal is .Some(at) {
+        return boq.io.Client.connect_addr(at, sni ?? "localhost", move config, options) catch { e => fail Failure { why: "connect to $addr: $e" } }
+    }
+    let .Some(name) = sni else {
+        return boq.io.Client.connect(addr, move config, options) catch { e => fail Failure { why: "connect to $addr: $e" } }
+    }
+    // Only connect_addr takes a name of its own, so the host is resolved here.
+    let .Some((host, port)) = split_host(addr) else { fail Failure { why: "'$addr' is neither ip:port nor host:port" } }
+    let found = std.sys.Dns.resolve(host) catch { e => fail Failure { why: "resolve $host: $e" } }
+    let addresses = std.sys.SocketAddr.from_dns(found, port) catch { _ => fail Failure { why: "resolve $host: malformed address" } }
+    let why = "no address"
+    for at in addresses {
+        let config = client_config(ca)?
+        let attempt: Result<boq.io.Client, boq.io.ConnectError> = try boq.io.Client.connect_addr(at, name, move config, options)
+        match move attempt {
+            .Ok(c) => { return c }
+            .Err(e) => { why = "$e" }
+        }
+    }
+    fail Failure { why: "connect to $addr: $why" }
+}
+
+/// One turn of the client. False once the connection has ended; events may be left even then.
+pub fn turn(mut c: boq.io.Client, wait: std.time.Duration) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failure } {
+    c.step(wait) catch { e => fail Failure { why: "connection: $e" } }
+}

@@ -1,0 +1,241 @@
+/// `boq publish`: the time of day, or lines from stdin.
+namespace boq_cli
+
+/// The longest line, which has to fit a frame.
+priv const MAX_LINE: u64 = 16_777_216
+/// Lines read ahead of the network.
+priv const LINES_AHEAD: u64 = 64
+
+priv fn origin_failure(error: boq.OriginError) -> Failure { Failure { why: "publish: $error" } }
+
+/// The track, and the group that is open.
+@derive(Copy)
+priv struct Publication {
+    priv track: boq.TrackId
+    priv group: Option<boq.GroupId> = .None
+}
+
+priv fn announce(mut c: boq.io.Client, args: PublishArgs) -> Publication fails { Failure } {
+    let path = parse_path(args.broadcast)?
+    let broadcast = c.publish_broadcast(path) catch { e => fail origin_failure(e) }
+    let track = c.ensure_track(broadcast, args.track) catch { e => fail origin_failure(e) }
+    Publication { track }
+}
+
+/// Ends the open group, if there is one. A subscriber may give up on one that is open when the next starts.
+priv fn close_group(mut c: boq.io.Client, mut p: Publication) fails { Failure } {
+    if std.mem.replace(mut p.group, .None) is .Some(g) { c.finish_group(g) catch { e => fail origin_failure(e) } }
+}
+
+priv fn open_group(mut c: boq.io.Client, mut p: Publication, key: u64) needs { std.sys.Clock } fails { Failure } {
+    close_group(mut c, mut p)?
+    p.group = .Some(c.begin_group(p.track, key) catch { e => fail origin_failure(e) })
+}
+
+priv fn add_frame(mut c: boq.io.Client, p: Publication, data: [u8]) fails { Failure } {
+    let .Some(g) = p.group else { fail Failure { why: "publish: no open group" } }
+    let _ = c.publish_frame(g, data) catch { e => fail origin_failure(e) }
+}
+
+/// Handles one turn's events, and fails if the relay is gone.
+priv fn pump(mut c: boq.io.Client, wait: std.time.Duration)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bquic.io.Native } fails { Failure } {
+    let open = turn(mut c, wait)?
+    for e in c.take_events() {
+        if e is .Goaway { .. } { note("the relay is going away") }
+    }
+    if !open || c.is_closed() { fail Failure { why: "the relay closed the connection" } }
+}
+
+/// Ends the track, and leaves once every subscriber's data has been handed over and acknowledged.
+priv fn finish(mut c: boq.io.Client, mut p: Publication)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bquic.io.Native } fails { Failure } {
+    close_group(mut c, mut p)?
+    c.end_track(p.track) catch { e => fail origin_failure(e) }
+    let until = std.sys.Clock.now() + GOODBYE.ns.to_u64()
+    pump(mut c, std.time.nanos(0))?
+    while !c.is_drained() {
+        if std.sys.Clock.now() >= until { fail Failure { why: "the relay didn't take the last frames in time" } }
+        // Draining isn't an event, so don't wait long for one.
+        pump(mut c, std.time.nanos(5_000_000))?
+    }
+    c.shutdown(GOODBYE) catch { e => fail Failure { why: "shutdown: $e" } }
+}
+
+/// Publishes the time until `count` ticks, a signal, or the end of the connection.
+priv fn publish_clock(mut c: boq.io.Client, mut p: Publication, count: Option<u64>, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
+    let ticks: u64 = 0
+    let minute: Option<u64> = .None
+    let wall = std.sys.Clock.wall()
+    let second = unix_seconds(wall)
+    loop {
+        if minute != .Some(second / 60) {
+            // Minutes since the epoch, so that keys go on growing if the publisher restarts.
+            minute = .Some(second / 60)
+            open_group(mut c, mut p, second / 60)?
+            add_frame(mut c, p, minute_prefix(second))?
+        }
+        add_frame(mut c, p, second_text(second))?
+        ticks += 1
+        if count == .Some(ticks) { return }
+
+        // Serve the relay all the way to the next second. Waiting on the monotonic clock means that setting the wall clock
+        // back doesn't stall the track.
+        let next = second + 1
+        let left = std.num.max<i64>(next.to_i64() * NS_PER_SECOND - wall.ns, 0).to_u64()
+        let until = std.sys.Clock.now() + std.num.min<u64>(left, NS_PER_SECOND.to_u64())
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { break }
+            pump(mut c, std.time.nanos(std.num.min<u64>(until - now, TURN.ns.to_u64())))?
+            if is_stopped(signals) { return }
+        }
+        // It may be later than that, but no second comes twice.
+        wall = std.sys.Clock.wall()
+        second = std.num.max<u64>(unix_seconds(wall), next)
+    }
+}
+
+/// What the task that reads stdin passes on. The channel closes at the end.
+pub enum Input {
+    Line { data: Vec<u8> }
+    Broken { why: str }
+}
+
+/// Takes the complete lines off the front of `buf`, without their newlines.
+pub fn take_lines(mut buf: std.bytes.Bytes) -> Vec<Vec<u8>> {
+    let lines: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..buf.len() {
+        if buf.view_of()[i] == '\n' {
+            lines.push(std.slice.to_vec(buf.view_of()[start..i]))
+            start = i + 1
+        }
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(buf.view_of()[start..])
+        buf = move rest
+    }
+    lines
+}
+
+/// Returns false if nobody wants more.
+priv fn pass_on(lines: std.sync.Channel<Input>, waker: bquic.io.Waker, move item: Input) -> bool {
+    let sent = lines.send(move item).is_ok()
+    waker.wake()
+    sent
+}
+
+pub fn read_lines(lines: std.sync.Channel<Input>, waker: bquic.io.Waker) needs { std.sys.Stdio } {
+    defer {
+        lines.close()
+        waker.wake()
+    }
+    // The part of a line that has no newline yet is kept apart, so that it's searched only once.
+    let partial = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            e => {
+                let _ = pass_on(lines, waker, .Broken { why: "$e" })
+                return
+            }
+        }
+        if n == 0 { break }
+        let found = take_lines(mut chunk)
+        for line in found {
+            // Only the first of them has a beginning from before.
+            let whole = std.mem.take(mut partial)
+            whole.push_bytes(line)
+            if !pass_on(lines, waker, .Line { data: whole.into_vec() }) { return }
+        }
+        partial.push_bytes(chunk)
+        if partial.len() > MAX_LINE {
+            let _ = pass_on(lines, waker, .Broken { why: "a line is longer than $MAX_LINE bytes" })
+            return
+        }
+    }
+    if !partial.is_empty() { let _ = pass_on(lines, waker, .Line { data: partial.into_vec() }) }
+}
+
+/// Publishes lines until the end of them, `count`, or a signal.
+priv fn publish_lines(mut c: boq.io.Client, mut p: Publication, args: PublishArgs, lines: std.sync.Channel<Input>, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
+    let every = args.group_every ?? 10
+    // Continues above the keys of an earlier run.
+    let key = std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64()
+    let total: u64 = 0
+    let in_group: u64 = 0
+    loop {
+        if is_stopped(signals) { return }
+        // The engine drops the oldest groups when it is behind. A file can wait instead.
+        if p.group.is_none() && !c.is_drained() {
+            pump(mut c, std.time.nanos(2_000_000))?
+            continue
+        }
+        match move lines.try_recv() {
+            .Ok(.Line { data }) => {
+                if p.group.is_none() {
+                    open_group(mut c, mut p, key)?
+                    key += 1
+                }
+                add_frame(mut c, p, data)?
+                total += 1
+                in_group += 1
+                if in_group == every {
+                    close_group(mut c, mut p)?
+                    in_group = 0
+                }
+                if args.count == .Some(total) { return }
+                pump(mut c, std.time.nanos(0))?
+            }
+            .Ok(.Broken { why }) => fail Failure { why: "stdin: $why" }
+            .Err(.Closed) => { return }
+            .Err(.Empty) => pump(mut c, TURN)?
+        }
+    }
+}
+
+priv fn publish_stdin(mut c: boq.io.Client, mut p: Publication, args: PublishArgs, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native } fails { Failure } {
+    let waker = c.waker() catch { e => fail Failure { why: "waker: $e" } }
+    defer waker.release()
+    let lines: std.sync.Channel<Input> = std.sync.Channel.new(LINES_AHEAD)
+    defer lines.release()
+    scope {
+        let reader = fork { read_lines(lines, waker) }
+        let result: Result<(), Failure> = try {
+            publish_lines(mut c, mut p, args, lines, signals)?
+            finish(mut c, mut p)?
+        }
+        let ended = lines.is_closed()
+        lines.close()
+        if !ended {
+            // The reader may be waiting for input that never comes, and nothing can interrupt that but the end of the process.
+            if result is .Err(f) {
+                note(f.why)
+            }
+            std.sys.Process.exit(if result.is_ok() { 0 } else { 1 })
+        }
+        reader.join_ok()
+        result?
+    }
+}
+
+pub fn publish(args: PublishArgs)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native }
+    fails { Failure } {
+    let c = connect(args.addr, args.ca, args.sni)?
+    defer c.close()
+    let signals = watch_signals()?
+    defer unwatch_signals(move signals)
+    let p = announce(mut c, args)?
+    if args.clock {
+        publish_clock(mut c, mut p, args.count, signals)?
+        finish(mut c, mut p)?
+    } else {
+        publish_stdin(mut c, mut p, args, signals)?
+    }
+}

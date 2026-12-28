@@ -1,3 +1,45 @@
+/// `boq`: a relay, a publisher and a subscriber for moq-lite-04 over QUIC.
 namespace boq_cli
 
-pub fn main() -> u8 { 0 }
+/// Serves until SIGINT or SIGTERM.
+priv fn relay(args: RelayArgs)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
+    let at = std.sys.SocketAddr.parse(args.listen) catch { _ => fail Failure { why: "--listen takes ip:port, not '${args.listen}'" } }
+    let identity = boq.io.load_server_identity(args.cert, args.key) catch { e => fail Failure { why: "certificate: $e" } }
+    let options = boq.io.RelayOptions { hop_id: args.hop_id ?? 0 }
+    let r = boq.io.Relay.listen(at, boq.io.MoqServerConfig.new(move identity), options) catch { e => fail Failure { why: "listen on ${args.listen}: $e" } }
+    defer r.close()
+    let signals = watch_signals()?
+    defer unwatch_signals(move signals)
+    std.sys.Stdio.eprintln("listening ${r.local_address().text()}")
+    while !is_stopped(signals) {
+        if !(r.step(TURN) catch { e => fail Failure { why: "relay: $e" } }) { break }
+        let _ = r.take_events()
+    }
+    // Every connection is closed even if this fails. A client that vanished can't acknowledge anything, which is no
+    // failure of the relay's.
+    r.shutdown(std.time.seconds(2)) catch {
+        bquic.io.Error.Timeout => note("some clients didn't answer, so their last frames may be lost")
+        e => fail Failure { why: "shutdown: $e" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        try {
+            match parse_args(std.os.args())? {
+                .Relay(a) => relay(a)?
+                .Publish(a) => publish(a)?
+                .Subscribe(a) => subscribe(a)?
+                .Announced(a) => announced(a)?
+            }
+            0
+        } catch {
+            Failure { why } => {
+                std.sys.Stdio.eprintln("boq: $why")
+                1
+            }
+            u => cli.report(u)
+        }
+    }
+}
