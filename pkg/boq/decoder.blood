@@ -184,7 +184,7 @@ pub enum GroupEvent {
 }
 
 @derive(Copy)
-priv enum GroupState {
+priv enum GroupDecState {
     Header
     FrameSize
     Frame { left: u64 }
@@ -201,7 +201,7 @@ pub struct GroupStreamDecoder {
     priv max_frame_bytes: u64
     priv header: FrameMsgDecoder
     priv partial: PartialVarint
-    priv state: GroupState
+    priv state: GroupDecState
 }
 
 pub fn GroupStreamDecoder.new(version: Version, max_frame_bytes: u64) -> GroupStreamDecoder {
