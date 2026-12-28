@@ -42,9 +42,74 @@ priv fn leave(mut c: boq.io.Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
     c.shutdown(GOODBYE) catch { e => note("shutdown: $e") }
 }
 
-/// Writes at once, for whoever reads along. False if nobody does any more.
-priv fn print(data: [u8]) -> bool needs { std.sys.Stdio } fails { Failure } {
-    std.sys.Stdio.write_out_or_broken_pipe(data) catch { e => fail Failure { why: "$e" } }
+/// Lines that wait for whoever reads stdout. After that the relay has to wait too.
+priv const LINES_BEHIND: u64 = 64
+/// How long a signal leaves stdout to take the lines that wait.
+priv const LAST_LINES: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+/// The way to the task that writes stdout. A write to a full pipe can't be interrupted, so the task that watches for
+/// signals never does one.
+priv struct Output {
+    priv lines: std.sync.Channel<std.bytes.Bytes>
+    /// Gets one item when the writer stops: why it failed, if it did.
+    priv ended: std.sync.Channel<Option<str>>
+    priv signalled: std.sync.Atomic<bool>
+}
+
+/// Writes each line at once, for whoever reads along, until there are no more or nobody reads them.
+priv fn write_lines(lines: std.sync.Channel<std.bytes.Bytes>, ended: std.sync.Channel<Option<str>>, waker: bquic.io.Waker) needs { std.sys.Stdio } {
+    let failure: Option<str> = .None
+    loop {
+        let .Ok(line) = try lines.recv() else { break }
+        let reads = std.sys.Stdio.write_out_or_broken_pipe(line) catch {
+            e => {
+                failure = .Some("$e")
+                false
+            }
+        }
+        if !reads { break }
+    }
+    lines.close()
+    let _ = ended.send(move failure)
+    waker.wake()
+}
+
+/// Waits a moment, and returns whether a signal came.
+priv fn wait_for_signal(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { Failure } {
+    (std.sys.Signals.wait(signals, .Some(5_000_000)) catch { e => fail Failure { why: "signals: $e" } }).is_some()
+}
+
+/// Passes a line to the writer. False if it is time to stop: nobody reads any more, or a signal came while stdout was full.
+priv fn Output.print(o: Output, move line: std.bytes.Bytes, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { Failure } {
+    let next = move line
+    loop {
+        match move o.lines.try_send(move next) {
+            .Ok(_) => { return true }
+            .Err(.Closed { .. }) => { return false }
+            .Err(.Full { item }) => { next = move item }
+        }
+        if wait_for_signal(signals)? {
+            o.signalled.store(true, .Relaxed)
+            return false
+        }
+    }
+}
+
+/// Waits until the writer has written the rest, and returns whether it has. False if a signal came and stdout is still full.
+priv fn Output.finish(o: Output, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, std.sys.Clock } fails { Failure } {
+    o.lines.close()
+    let since = std.sys.Clock.now()
+    loop {
+        if o.ended.try_recv() is .Ok(failure) {
+            if failure is .Some(why) { fail Failure { why } }
+            return true
+        }
+        if o.signalled.load(.Relaxed) && std.sys.Clock.now() >= since + LAST_LINES.ns.to_u64() { return false }
+        if wait_for_signal(signals)? && !o.signalled.load(.Relaxed) {
+            o.signalled.store(true, .Relaxed)
+            since = std.sys.Clock.now()
+        }
+    }
 }
 
 /// Whether an end that wasn't the publisher's own is a failure: if it came before anything, or before what was asked for.
@@ -53,9 +118,9 @@ priv fn check_end(why: str, printed: u64, count: Option<u64>) needs { std.sys.St
     note(why)
 }
 
-priv fn print_track(mut c: boq.io.Client, sub: u64, args: SubscribeArgs, signals: std.sys.SignalWatcher)
+priv fn print_track(mut c: boq.io.Client, o: Output, sub: u64, clock: bool, count: Option<u64>, signals: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
-    let printer = Printer.new(args.clock)
+    let printer = Printer.new(clock)
     let printed: u64 = 0
     loop {
         // The last events come when the connection has already ended.
@@ -68,23 +133,23 @@ priv fn print_track(mut c: boq.io.Client, sub: u64, args: SubscribeArgs, signals
                         continue
                     }
                     let .Some(line) = printer.line(group_id, frame_idx, data) else { continue }
-                    if !print(line)? { return }
+                    if !o.print(move line, signals)? { return }
                     printed += 1
-                    if args.count == .Some(printed) { return }
+                    if count == .Some(printed) { return }
                 }
                 .GroupEnded { group_id, .. } => printer.forget(group_id)
                 .GroupStarted { .. } => printer.prefixes.retain { x => c.origin().group(x.group).is_some() }
                 .SubscribeDrop { start, end, code, .. } => note("groups $start to $end were dropped (code $code)")
                 .TrackEnded { sub_id, .. } if sub_id == sub => {
-                    if args.count.is_some() { check_end("the track ended", printed, args.count)? }
+                    if count.is_some() { check_end("the track ended", printed, count)? }
                     return
                 }
                 .SubCancelled { sub_id, code, .. } if sub_id == sub => {
-                    check_end("the subscription was cancelled (code $code)", printed, args.count)?
+                    check_end("the subscription was cancelled (code $code)", printed, count)?
                     return
                 }
                 .SessionClosed(_) => {
-                    check_end("the relay closed the connection", printed, args.count)?
+                    check_end("the relay closed the connection", printed, count)?
                     return
                 }
                 .Goaway { .. } => note("the relay is going away")
@@ -92,30 +157,75 @@ priv fn print_track(mut c: boq.io.Client, sub: u64, args: SubscribeArgs, signals
             }
         }
         if !open {
-            check_end("the relay closed the connection", printed, args.count)?
+            check_end("the relay closed the connection", printed, count)?
             return
         }
-        if is_stopped(signals) { return }
+        if o.lines.is_closed() { return }
+        if is_stopped(signals) {
+            o.signalled.store(true, .Relaxed)
+            return
+        }
+    }
+}
+
+/// What to print.
+@derive(Copy)
+priv enum Source {
+    Track { sub: u64, clock: bool, count: Option<u64> }
+    Announcements { count: Option<u64> }
+}
+
+/// Prints until the source, its count, the reader of stdout or a signal ends it, and closes the connection.
+priv fn print_all(mut c: boq.io.Client, source: Source, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native } fails { Failure } {
+    // A closed pipe is then an error from write, and the connection can end properly.
+    std.sys.Process.ignore_sigpipe()
+    let waker = c.waker() catch { e => fail Failure { why: "waker: $e" } }
+    defer waker.release()
+    let o = Output { lines: std.sync.Channel.new(LINES_BEHIND), ended: std.sync.Channel.new(1), signalled: std.sync.Atomic.new(false) }
+    defer {
+        let Output { lines, ended, .. } = o
+        lines.release()
+        ended.release()
+    }
+    scope {
+        let writer = fork { write_lines(o.lines, o.ended, waker) }
+        let result: Result<(), Failure> = try {
+            match source {
+                .Track { sub, clock, count } => {
+                    print_track(mut c, o, sub, clock, count, signals)?
+                    c.unsubscribe(sub)
+                }
+                .Announcements { count } => print_announcements(mut c, o, count, signals)?
+            }
+            leave(mut c)
+        }
+        let written: Result<bool, Failure> = try o.finish(signals)
+        if written is .Ok(false) {
+            // Nothing can interrupt the writer but the end of the process.
+            if result is .Err(f) { note(f.why) }
+            note("stdout is blocked, so the last lines are lost")
+            std.sys.Process.exit(if result.is_ok() { 0 } else { 1 })
+        }
+        writer.join_ok()
+        result?
+        let _ = written?
     }
 }
 
 pub fn subscribe(args: SubscribeArgs)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, bquic.io.Native }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native }
     fails { Failure } {
     let path = parse_path(args.broadcast)?
     let c = connect(args.addr, args.ca, args.sni)?
     defer c.close()
     let signals = watch_signals()?
     defer unwatch_signals(move signals)
-    // A closed pipe is then an error from write, and the connection can end properly.
-    std.sys.Process.ignore_sigpipe()
     let sub = c.subscribe(path, args.track, 0, NO_MAX_AGE_MS, .None, .None) catch { e => fail Failure { why: "subscribe: $e" } }
-    print_track(mut c, sub, args, signals)?
-    c.unsubscribe(sub)
-    leave(mut c)
+    print_all(mut c, .Track { sub, clock: args.clock, count: args.count }, signals)?
 }
 
-priv fn print_announcements(mut c: boq.io.Client, count: Option<u64>, signals: std.sys.SignalWatcher)
+priv fn print_announcements(mut c: boq.io.Client, o: Output, count: Option<u64>, signals: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
     let printed: u64 = 0
     loop {
@@ -124,7 +234,9 @@ priv fn print_announcements(mut c: boq.io.Client, count: Option<u64>, signals: s
             match event {
                 .Announced { path, active, .. } => {
                     let sign = if active { "+" } else { "-" }
-                    if !print("$sign ${path.as_str()}\n")? { return }
+                    let line = std.bytes.Bytes.new()
+                    line.push_str("$sign ${path.as_str()}\n")
+                    if !o.print(move line, signals)? { return }
                     printed += 1
                     if count == .Some(printed) { return }
                 }
@@ -133,20 +245,22 @@ priv fn print_announcements(mut c: boq.io.Client, count: Option<u64>, signals: s
             }
         }
         if !open || c.is_closed() { fail Failure { why: "the relay closed the connection" } }
-        if is_stopped(signals) { return }
+        if o.lines.is_closed() { return }
+        if is_stopped(signals) {
+            o.signalled.store(true, .Relaxed)
+            return
+        }
     }
 }
 
 pub fn announced(args: AnnouncedArgs)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, bquic.io.Native }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native }
     fails { Failure } {
     let prefix = parse_path(args.prefix)?
     let c = connect(args.addr, args.ca, args.sni)?
     defer c.close()
     let signals = watch_signals()?
     defer unwatch_signals(move signals)
-    std.sys.Process.ignore_sigpipe()
     let _ = c.watch_announcements(prefix) catch { e => fail Failure { why: "announcements: $e" } }
-    print_announcements(mut c, args.count, signals)?
-    leave(mut c)
+    print_all(mut c, .Announcements { count: args.count }, signals)?
 }

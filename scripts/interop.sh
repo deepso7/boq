@@ -19,22 +19,26 @@ tick='^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5
 mkdir -p "$dir"
 logs=$(mktemp -d "$dir/logs.XXXXXXXX")
 status=1
+utc_now() { date -u '+%Y-%m-%d %H:%M:%S'; }
+started=$(utc_now)
 
-# Ends this shell's background jobs. Relays that ignore SIGTERM for long are killed.
+# reap TENTHS: ends this shell's background jobs, and kills those that ignore SIGTERM for that many tenths of a second.
+# Cells get less time than the whole script, so that none is killed before it has ended its own children.
 reap() {
     local pids i
     pids=$(jobs -p)
     [[ -n $pids ]] || return 0
     kill $pids 2>/dev/null || true
-    for i in {1..20}; do
+    for ((i = 0; i < $1; i++)); do
         [[ -n $(jobs -pr) ]] || return 0
         sleep 0.1
     done
     kill -9 $(jobs -pr) 2>/dev/null || true
+    wait
 }
 cleanup() {
     trap - EXIT INT TERM
-    reap 2>/dev/null
+    reap 20 2>/dev/null
     if [[ $status == 0 && -z ${KEEP_LOGS:-} ]]; then rm -rf "$logs"; else echo "logs: $logs"; fi
     exit "$status"
 }
@@ -82,11 +86,15 @@ finished() {
     wait "$2" || { echo "exit status $?"; return 1; }
 }
 has_lines() { [[ $(wc -l <"$1") -ge $2 ]]; }
-# ticks FILE MIN: at least MIN lines, each of them a time, and each later than the one before.
+# ticks FILE MIN: at least MIN lines, each of them a time during this run, and each later than the one before.
 ticks() {
+    local now first last
     has_lines "$1" "$2" || { echo "$(wc -l <"$1") of $2 ticks"; return 1; }
     ! grep -Evq "$tick" "$1" || { echo "malformed tick"; return 1; }
     LC_ALL=C sort -cu "$1" 2>/dev/null || { echo "ticks out of order"; return 1; }
+    # Times in this format sort as text.
+    now=$(utc_now) first=$(head -1 "$1") last=$(tail -1 "$1")
+    [[ ! $first < $started && ! $last > $now ]] || { echo "ticks from $first to $last, but the run was from $started to $now"; return 1; }
 }
 upstream() { # PORT BROADCAST publish|subscribe
     exec "$clock_bin" --connect "moqt://localhost:$1" --connect-tls-root "$ca" --connect-version moq-lite-04 --broadcast "$2" "$3"
@@ -94,40 +102,49 @@ upstream() { # PORT BROADCAST publish|subscribe
 
 # --- Cells. Each runs in a shell of its own, and prints why it failed. ---
 
+# Every cell has a broadcast of its own, so that none can pass with another's data.
+
+# await_broadcast NAME PORT BROADCAST: waits until boq sees exactly that broadcast announced.
+await_broadcast() {
+    "$boq" announced "127.0.0.1:$2" "$3" --ca "$ca" --count 1 >"$logs/$1.ann" 2>"$logs/$1.ann.err" &
+    finished 15 $! || return 1
+    [[ $(cat "$logs/$1.ann") == "+ $3" ]] || { echo "expected '+ $3'"; return 1; }
+}
 cell1() {
-    "$boq" subscribe "127.0.0.1:$moq_port" clock seconds --ca "$ca" --clock --count 3 >"$logs/cell1.out" 2>"$logs/cell1.err" &
+    upstream "$moq_port" clock-c1 publish >"$logs/cell1.pub" 2>&1 &
+    await_broadcast cell1 "$moq_port" clock-c1 || return 1
+    "$boq" subscribe "127.0.0.1:$moq_port" clock-c1 seconds --ca "$ca" --clock --count 3 >"$logs/cell1.out" 2>"$logs/cell1.err" &
     finished 15 $! && ticks "$logs/cell1.out" 3
 }
 cell2() {
-    upstream "$moq_port" boq-clock subscribe >"$logs/cell2.out" 2>"$logs/cell2.err" &
-    "$boq" publish "127.0.0.1:$moq_port" boq-clock seconds --ca "$ca" --clock --count 5 2>"$logs/cell2.pub" &
-    local publisher=$!
-    finished 20 $publisher || return 1
+    upstream "$moq_port" clock-c2 subscribe >"$logs/cell2.out" 2>"$logs/cell2.err" &
+    "$boq" publish "127.0.0.1:$moq_port" clock-c2 seconds --ca "$ca" --clock --count 5 2>"$logs/cell2.pub" &
+    finished 20 $! || return 1
     until_true 3 has_lines "$logs/cell2.out" 3 || true
     ticks "$logs/cell2.out" 3
 }
 cell3() {
-    upstream "$boq_port" clock subscribe >"$logs/cell3.out" 2>"$logs/cell3.err" &
+    upstream "$boq_port" clock-c3 publish >"$logs/cell3.pub" 2>&1 &
+    upstream "$boq_port" clock-c3 subscribe >"$logs/cell3.out" 2>"$logs/cell3.err" &
     until_true 15 has_lines "$logs/cell3.out" 3 || true
     ticks "$logs/cell3.out" 3
 }
 cell4() {
-    "$boq" publish "127.0.0.1:$boq_port" boq-clock seconds --ca "$ca" --clock --count 5 2>"$logs/cell4.pub" &
+    "$boq" publish "127.0.0.1:$boq_port" clock-c4 seconds --ca "$ca" --clock --count 5 2>"$logs/cell4.pub" &
     local publisher=$!
-    "$boq" announced "localhost:$boq_port" boq-clock --ca "$ca" --count 1 >"$logs/cell4.ann" 2>"$logs/cell4.err" &
-    finished 10 $! || return 1
-    "$boq" subscribe "127.0.0.1:$boq_port" boq-clock seconds --ca "$ca" --clock --count 3 >"$logs/cell4.out" 2>>"$logs/cell4.err" &
+    await_broadcast cell4 "$boq_port" clock-c4 || return 1
+    "$boq" subscribe "127.0.0.1:$boq_port" clock-c4 seconds --ca "$ca" --clock --count 3 >"$logs/cell4.out" 2>"$logs/cell4.err" &
     finished 15 $! && finished 15 $publisher && ticks "$logs/cell4.out" 3
 }
 announced() { # NAME PORT
-    "$boq" announced "127.0.0.1:$2" clock --ca "$ca" --count 1 >"$logs/$1.out" 2>"$logs/$1.err" &
-    finished 15 $! || return 1
-    [[ $(cat "$logs/$1.out") == "+ clock" ]] || { echo "expected '+ clock'"; return 1; }
+    upstream "$2" clock-ann publish >"$logs/$1.pub" 2>&1 &
+    await_broadcast "$1" "$2" clock-ann || return 1
+    cp "$logs/$1.ann" "$logs/$1.out"
 }
 cell5a() { announced cell5a "$moq_port"; }
 cell5b() { announced cell5b "$boq_port"; }
 
-# --- Relays, and an upstream publisher on each ---
+# --- Relays ---
 
 plain() { sed $'s/\033\\[[0-9;]*m//g' "$1"; }
 moq_listening() { moq_port=$(plain "$logs/moq-relay.log" | sed -n 's/.* listening addr=127\.0\.0\.1:\([0-9]*\).*/\1/p' | head -1); [[ -n $moq_port ]]; }
@@ -140,14 +157,6 @@ moq_pid=$!
 boq_pid=$!
 until_true 10 moq_listening || { echo "moq-relay didn't start"; cat "$logs/moq-relay.log"; exit; }
 until_true 10 boq_listening || { echo "boq relay didn't start"; cat "$logs/boq-relay.log"; exit; }
-upstream "$moq_port" clock publish >"$logs/moq-publisher.log" 2>&1 &
-upstream "$boq_port" clock publish >"$logs/boq-publisher.log" 2>&1 &
-
-"$boq" announced "127.0.0.1:$moq_port" clock --ca "$ca" --count 1 >"$logs/ready.moq" 2>&1 &
-ready1=$!
-"$boq" announced "127.0.0.1:$boq_port" clock --ca "$ca" --count 1 >"$logs/ready.boq" 2>&1 &
-ready2=$!
-{ finished 15 $ready1 && finished 15 $ready2; } || { echo "the upstream publishers weren't announced"; exit; }
 
 names=(cell1 cell2 cell3 cell4 cell5a cell5b)
 titles=(
@@ -161,7 +170,7 @@ titles=(
 pids=()
 for name in "${names[@]}"; do
     (
-        trap 'code=$?; trap - EXIT; reap 2>/dev/null; exit $code' EXIT
+        trap 'code=$?; trap - EXIT; reap 5 2>/dev/null; exit $code' EXIT
         trap 'exit 1' TERM
         "$name"
     ) >"$logs/$name.why" 2>&1 &

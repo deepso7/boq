@@ -88,6 +88,7 @@ pub fn parse_args(words: Vec<str>) -> Command fails { cli.Usage } {
             if a.hop_id is .Some(id) && (id == 0 || id > boq.MAX_VARINT) { fail cli.refuse("error: --hop-id must be from 1 to ${boq.MAX_VARINT}\n") }
         }
         .Publish(a) => {
+            check_addr(a.addr)?
             check_path(a.broadcast, false)?
             check_positive("--count", a.count)?
             check_positive("--group-every", a.group_every)?
@@ -96,15 +97,21 @@ pub fn parse_args(words: Vec<str>) -> Command fails { cli.Usage } {
             if (a.group_every ?? 1) > most { fail cli.refuse("error: --group-every can be at most $most\n") }
         }
         .Subscribe(a) => {
+            check_addr(a.addr)?
             check_path(a.broadcast, false)?
             check_positive("--count", a.count)?
         }
         .Announced(a) => {
+            check_addr(a.addr)?
             check_path(a.prefix, true)?
             check_positive("--count", a.count)?
         }
     }
     command
+}
+
+priv fn check_addr(text: str) fails { cli.Usage } {
+    if !is_relay_addr(text) { fail cli.refuse("error: the relay's address must be ip:port, [ipv6]:port or host:port, not '$text'\n") }
 }
 
 priv fn check_path(text: str, may_be_empty: bool) fails { cli.Usage } {

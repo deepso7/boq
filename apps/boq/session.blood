@@ -32,10 +32,21 @@ pub fn is_stopped(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { 
 pub fn split_host(addr: str) -> Option<(str, u16)> {
     let parts = addr.split(":")
     if parts.len() != 2 || parts[0].is_empty() { return .None }
+    // Brackets are for IPv6 addresses, which SocketAddr parses.
+    if parts[0].contains("[") || parts[0].contains("]") { return .None }
     let port: Option<u64> = try std.num.parse_u64(parts[1])
     let port = port?
     if port == 0 || port > 65_535 { return .None }
     .Some((parts[0].clone(), port.to_u16()))
+}
+
+/// Whether a client can connect to `addr`: `ip:port`, `[ipv6]:port` or `host:port`, with a port from 1 to 65535.
+pub fn is_relay_addr(addr: str) -> bool {
+    match try std.sys.SocketAddr.parse(addr) {
+        .Ok(.V4 { port, .. }) => port != 0
+        .Ok(.V6 { port, .. }) => port != 0
+        .Err(_) => split_host(addr).is_some()
+    }
 }
 
 priv fn client_config(ca: Option<str>) -> boq.io.MoqClientConfig needs { std.sys.Fs } fails { Failure } {

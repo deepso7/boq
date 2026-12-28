@@ -21,6 +21,8 @@ blood test
 blood build apps/boq -o ./boq
 ```
 
+`blood test` runs 132 tests, some of them over real QUIC on localhost. `blood lint` has no findings.
+
 ## Quickstart
 
 A relay needs a certificate. This makes one for `localhost`:
@@ -49,7 +51,7 @@ boq subscribe <addr> <broadcast> <track> [--ca <pem>] [--sni <name>] [--count <n
 boq announced <addr> [prefix]            [--ca <pem>] [--sni <name>] [--count <n>]
 ```
 
-- `<addr>` is `ip:port` or `host:port`. The relay's certificate must be for `--sni`, which defaults to the host, or to
+- `<addr>` is `ip:port`, `[ipv6]:port` or `host:port`, with a port from 1 to 65535. The relay's certificate must be for `--sni`, which defaults to the host, or to
   `localhost` for an IP address. `--ca` replaces the system's trusted certificates.
 - `relay` prints `listening <addr>` to stderr once it serves. Port 0 picks a free port.
 - `publish` sends each line of stdin as a frame, and starts a new group every `--group-every` lines (10).
@@ -58,9 +60,14 @@ boq announced <addr> [prefix]            [--ca <pem>] [--sni <name>] [--count <n
   with `YYYY-MM-DD HH:MM:` as the first frame and the seconds, `00` to `59`, as the others.
 - `subscribe` prints each frame and a newline. With `--clock` it puts the first frame of the group in front of each other one.
 - `announced` prints `+ <path>` when a broadcast starts and `- <path>` when it ends.
-- `--count` stops after so many ticks, lines or announcements. SIGINT and SIGTERM end every command cleanly.
+- `publish` ends the track when it's done, and withdraws the broadcast 300 ms later. That gives relays time to pass on
+  the end of the track, so subscribers see it end and not break off.
+- `--count` stops after so many ticks, lines or announcements.
+- SIGINT and SIGTERM end every command cleanly once it is connected or listening. If the reader of `subscribe` or
+  `announced` has stalled and stdout is full, they give it half a second, then drop the lines still waiting and say so
+  on stderr. If the reader is gone (`EPIPE`), both commands stop at the next line, with status 0.
 
-The exit status is 0 on success, 1 for a failure, and 2 for a bad command line.
+The exit status is 0 on success, 1 for a failure, and 2 for a bad command line, which includes a malformed `<addr>`.
 
 ```sh
 tail -f app.log | ./boq publish relay.example.com:4443 logs/app lines
@@ -92,6 +99,9 @@ with moq-dev/moq at `e19ea321f7d3f9d7fd9e0c72922f04c0d3fbc1a3`:
 | 4 | `boq publish` | `boq relay` | `boq subscribe` | pass |
 | 5a | upstream | upstream | `boq announced` | pass |
 | 5b | upstream | `boq relay` | `boq announced` | pass |
+
+Each cell has a broadcast of its own, and its ticks must be in order and from the time of the run. The script also checks
+that `boq relay` stops cleanly on SIGTERM.
 
 Binaries and certificates are kept in `/tmp/boq-interop` (`BOQ_INTEROP_DIR`). The first run builds upstream with Cargo,
 from `.repos/moq`, `MOQ_REPO` or a fresh clone. `KEEP_LOGS=1` keeps the logs of a run that passes.

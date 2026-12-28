@@ -5,12 +5,16 @@ namespace boq_cli
 priv const MAX_LINE: u64 = 16_777_216
 /// Lines read ahead of the network.
 priv const LINES_AHEAD: u64 = 64
+/// How long the broadcast outlives its track. A relay waits 250 ms after the end of a track for groups that are still
+/// under way. If the broadcast went away before that, subscribers would see a cancellation instead of the end.
+priv const END_GRACE: std.time.Duration = std.time.Duration { ns: 300_000_000 }
 
 priv fn origin_failure(error: boq.OriginError) -> Failure { Failure { why: "publish: $error" } }
 
 /// The track, and the group that is open.
 @derive(Copy)
 priv struct Publication {
+    priv broadcast: boq.BroadcastId
     priv track: boq.TrackId
     priv group: Option<boq.GroupId> = .None
 }
@@ -19,7 +23,7 @@ priv fn announce(mut c: boq.io.Client, args: PublishArgs) -> Publication fails {
     let path = parse_path(args.broadcast)?
     let broadcast = c.publish_broadcast(path) catch { e => fail origin_failure(e) }
     let track = c.ensure_track(broadcast, args.track) catch { e => fail origin_failure(e) }
-    Publication { track }
+    Publication { broadcast, track }
 }
 
 /// Ends the open group, if there is one. A subscriber may give up on one that is open when the next starts.
@@ -47,7 +51,7 @@ priv fn pump(mut c: boq.io.Client, wait: std.time.Duration)
     if !open || c.is_closed() { fail Failure { why: "the relay closed the connection" } }
 }
 
-/// Ends the track, and leaves once every subscriber's data has been handed over and acknowledged.
+/// Ends the track, then the broadcast, and leaves once every subscriber's data has been handed over and acknowledged.
 priv fn finish(mut c: boq.io.Client, mut p: Publication)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, bquic.io.Native } fails { Failure } {
     close_group(mut c, mut p)?
@@ -59,6 +63,13 @@ priv fn finish(mut c: boq.io.Client, mut p: Publication)
         // Draining isn't an event, so don't wait long for one.
         pump(mut c, std.time.nanos(5_000_000))?
     }
+    let grace = std.sys.Clock.now() + END_GRACE.ns.to_u64()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= grace { break }
+        pump(mut c, std.time.nanos(grace - now))?
+    }
+    c.unpublish_broadcast(p.broadcast) catch { e => fail origin_failure(e) }
     c.shutdown(GOODBYE) catch { e => fail Failure { why: "shutdown: $e" } }
 }
 

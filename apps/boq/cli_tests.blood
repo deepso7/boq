@@ -74,6 +74,18 @@ test "host and port" {
     for bad in ["localhost", ":1", "h:0", "h:65536", "h:x", "::1:4443"] { assert split_host(bad) == .None }
 }
 
+test "client commands take only an address with a host and a port" {
+    for good in ["127.0.0.1:4443", "[::1]:4443", "localhost:1", "relay.example.com:65535"] {
+        for line in ["publish $good b t", "subscribe $good b t", "announced $good"] { assert refused(line).0 == 255 }
+    }
+    for bad in ["bad", ":4443", "h:", "h:x", "h:0", "h:65536", "127.0.0.1", "127.0.0.1:0", "::1:4443", "[::1]", "[::1]:0", "[::1]:65536", "[]:1", "[h]:1"] {
+        for line in ["publish $bad b t", "subscribe $bad b t", "announced $bad"] {
+            let (code, message) = refused(line)
+            assert code == 2 && message.contains("not '$bad'")
+        }
+    }
+}
+
 priv fn clock_text(seconds: u64) -> str { "${minute_prefix(seconds)}${second_text(seconds)}" }
 
 test "the clock in UTC" {
