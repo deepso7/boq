@@ -1,0 +1,511 @@
+namespace boq
+
+priv const VIDEO: SubscribeUpdate = SubscribeUpdate { priority: 0, max_age_ms: NO_AGE_LIMIT_MS, start: .None, end: .None }
+
+/// A publisher, node 0, connected to a subscriber, node 1, by connection 0.
+priv fn sim_pair() -> Sim {
+    let s = sim_new([NodeConfig {}, NodeConfig {}])
+    let _ = sim_connect(mut s, 0, 1)
+    s
+}
+
+priv fn sim_publish(mut s: Sim, node: u64, path: str) -> TrackId fails { PathError, OriginError } {
+    let b = s.nodes[node].publish_broadcast(Path.parse(path)?)?
+    s.nodes[node].ensure_track(b, "video")?
+}
+
+priv fn sim_subscribe(mut s: Sim, node: u64, conn: u64, path: str, opts: SubscribeUpdate) -> u64 fails { PathError, NodeError } {
+    s.nodes[node].subscribe(conn, Path.parse(path)?, "video", opts.priority, opts.max_age_ms, opts.start, opts.end)?
+}
+
+/// The bytes a peer without a Node opens a subscribe stream with.
+priv fn wire_subscribe(id: u64, path: str, opts: SubscribeUpdate) -> std.bytes.Bytes fails { PathError, CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_varint(mut out, 2)?
+    let SubscribeUpdate { priority, max_age_ms, start, end } = opts
+    let message = Subscribe { id, broadcast: Path.parse(path)?, track: "video", priority, max_age_ms, start, end }
+    encode_message(mut out, message, .Lite04)?
+    out
+}
+
+/// A group stream with one-line frames.
+priv fn wire_group(sub: u64, key: u64, frames: Vec<str>) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_varint(mut out, 0)?
+    encode_message(mut out, GroupHeader { subscribe_id: sub, group_key: key }, .Lite04)?
+    for text in frames { encode_str(mut out, text, 1000)? }
+    out
+}
+
+priv fn wire_reply(reply: SubscribeReply) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    reply.encode(mut out, .Lite04)?
+    out
+}
+
+/// Where an event is in a node's log.
+priv fn sim_when(s: Sim, node: u64, want: NodeEvent -> bool) -> u64 fails { NotFound } {
+    for i in 0..s.logs[node].len() {
+        if want(s.logs[node][i]) { return i }
+    }
+    fail NotFound {}
+}
+
+/// Announces, subscribes, and sends three sparse groups and the end of the track.
+priv fn check_direct(mut s: Sim) fails { PathError, NodeError, OriginError, NotFound } {
+    let _ = s.nodes[1].watch_announcements(0, Path.parse("live")?)?
+    let track = sim_publish(mut s, 0, "live/a")?
+    sim_run(mut s)?
+    assert s.logs[1] == [.Announced { conn: 0, path: Path.parse("live/a")?, active: true, hops: [] }]
+    let sub = sim_subscribe(mut s, 1, 0, "live/a", VIDEO)?
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .SubscribeOk { .. } }) == 1
+    for key in [1000u64, 5000, 9000] {
+        let _ = sim_group(mut s, 0, track, key, ["one", "", "a longer frame of $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[0].end_track(track)?
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .TrackEnded { .. } }) == 0
+    let .Some(at) = s.nodes[1].next_deadline(sim_time(s)) else { fail NotFound {} }
+    assert at.ns == s.now + DRAIN_GRACE_NS
+    sim_wait(mut s, 250)?
+    assert sim_frames(s, 1, sub) == [
+        "1000:one", "1000:", "1000:a longer frame of 1000",
+        "5000:one", "5000:", "5000:a longer frame of 5000",
+        "9000:one", "9000:", "9000:a longer frame of 9000",
+    ]
+    assert sim_count(s, 1, { e => e is .GroupStarted { .. } }) == 3
+    assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 3
+    assert sim_count(s, 1, { e => e is .TrackEnded { .. } }) == 1
+    assert s.link.resets.is_empty() && s.link.stops.is_empty()
+    assert s.nodes[0].is_drained()
+    // Only the watch is left, at both ends.
+    assert fl_known(s.link, 0, 0) == 1 && fl_known(s.link, 0, 1) == 1
+    s.nodes[1].unsubscribe(0, sub)
+    assert s.nodes[1].origin().total_bytes() == 0
+}
+
+test "session delivers announcements, sparse groups and the end of a track" {
+    let s = sim_pair()
+    check_direct(mut s)?
+}
+
+test "session makes progress however little a write takes" {
+    for size in [1u64, 7] {
+        let s = sim_pair()
+        s.link.max_write = size
+        s.link.conns[0].window = 16
+        check_direct(mut s)?
+    }
+}
+
+test "session waits for streams when the peer allows few" {
+    let s = sim_pair()
+    s.link.conns[0].max_uni = 1
+    s.link.conns[0].max_bidi = 2
+    check_direct(mut s)?
+}
+
+test "session accepts a group that arrives before the reply" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 7, ["early"])?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, sub) == ["7:early"]
+    let ids = sim_streams(s, conn, 0, .Bidi)
+    assert ids.len() == 1
+    let reply = wire_reply(.Ok { priority: 0, max_age_ms: 5, start: .None, end: .None })?
+    sim_add(mut s, 9, conn, ids[0], reply, false)?
+    sim_run(mut s)?
+    assert sim_when(s, 0, { e => e is .SubscribeOk { .. } })? > sim_when(s, 0, { e => e is .GroupEnded { .. } })?
+}
+
+test "session completes a group that ends after the track" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let sub = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, track, 3, ["last"])?
+    s.nodes[0].end_track(track)?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub).is_empty()
+    sim_wait(mut s, 100)?
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["3:last"]
+    sim_wait(mut s, 200)?
+    assert sim_when(s, 1, { e => e is .TrackEnded { .. } })? > sim_when(s, 1, { e => e is .GroupEnded { .. } })?
+}
+
+test "session keeps a finished subscription as long as a group is arriving" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    sim_run(mut s)?
+    let id = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 7, ["a"])?, false)?
+    let reply = wire_reply(.Ok { priority: 0, max_age_ms: 5, start: .None, end: .None })?
+    sim_add(mut s, 9, conn, sim_streams(s, conn, 0, .Bidi)[0], reply, true)?
+    sim_run(mut s)?
+    sim_wait(mut s, 10_000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 0
+    sim_add(mut s, 9, conn, id, "\x01b", true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, sub) == ["7:a", "7:b"]
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 1
+}
+
+test "session goes on after the publisher drops groups" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    sim_run(mut s)?
+    let control = sim_streams(s, conn, 0, .Bidi)[0]
+    sim_add(mut s, 9, conn, control, wire_reply(.Drop { start: 2, end: 4, code: 0x34 })?, false)?
+    sim_run(mut s)?
+    assert s.logs[0] == [.SubscribeDrop { conn, sub_id: sub, start: 2, end: 4, code: 0x34 }]
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 5, ["next"])?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, sub) == ["5:next"]
+}
+
+test "session refuses streams it doesn't know and lives on" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let _ = sim_publish(mut s, 0, "a")?
+    for kind in ["03", "04", "4063"] {
+        let id = sim_say(mut s, 9, conn, .Bidi, hex(kind)?, false)?
+        sim_run(mut s)?
+        s.link.at = 9
+        assert (try sim_hear(mut s, 9, conn, id)).err() == .Some(.StreamReset(0x30))
+        assert (try s.link.writable(conn, id)) == .Err(.StreamStopped(0x30))
+    }
+    // An unknown unidirectional stream, and a group of no subscription.
+    let _ = sim_say(mut s, 9, conn, .Uni, "\x07", false)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(5, 1, ["x"])?, false)?
+    sim_run(mut s)?
+    assert [c.code for c in s.link.stops] == [0x30, 0x30, 0x30, 0x33, 0x30]
+    let ask = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(0, "a", VIDEO)?, false)?
+    sim_run(mut s)?
+    let (reply, _) = sim_hear(mut s, 9, conn, ask)?
+    assert reply.view_of()[0] == 0
+    assert !s.link.conns[conn].closed
+}
+
+test "session opens nothing more after goaway" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(0, "a", VIDEO)?, false)?
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    encode_varint(mut out, 5)?
+    encode_message(mut out, Goaway { uri: "https://b.example" }, .Lite04)?
+    let _ = sim_say(mut s, 9, conn, .Bidi, out, true)?
+    sim_run(mut s)?
+    assert s.logs[0] == [.Goaway { conn, uri: "https://b.example" }]
+    let _ = sim_group(mut s, 0, track, 1, ["x"])?
+    sim_run(mut s)?
+    assert sim_streams(s, conn, 0, .Uni).is_empty()
+    assert (try s.nodes[0].watch_announcements(conn, Path.empty())) == .Err(.GoingAway)
+    let refused: Option<u64> = try sim_subscribe(mut s, 0, conn, "b", VIDEO)
+    assert refused.is_none()
+    assert !s.link.conns[conn].closed
+}
+
+test "session refuses a subscription to an unknown broadcast" {
+    let s = sim_pair()
+    let sub = sim_subscribe(mut s, 1, 0, "nowhere", VIDEO)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [0x36]
+    assert s.logs[1] == [.SubCancelled { conn: 0, sub_id: sub, code: 0x36 }]
+    assert fl_known(s.link, 0, 0) == 0 && fl_known(s.link, 0, 1) == 0
+}
+
+test "session unsubscribe cancels the request and stops its groups" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let sub = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let g = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "half")?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["1:half"]
+    s.nodes[1].unsubscribe(0, sub)
+    sim_run(mut s)?
+    assert [(c.by, c.code) for c in s.link.stops] == [(1, 1), (1, 1)]
+    assert s.nodes[0].sessions[0].serves.is_empty()
+    assert s.nodes[1].origin().total_bytes() == 0
+    let .Some(t) = s.nodes[0].origin().track(track) else { fail NotFound {} }
+    assert t.subscriber_count == 0
+    let .Some(kept) = s.nodes[0].origin().group(g) else { fail NotFound {} }
+    assert kept.readers == 0
+    assert fl_known(s.link, 0, 0) == 0 && fl_known(s.link, 0, 1) == 0
+}
+
+test "session drops a group stream that the peer stopped, and sends the next" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(0, "a", VIDEO)?, false)?
+    sim_run(mut s)?
+    let g = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "x")?
+    sim_run(mut s)?
+    let ids = sim_streams(s, conn, 0, .Uni)
+    assert ids.len() == 1
+    s.link.at = 9
+    s.link.stop(conn, ids[0], .Cancelled)
+    // Nothing is left to write, so only `writable` can tell.
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
+    assert sim_resets(s, 0, conn) == [1]
+    let _ = sim_group(mut s, 0, track, 2, ["y"])?
+    sim_run(mut s)?
+    assert sim_streams(s, conn, 0, .Uni).len() == 2
+}
+
+test "session resets groups that got too old, by the clock" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { max_age_ms: 50, ..VIDEO })?
+    sim_run(mut s)?
+    let _ = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    sim_run(mut s)?
+    // The latest group never gets too old.
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+    sim_wait(mut s, 1000)?
+    assert s.link.resets.is_empty()
+    let _ = s.nodes[0].begin_group(track, 2, sim_time(s))?
+    sim_run(mut s)?
+    assert s.nodes[0].next_deadline(sim_time(s)) == .Some(std.time.Instant { ns: s.now + 50_000_000 })
+    sim_wait(mut s, 49)?
+    assert s.link.resets.is_empty()
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_count(s, 1, { e => e is .SubscribeDrop { start: 1, end: 1, code: 0x34, .. } }) == 1
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+}
+
+test "session drops a stale group that never got a stream" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let sub = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { max_age_ms: 0, ..VIDEO })?
+    sim_run(mut s)?
+    s.link.conns[0].max_uni = 0
+    for key in [1u64, 2, 3] { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    s.link.conns[0].max_uni = 100
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["3:x"]
+    assert sim_streams(s, 0, 0, .Uni).len() == 1
+}
+
+test "session sends the highest priority first, and of that the newest group" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let low = sim_publish(mut s, 0, "low")?
+    let high = sim_publish(mut s, 0, "high")?
+    let _ = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(0, "low", SubscribeUpdate { priority: -5, ..VIDEO })?, false)?
+    let _ = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(1, "high", SubscribeUpdate { priority: 5, ..VIDEO })?, false)?
+    sim_run(mut s)?
+    for key in [1u64, 2] {
+        let _ = sim_group(mut s, 0, low, key, ["x"])?
+        let _ = sim_group(mut s, 0, high, key, ["x"])?
+    }
+    sim_run(mut s)?
+    let order: Vec<(u64, u64)> = []
+    for id in sim_streams(s, conn, 0, .Uni) {
+        let (data, _) = sim_hear(mut s, 9, conn, id)?
+        let c = Cursor.new(data.view_of()[1..])
+        let header = decode_message<GroupHeader>(mut c, .Lite04)?
+        order.push((header.subscribe_id, header.group_key))
+    }
+    assert order == [(1, 2), (1, 1), (0, 2), (0, 1)]
+}
+
+test "session shares a connection's budget among pumps" {
+    let s = sim_new([NodeConfig { peer_tick_budget: 100, write_chunk_bytes: 40 }])
+    let conn = sim_connect(mut s, 0, 9)
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(0, "a", VIDEO)?, false)?
+    sim_run(mut s)?
+    let g = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let payload: Vec<u8> = Vec.filled(250, 7)
+    let _ = s.nodes[0].publish_frame(g, payload)?
+    s.link.at = 0
+    let more: Vec<bool> = []
+    let sizes: Vec<u64> = []
+    for _ in 0..3 {
+        more.push(s.nodes[0].pump(mut s.link, sim_time(s)))
+        let id = sim_streams(s, conn, 0, .Uni)[0]
+        sizes.push(sim_hear(mut s, 9, conn, id)?.0.len())
+        s.link.at = 0
+    }
+    // Type, header and frame size take 6 bytes.
+    assert sizes == [100, 100, 56]
+    assert more == [true, true, false]
+}
+
+test "session limits groups to the range, and finishes after its end" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    for key in [1u64, 2] { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    let sub = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { start: .Some(2), end: .Some(3), ..VIDEO })?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["2:x"]
+    for key in [3u64, 4] { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    sim_wait(mut s, 300)?
+    assert sim_frames(s, 1, sub) == ["2:x", "3:x"]
+    assert sim_count(s, 1, { e => e is .TrackEnded { .. } }) == 1
+}
+
+test "session update changes what a subscription gets" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    for key in [1u64, 2, 3] { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    let sub = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["3:x"]
+    s.nodes[1].update_subscription(0, sub, SubscribeUpdate { priority: 9, start: .Some(2), ..VIDEO })?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["3:x", "2:x"]
+    assert s.nodes[0].sessions[0].serves[0].opts.priority == 9
+}
+
+test "session forgets finished streams once they leave the window" {
+    let s = sim_new([NodeConfig { stale_window: 2 }, NodeConfig {}])
+    let _ = sim_connect(mut s, 0, 1)
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    for key in 1..=4 {
+        let _ = sim_group(mut s, 0, track, key, ["x"])?
+        sim_run(mut s)?
+    }
+    // The request and two groups.
+    assert fl_known(s.link, 0, 0) == 3 && fl_known(s.link, 0, 1) == 1
+}
+
+test "session resets a finished stream whose group got stale before it arrived" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let sub = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { max_age_ms: 10, ..VIDEO })?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    for key in [1u64, 2] { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    sim_wait(mut s, 10)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["2:x"]
+}
+
+test "session ends a connection that breaks the protocol" {
+    // An oversized message, one that is cut short, and a second announce interest
+    // on one stream. Below, two subscriptions with the same ID.
+    for text in ["01 7fff", "05 03 05 6162", "01 02 0000 02 0000"] {
+        let s = sim_new([NodeConfig { limits: ResourceLimits { max_control_bytes: 100 } }])
+        let conn = sim_connect(mut s, 0, 9)
+        let _ = sim_say(mut s, 9, conn, .Bidi, hex(text)?, true)?
+        sim_run(mut s)?
+        assert s.link.conns[conn].code == .Some(.ProtocolViolation)
+        assert s.logs[0] == [.SessionClosed(conn)]
+    }
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let _ = sim_publish(mut s, 0, "a")?
+    for _ in 0..2 { let _ = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(4, "a", VIDEO)?, false)? }
+    sim_run(mut s)?
+    assert s.link.conns[conn].code == .Some(.ProtocolViolation)
+}
+
+test "session bounds the streams, subscriptions and announcements of a peer" {
+    let limits = ResourceLimits { max_streams: 3, max_subscriptions: 1, max_announcements: 1 }
+    let s = sim_new([NodeConfig { limits }])
+    let conn = sim_connect(mut s, 0, 9)
+    let _ = sim_publish(mut s, 0, "a")?
+    for id in [0u64, 1] { let _ = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(id, "a", VIDEO)?, false)? }
+    sim_run(mut s)?
+    assert sim_resets(s, 0, conn) == [0]
+    for _ in 0..3 { let _ = sim_say(mut s, 9, conn, .Uni, "\x00", false)? }
+    sim_run(mut s)?
+    assert [c.code for c in s.link.stops] == [0, 5]
+    let _ = sim_subscribe(mut s, 0, conn, "b", VIDEO)?
+    let refused: Option<u64> = try sim_subscribe(mut s, 0, conn, "c", VIDEO)
+    assert refused.is_none()
+
+    let s = sim_new([NodeConfig { limits }])
+    let conn = sim_connect(mut s, 0, 9)
+    let _ = s.nodes[0].watch_announcements(conn, Path.empty())?
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    for name in ["a", "b"] { encode_message(mut out, Announce { active: true, suffix: Path.parse(name)?, hops: [] }, .Lite04)? }
+    sim_add(mut s, 9, conn, sim_streams(s, conn, 0, .Bidi)[0], out, false)?
+    sim_run(mut s)?
+    assert s.link.conns[conn].code == .Some(.TooManyRequests)
+}
+
+test "session reads what had arrived when the connection closes" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 7, ["last"])?, true)?
+    s.link.disconnect(conn, .None, "")
+    // The driver reports streams before the end.
+    for (to, e) in fl_take_events(mut s.link, conn) { sim_deliver(mut s, conn, to, e) }
+    s.logs[0] = s.nodes[0].take_events()
+    assert sim_count(s, 0, { e => e is .FrameReceived { size: 4, .. } }) == 1
+    assert sim_count(s, 0, { e => e is .GroupEnded { .. } }) == 1
+    assert sim_count(s, 0, { e => e is .SubCancelled { code: 3, .. } }) == 1
+    assert sim_count(s, 0, { e => e == NodeEvent.SessionClosed(conn) }) == 1
+    assert s.nodes[0].origin().total_bytes() == 0
+    assert (try s.nodes[0].watch_announcements(conn, Path.empty())) == .Err(.UnknownConn)
+}
+
+test "session survives whatever a peer sends" (seed: u64) {
+    let state = (seed + 1) * 0x9e37_79b9
+    let golden: Vec<std.bytes.Bytes> = [
+        wire_subscribe(0, "a", VIDEO)?,
+        wire_subscribe(1, "a", SubscribeUpdate { max_age_ms: 0, start: .Some(1), ..VIDEO })?,
+        wire_group(0, 1, ["one", "two"])?,
+        wire_group(0, 2, ["", "three"])?,
+        hex("01 02 00 00")?,
+        hex("05 02 01 61")?,
+    ]
+    for role in [NodeRole.Client, NodeRole.Relay] {
+        for _ in 0..12 {
+            let s = sim_new([NodeConfig { role, hop_id: 3 }])
+            let conn = sim_connect(mut s, 0, 9)
+            let track = sim_publish(mut s, 0, "a")?
+            if role == .Client { let _ = sim_subscribe(mut s, 0, conn, "b", VIDEO)? }
+            sim_run(mut s)?
+            for step in 0..30 {
+                let data: Vec<u8> = []
+                for b in golden[next_random(mut state) % golden.len()].view_of() {
+                    let raw = next_random(mut state)
+                    data.push(if raw & 0xf00 == 0 { (raw & 255).to_u8() } else { b })
+                }
+                let dir: Dir = if data[0] == 0 { .Uni } else { .Bidi }
+                let fin = next_random(mut state) % 3 == 0
+                // The connection may be over by now.
+                let said = try sim_say(mut s, 9, conn, dir, data, fin)
+                if said is .Ok(id) && next_random(mut state) % 4 == 0 { s.link.abandon(conn, id, .Cancelled) }
+                if next_random(mut state) % 3 == 0 { let _ = try sim_group(mut s, 0, track, step, ["x", "y"]) }
+                sim_wait(mut s, next_random(mut state) % 200)?
+            }
+            s.link.disconnect(conn, .None, "")
+            sim_run(mut s)?
+            assert sim_count(s, 0, { e => e is .SessionClosed(_) }) == 1
+            let .Some(t) = s.nodes[0].origin().track(track) else { fail NotFound {} }
+            assert t.subscriber_count == 0
+            assert s.nodes[0].origin().broadcast(t.broadcast).is_some()
+            assert s.nodes[0].origin().announcements(Path.empty(), .None).len() == 1
+        }
+    }
+}

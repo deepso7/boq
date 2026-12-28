@@ -1,0 +1,1543 @@
+namespace boq
+
+// A Node never waits. The driver reports transport events, which only note what
+// to look at, and then calls pump, which reads, decides and writes.
+
+@derive(Copy, Eq, Show)
+pub enum NodeRole {
+    /// Passes on what its peers announce, and subscribes to it when someone asks.
+    Relay
+    /// Publishes, subscribes and watches for one application. It never passes on
+    /// what it receives.
+    Client
+}
+
+@derive(Copy, Eq, Show)
+pub struct NodeConfig {
+    pub role: NodeRole = .Client
+    /// Names a relay in announcements, so that loops are noticed. 0 has no name.
+    /// Only the low 62 bits count.
+    pub hop_id: u64 = 0
+    pub limits: ResourceLimits = ResourceLimits {}
+    pub origin_limits: OriginLimits = OriginLimits {}
+    /// Groups in flight per subscription. A newer one displaces the oldest.
+    pub max_active_writers: u64 = 2
+    pub write_chunk_bytes: u64 = 16_384
+    /// What one connection may read, and write of groups, per pump.
+    pub peer_tick_budget: u64 = 65_536
+    /// Finished group streams per subscription that can still be reset.
+    pub stale_window: u64 = 8
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeError {
+    UnknownConn
+    /// The peer sent GOAWAY, or the connection is ending.
+    GoingAway
+    UnknownSubscription
+    TooManySubscriptions
+    /// A relay can only subscribe to what the connection has announced.
+    UnknownBroadcast
+    /// A value doesn't fit the protocol.
+    Codec { error: CodecError }
+    Origin { error: OriginError }
+}
+
+/// What the application hears about its own subscriptions and watches, and about
+/// connections. Frame bytes stay in the origin, under the group ID.
+@derive(Eq)
+pub enum NodeEvent {
+    Announced { conn: u64, path: Path, active: bool, hops: Vec<u64> }
+    SubscribeOk { conn: u64, sub_id: u64, priority: i8, max_age_ms: u64, start: Option<u64>, end: Option<u64> }
+    /// These groups won't arrive, or not completely. The subscription goes on.
+    SubscribeDrop { conn: u64, sub_id: u64, start: u64, end: u64, code: u64 }
+    GroupStarted { conn: u64, sub_id: u64, group_id: GroupId, key: u64 }
+    FrameReceived { conn: u64, sub_id: u64, group_id: GroupId, frame_idx: u64, size: u64 }
+    GroupEnded { conn: u64, sub_id: u64, group_id: GroupId }
+    /// The publisher finished, and nothing more will arrive.
+    TrackEnded { conn: u64, sub_id: u64 }
+    /// The publisher gave the subscription up, or the connection ended.
+    SubCancelled { conn: u64, sub_id: u64, code: u64 }
+    /// The URI can carry credentials.
+    Goaway { conn: u64, uri: str }
+    SessionClosed { conn: u64 }
+}
+
+/// The protocol engine: one origin, and a session for every connection.
+pub struct Node {
+    priv config: NodeConfig
+    priv origin: Origin
+    priv heard_key: std.crypto.SipKey
+    priv sessions: Vec<Session>
+    /// Connection to session.
+    priv index: Map<u64, u64>
+    priv events: Vec<NodeEvent>
+    priv next_key: u64 = 0
+    priv turn: u64 = 0
+    /// Read buffer, kept for its capacity.
+    priv scratch: std.bytes.Bytes
+}
+
+/// The seed keys the hash tables that peers fill, so it should be random.
+pub fn Node.new(config: NodeConfig, seed: [u8; 32]) -> Node {
+    let mixed: [u8; 16] = [0; 16]
+    for i in 0..16 { mixed[i] = seed[i] ^ seed[i + 16] ^ 0x5a }
+    let c = config
+    c.hop_id = c.hop_id & MAX_VARINT
+    c.max_active_writers = std.num.max<u64>(c.max_active_writers, 1)
+    c.write_chunk_bytes = std.num.max<u64>(c.write_chunk_bytes, 1)
+    c.peer_tick_budget = std.num.max<u64>(c.peer_tick_budget, 1)
+    Node {
+        config: c,
+        origin: Origin.new(config.origin_limits, seed),
+        heard_key: std.crypto.SipKey.from_bytes(mixed),
+        sessions: [],
+        index: Map.new(),
+        events: [],
+        scratch: std.bytes.Bytes.new(),
+    }
+}
+
+/// The groups themselves. Read received frames with frame_slice.
+pub fn Node.origin(n: Node) -> view Origin { n.origin }
+
+/// Takes what happened since the last call. Nothing else empties the list.
+pub fn Node.take_events(mut n: Node) -> Vec<NodeEvent> { std.mem.take(mut n.events) }
+
+/// Whether everything published so far was handed to the transport, for all
+/// subscribers. A publisher waits for this before it unpublishes or leaves.
+pub fn Node.is_drained(n: Node) -> bool {
+    for s in n.sessions {
+        if s.lost { continue }
+        if !s.acts.is_empty() { return false }
+        for b in s.bidis {
+            if sess_unsent(b) > 0 || (b.fin && !b.tx_done) { return false }
+        }
+        for v in s.serves {
+            if !v.queue.is_empty() || !v.writers.is_empty() || node_can_finish(n, v) { return false }
+        }
+    }
+    true
+}
+
+// Transport events
+
+pub fn Node.on_connected(mut n: Node, conn: u64, version: Version, _now: std.time.Instant) {
+    if n.index.contains(conn) { return }
+    n.index.insert(conn, n.sessions.len())
+    n.sessions.push(Session { conn, version })
+    if n.config.role == .Relay { let _ = try node_watch(mut n, n.sessions.len() - 1, Path.empty(), true) }
+}
+
+/// The peer opened a stream.
+pub fn Node.on_opened(mut n: Node, conn: u64, stream: u64, dir: Dir, _now: std.time.Instant) {
+    let .Some(si) = n.index.get_cloned(conn) else { return }
+    if n.sessions[si].lost { return }
+    if n.sessions[si].bidis.len() + n.sessions[si].rxs.len() >= n.config.limits.max_streams {
+        n.sessions[si].acts.push(if dir is .Uni { .Stop { stream, code: .TooFarBehind } } else { .Abandon { stream, code: .Internal } })
+        n.sessions[si].acts.push(.Forget(stream))
+        return
+    }
+    match dir {
+        .Uni => {
+            if sess_rx(n.sessions[si], stream).is_some() { return }
+            let dec = GroupStreamDecoder.new(n.sessions[si].version, n.config.limits.max_frame_bytes)
+            n.sessions[si].rxs.push(Rx { stream, typ: StreamTypeDecoder.new(), dec })
+        },
+        .Bidi => {
+            if sess_bidi_of_stream(n.sessions[si], stream).is_some() { return }
+            let b = node_bidi(mut n, .Typing)
+            b.stream = .Some(stream)
+            b.readable = true
+            n.sessions[si].bidis.push(move b)
+        },
+    }
+}
+
+pub fn Node.on_readable(mut n: Node, conn: u64, stream: u64, _now: std.time.Instant) {
+    let .Some(si) = n.index.get_cloned(conn) else { return }
+    if sess_rx(n.sessions[si], stream) is .Some(i) {
+        n.sessions[si].rxs[i].readable = true
+    } else if sess_bidi_of_stream(n.sessions[si], stream) is .Some(i) {
+        n.sessions[si].bidis[i].readable = !n.sessions[si].bidis[i].rx_done
+    }
+}
+
+pub fn Node.on_writable(mut n: Node, conn: u64, stream: u64, _now: std.time.Instant) {
+    let .Some(si) = n.index.get_cloned(conn) else { return }
+    if n.sessions[si].checks.contains(stream) { return }
+    if sess_bidi_of_stream(n.sessions[si], stream) is .Some(i) { n.sessions[si].bidis[i].blocked = false }
+    for v in mut n.sessions[si].serves {
+        for w in mut v.writers {
+            if w.stream == stream { w.blocked = false }
+        }
+    }
+    if sess_sends_on(n.sessions[si], stream) { n.sessions[si].checks.push(stream) }
+}
+
+pub fn Node.on_streams_available(mut n: Node, conn: u64, dir: Dir, _now: std.time.Instant) {
+    let .Some(si) = n.index.get_cloned(conn) else { return }
+    match dir {
+        .Bidi => { n.sessions[si].bidi_blocked = false },
+        .Uni => { n.sessions[si].uni_blocked = false },
+    }
+}
+
+/// The connection ended. Reads what had arrived, then drops the session and all
+/// that its peer announced, with every byte of it. An application that wants the
+/// last frames pumps and looks at its events first.
+pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now: std.time.Instant) {
+    let .Some(si) = n.index.get_cloned(conn) else { return }
+    if !n.sessions[si].refused {
+        for b in mut n.sessions[si].bidis { b.readable = b.stream.is_some() && !b.rx_done }
+        for r in mut n.sessions[si].rxs { r.readable = true }
+        node_read(mut n, mut l, si, now, std.u64.MAX)
+    }
+    for r in n.sessions[si].recvs {
+        if r.app && r.state != .Done {
+            n.events.push(.SubCancelled { conn, sub_id: r.id, code: StreamCode.SessionClosed.to_u64() ?? 0 })
+        }
+    }
+    let tracks: Vec<TrackId> = []
+    while !n.sessions[si].serves.is_empty() {
+        tracks.push(sess_drop_serve(mut n.sessions[si], mut n.origin, 0, false))
+    }
+    let _ = try n.sessions.swap_remove(si)
+    let _ = n.index.remove(conn)
+    if si < n.sessions.len() { n.index.insert(n.sessions[si].conn, si) }
+    for track in tracks { node_demand(mut n, track) }
+    let removed = n.origin.remove_by_owner(.Some(conn)) ?? []
+    let _ = n.origin.take_evicted()
+    for r in removed { node_tell_ended(mut n, r) }
+    for r in removed { node_promote(mut n, r.path) }
+    n.events.push(.SessionClosed(conn))
+}
+
+/// Does all work there is, up to the budget of each connection. True means that
+/// more could be done at once: poll for events without waiting, and pump again.
+pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instant) -> bool {
+    for si in 0..n.sessions.len() {
+        node_act(mut n, mut l, si)
+        if !n.sessions[si].lost { node_read(mut n, mut l, si, now, n.config.peer_tick_budget) }
+    }
+    node_sweep(mut n, now)
+    for si in 0..n.sessions.len() {
+        node_act(mut n, mut l, si)
+        node_check(mut n, mut l, si)
+        node_open(mut n, mut l, si)
+        node_flush(mut n, mut l, si)
+        node_send(mut n, mut l, si)
+        node_act(mut n, mut l, si)
+    }
+    let _ = n.origin.take_evicted()
+    for s in n.sessions {
+        if node_has_work(n, s) { return true }
+    }
+    false
+}
+
+priv fn node_has_work(n: Node, s: Session) -> bool {
+    if !s.acts.is_empty() { return true }
+    if s.lost { return false }
+    if !s.checks.is_empty() { return true }
+    for b in s.bidis {
+        if b.readable || sess_can_flush(b) { return true }
+        if b.stream.is_none() && !s.bidi_blocked { return true }
+    }
+    for r in s.rxs {
+        if r.readable { return true }
+    }
+    for v in s.serves {
+        if node_can_finish(n, v) || node_is_served(s, v) { return true }
+    }
+    sess_pick(s, n.origin, n.config.max_active_writers).is_some()
+}
+
+/// When to pump next even if nothing happens, for groups that get too old and
+/// subscriptions that end. Never before now.
+pub fn Node.next_deadline(n: Node, now: std.time.Instant) -> Option<std.time.Instant> {
+    let best = std.u64.MAX
+    for s in n.sessions {
+        if s.lost { continue }
+        for v in s.serves {
+            let limit = sess_age_limit(v)
+            for item in v.queue { best = std.num.min(best, sess_expiry(item, limit) ?? std.u64.MAX) }
+            for w in v.writers { best = std.num.min(best, sess_expiry(w.item, limit) ?? std.u64.MAX) }
+            for f in v.finished { best = std.num.min(best, sess_expiry(f.item, limit) ?? std.u64.MAX) }
+        }
+        for r in s.recvs {
+            if r.state is .Draining(until) && !node_receiving(s, r.id) { best = std.num.min(best, until) }
+        }
+    }
+    if best == std.u64.MAX { return .None }
+    .Some(std.time.Instant { ns: std.num.max(best, now.ns) })
+}
+
+// Publishing
+
+/// Announces a broadcast of the application's to everyone who listens.
+pub fn Node.publish_broadcast(mut n: Node, path: Path) -> BroadcastId fails { OriginError } {
+    let id = n.origin.announce(path, .None, [])?
+    node_tell_active(mut n, id)
+    id
+}
+
+/// Withdraws a broadcast and drops its groups at once, delivered or not: see
+/// is_drained. Fails Stale for a peer's.
+pub fn Node.unpublish_broadcast(mut n: Node, id: BroadcastId) fails { OriginError } {
+    let .Some(b) = n.origin.broadcast(id) else { fail .Stale }
+    if b.owner_conn.is_some() { fail .Stale }
+    node_unannounce(mut n, id)
+}
+
+pub fn Node.ensure_track(mut n: Node, broadcast: BroadcastId, name: str) -> TrackId fails { OriginError } {
+    n.origin.ensure_track(broadcast, name)?
+}
+
+/// Starts a group. Keys can skip, but no key repeats, and one that is older than
+/// all groups kept is TooOld. InvalidCount means that it exceeds MAX_VARINT.
+pub fn Node.begin_group(mut n: Node, track: TrackId, key: u64, now: std.time.Instant) -> GroupId fails { OriginError } {
+    if key > MAX_VARINT { fail .InvalidCount }
+    let id = n.origin.begin_group(track, key, now)?
+    let _ = n.origin.take_evicted()
+    node_offer(mut n, track, id, key, now)
+    id
+}
+
+/// Adds a whole frame, and returns its index in the group.
+pub fn Node.publish_frame(mut n: Node, group: GroupId, payload: [u8]) -> u64 fails { OriginError } {
+    let index = n.origin.begin_frame(group, payload.len())?
+    let _ = n.origin.take_evicted()
+    n.origin.append_frame_bytes(group, payload)?
+    index
+}
+
+pub fn Node.finish_group(mut n: Node, group: GroupId) fails { OriginError } { n.origin.finish_group(group)? }
+
+/// Bars new groups. Subscribers hear of it once each group has its stream, so
+/// finish the open ones too.
+pub fn Node.end_track(mut n: Node, track: TrackId) fails { OriginError } { n.origin.end_track(track)? }
+
+// Subscribing
+
+/// Asks a peer for a track. Without a start that is from its latest group on; the
+/// end is inclusive. Groups are kept, and events name them, until unsubscribe.
+pub fn Node.subscribe(
+    mut n: Node,
+    conn: u64,
+    broadcast: Path,
+    track: str,
+    priority: i8,
+    max_age_ms: u64,
+    start: Option<u64>,
+    end: Option<u64>,
+) -> u64 fails { NodeError } {
+    let si = node_ready_session(n, conn)?
+    let live: u64 = 0
+    for r in n.sessions[si].recvs {
+        if r.app && r.state != .Done { live += 1 }
+    }
+    if live >= n.config.limits.max_subscriptions { fail .TooManySubscriptions }
+    let opts = SubscribeUpdate { priority, max_age_ms, start, end }
+    node_check_options(opts)?
+    // Whatever arrives needs a place in the origin before the peer hears of us.
+    let id = match n.origin.find_broadcast(broadcast) {
+        .Some(id) => {
+            let owner = node_owner(n, id)
+            if owner != .Some(conn) { fail .Origin(.DuplicateBroadcast) }
+            id
+        },
+        .None => {
+            if n.config.role == .Relay { fail .UnknownBroadcast }
+            n.origin.announce(broadcast, .Some(conn), []) catch { error => fail .Origin(error) }
+        },
+    }
+    let place = n.origin.ensure_track(id, track) catch {
+        error => {
+            node_release_place(mut n, si, id)
+            fail .Origin(error)
+        },
+    }
+    node_subscribe(mut n, si, true, id, place, opts) catch {
+        error => {
+            node_release_place(mut n, si, id)
+            fail .Codec(error)
+        },
+    }
+}
+
+/// Replaces the options of a subscription.
+pub fn Node.update_subscription(mut n: Node, conn: u64, sub_id: u64, options: SubscribeUpdate) fails { NodeError } {
+    let si = node_ready_session(n, conn)?
+    let .Some(ri) = sess_recv(n.sessions[si], sub_id) else { fail .UnknownSubscription }
+    if !n.sessions[si].recvs[ri].app || n.sessions[si].recvs[ri].state != .Active { fail .UnknownSubscription }
+    node_check_options(options)?
+    node_update(mut n, si, ri, options)
+}
+
+/// Ends a subscription, if it hasn't ended, and lets go of the groups received.
+pub fn Node.unsubscribe(mut n: Node, conn: u64, sub_id: u64) {
+    let .Some(si) = n.index.get_cloned(conn) else { return }
+    let .Some(ri) = sess_recv(n.sessions[si], sub_id) else { return }
+    if !n.sessions[si].recvs[ri].app { return }
+    let place = n.sessions[si].recvs[ri].broadcast
+    node_cancel(mut n, si, ri)
+    node_release_place(mut n, si, place)
+}
+
+/// Asks a peer what it has under prefix, now and from now on. Returns a number
+/// for the watch, which lasts as long as the connection.
+pub fn Node.watch_announcements(mut n: Node, conn: u64, prefix: Path) -> u64 fails { NodeError } {
+    let si = node_ready_session(n, conn)?
+    node_watch(mut n, si, prefix, false) catch { error => fail .Codec(error) }
+}
+
+priv fn node_ready_session(n: Node, conn: u64) -> u64 fails { NodeError } {
+    let .Some(si) = n.index.get_cloned(conn) else { fail .UnknownConn }
+    if n.sessions[si].lost || n.sessions[si].going_away { fail .GoingAway }
+    si
+}
+
+priv fn node_check_options(opts: SubscribeUpdate) fails { NodeError } {
+    if opts.start is .Some(start) && opts.end is .Some(end) && start > end { fail .Codec(.InvalidRange) }
+    let probe = std.bytes.Bytes.new()
+    encode_message(mut probe, opts, .Lite04) catch { error => fail .Codec(error) }
+}
+
+/// Drops a client's copy of a broadcast once no subscription needs it.
+priv fn node_release_place(mut n: Node, si: u64, id: BroadcastId) {
+    if n.config.role == .Relay { return }
+    for r in n.sessions[si].recvs {
+        if r.broadcast == id { return }
+    }
+    let _ = try n.origin.unannounce(id)
+    let _ = n.origin.take_evicted()
+}
+
+/// The connection that announced a broadcast. None is the application, or nobody.
+priv fn node_owner(n: Node, id: BroadcastId) -> Option<u64> {
+    let .Some(b) = n.origin.broadcast(id) else { return .None }
+    b.owner_conn
+}
+
+// Announcements
+
+priv fn node_bidi(mut n: Node, kind: BidiKind) -> Bidi {
+    let key = n.next_key
+    n.next_key += 1
+    let max = n.config.limits.max_control_bytes
+    Bidi {
+        key,
+        stream: .None,
+        kind,
+        typ: StreamTypeDecoder.new(),
+        msgs: if kind == .RecvSub { FrameMsgDecoder.new_typed(max) } else { FrameMsgDecoder.new(max) },
+        out: std.bytes.Bytes.new(),
+        prefix: Path.empty(),
+        told: Set.new(),
+        heard: std.SecureMap.with_key(n.heard_key),
+    }
+}
+
+priv fn node_watch(mut n: Node, si: u64, prefix: Path, relays: bool) -> u64 fails { CodecError } {
+    let b = node_bidi(mut n, .Watch)
+    b.relays = relays
+    b.prefix = prefix.clone()
+    encode_varint(mut b.out, BidiType.Announce.to_u64())?
+    let interest = AnnounceInterest { prefix: prefix.clone(), exclude_hop: n.config.hop_id }
+    encode_message(mut b.out, interest, n.sessions[si].version)?
+    let key = b.key
+    n.sessions[si].bidis.push(move b)
+    key
+}
+
+/// Calls a broadcast active on one announce stream, if it belongs there.
+priv fn node_announce_to(mut n: Node, si: u64, bi: u64, id: BroadcastId) {
+    let .Some(b) = n.origin.broadcast(id) else { return }
+    if n.config.role == .Client && b.owner_conn.is_some() { return }
+    let exclude = n.sessions[si].bidis[bi].exclude_hop
+    if exclude != 0 && b.hops.contains(exclude) { return }
+    let .Some(suffix) = b.path.strip_prefix(n.sessions[si].bidis[bi].prefix) else { return }
+    let hops = b.hops.clone()
+    let hop = n.config.hop_id
+    if hop != 0 && !hops.contains(hop) { hops.push(hop) }
+    if hops.len() > MAX_HOPS { return }
+    n.sessions[si].bidis[bi].told.insert(id)
+    node_tell(mut n, si, bi, Announce { active: true, suffix: move suffix, hops: move hops })
+}
+
+priv fn node_tell(mut n: Node, si: u64, bi: u64, message: Announce) {
+    let encoded = try encode_message(mut n.sessions[si].bidis[bi].out, message, n.sessions[si].version)
+    if encoded.is_err() { sess_refuse(mut n.sessions[si], .Internal) }
+    node_limit_unsent(mut n, si)
+}
+
+/// Ends a connection whose peer lets our control messages pile up.
+priv fn node_limit_unsent(mut n: Node, si: u64) {
+    let total: u64 = 0
+    for b in n.sessions[si].bidis { total += sess_unsent(b) }
+    if total > n.config.limits.max_buffered_bytes { sess_refuse(mut n.sessions[si], .TooManyRequests) }
+}
+
+priv fn node_serves_announcements(n: Node, si: u64, bi: u64) -> bool {
+    n.sessions[si].bidis[bi].kind == .ServeAnnounce && n.sessions[si].bidis[bi].asked && !n.sessions[si].bidis[bi].fin
+}
+
+priv fn node_tell_active(mut n: Node, id: BroadcastId) {
+    for si in 0..n.sessions.len() {
+        for bi in 0..n.sessions[si].bidis.len() {
+            if !n.sessions[si].lost && node_serves_announcements(n, si, bi) { node_announce_to(mut n, si, bi, id) }
+        }
+    }
+}
+
+priv fn node_tell_ended(mut n: Node, gone: RemovedBroadcast) {
+    for si in 0..n.sessions.len() {
+        for bi in 0..n.sessions[si].bidis.len() {
+            if !n.sessions[si].bidis[bi].told.remove(gone.id) { continue }
+            if n.sessions[si].lost || !node_serves_announcements(n, si, bi) { continue }
+            let .Some(suffix) = gone.path.strip_prefix(n.sessions[si].bidis[bi].prefix) else { continue }
+            node_tell(mut n, si, bi, Announce { active: false, suffix: move suffix, hops: [] })
+        }
+    }
+}
+
+priv fn node_unannounce(mut n: Node, id: BroadcastId) {
+    let .Ok(gone) = try n.origin.unannounce(id) else { return }
+    let _ = n.origin.take_evicted()
+    node_tell_ended(mut n, gone)
+    node_promote(mut n, gone.path)
+}
+
+/// Falls back to another peer that has the broadcast too, by the shortest way.
+/// Without a hop ID that could be our own echo, so then the broadcast is over.
+priv fn node_promote(mut n: Node, path: Path) {
+    if n.config.role == .Client || n.config.hop_id == 0 { return }
+    let best: Option<(u64, u64)> = .None
+    let shortest = std.u64.MAX
+    for si in 0..n.sessions.len() {
+        if n.sessions[si].lost { continue }
+        for bi in 0..n.sessions[si].bidis.len() {
+            if !n.sessions[si].bidis[bi].relays { continue }
+            if n.sessions[si].bidis[bi].heard.get_view_str(path.as_str()) is .Some(hops) && hops.len() < shortest {
+                shortest = hops.len()
+                best = .Some((si, bi))
+            }
+        }
+    }
+    let .Some((si, bi)) = best else { return }
+    let .Some(hops) = n.sessions[si].bidis[bi].heard.get_cloned_str(path.as_str()) else { return }
+    node_register(mut n, si, path, hops)
+}
+
+/// A second peer with the same broadcast stays in heard, for node_promote.
+priv fn node_register(mut n: Node, si: u64, path: Path, hops: [u64]) {
+    let added = try n.origin.announce(path, .Some(n.sessions[si].conn), hops)
+    if added is .Ok(id) { node_tell_active(mut n, id) }
+}
+
+priv fn node_withdraw(mut n: Node, conn: u64, path: Path) {
+    let .Some(id) = n.origin.find_broadcast(path) else { return }
+    let ours = n.origin.broadcast(id) is .Some(b) && b.owner_conn == .Some(conn)
+    if ours { node_unannounce(mut n, id) }
+}
+
+priv fn node_on_announce(mut n: Node, si: u64, bi: u64, message: Announce) {
+    // A prefix and suffix that make no path name nothing we could pass on.
+    let .Ok(path) = try n.sessions[si].bidis[bi].prefix.join(message.suffix) else { return }
+    let conn = n.sessions[si].conn
+    let relays = n.sessions[si].bidis[bi].relays
+    if message.active {
+        let hop = n.config.hop_id
+        if hop != 0 && message.hops.contains(hop) { return }
+        if n.sessions[si].bidis[bi].heard.contains_str(path.as_str()) { return }
+        if sess_heard(n.sessions[si]) >= n.config.limits.max_announcements {
+            sess_refuse(mut n.sessions[si], .TooManyRequests)
+            return
+        }
+        n.sessions[si].bidis[bi].heard.insert(path.as_str().to_owned(), message.hops.clone())
+        if relays { node_register(mut n, si, path, message.hops) }
+    } else {
+        if n.sessions[si].bidis[bi].heard.remove(path.as_str()).is_none() { return }
+        if relays { node_withdraw(mut n, conn, path) }
+    }
+    if !relays { n.events.push(.Announced { conn, path, active: message.active, hops: message.hops.clone() }) }
+}
+
+/// The peer's announcements ended, and so does all it had active.
+priv fn node_unwatch(mut n: Node, si: u64, bi: u64) {
+    let conn = n.sessions[si].conn
+    let relays = n.sessions[si].bidis[bi].relays
+    let paths = n.sessions[si].bidis[bi].heard.keys()
+    n.sessions[si].bidis[bi].heard.clear()
+    for text in paths {
+        let .Ok(path) = try Path.parse(text) else { continue }
+        if relays {
+            node_withdraw(mut n, conn, path)
+        } else {
+            n.events.push(.Announced { conn, path, active: false, hops: [] })
+        }
+    }
+}
+
+// Subscriptions of ours
+
+priv fn node_subscribe(
+    mut n: Node,
+    si: u64,
+    app: bool,
+    broadcast: BroadcastId,
+    track: TrackId,
+    opts: SubscribeUpdate,
+) -> u64 fails { CodecError } {
+    let .Some(place) = n.origin.broadcast(broadcast) else { fail .InvalidRange }
+    let .Some(t) = n.origin.track(track) else { fail .InvalidRange }
+    let id = n.sessions[si].next_sub
+    let message = Subscribe {
+        id,
+        broadcast: place.path.clone(),
+        track: t.name.clone(),
+        priority: opts.priority,
+        max_age_ms: opts.max_age_ms,
+        start: opts.start,
+        end: opts.end,
+    }
+    let b = node_bidi(mut n, .RecvSub)
+    b.sub = id
+    encode_varint(mut b.out, BidiType.Subscribe.to_u64())?
+    encode_message(mut b.out, message, n.sessions[si].version)?
+    n.sessions[si].next_sub += 1
+    n.sessions[si].recvs.push(Recv { id, app, broadcast, track, opts })
+    n.sessions[si].bidis.push(move b)
+    id
+}
+
+priv fn node_update(mut n: Node, si: u64, ri: u64, opts: SubscribeUpdate) {
+    if n.sessions[si].recvs[ri].opts == opts { return }
+    let .Some(bi) = sess_bidi_of_recv(n.sessions[si], n.sessions[si].recvs[ri].id) else { return }
+    if n.sessions[si].bidis[bi].fin { return }
+    let encoded = try encode_message(mut n.sessions[si].bidis[bi].out, opts, n.sessions[si].version)
+    if encoded.is_ok() { n.sessions[si].recvs[ri].opts = opts }
+    node_limit_unsent(mut n, si)
+}
+
+/// Stops the group streams of a subscription. What they brought stays, and a
+/// later subscription can continue it.
+priv fn node_stop_groups(mut n: Node, si: u64, sub: u64) {
+    let i: u64 = 0
+    while i < n.sessions[si].rxs.len() {
+        if n.sessions[si].rxs[i].sub != .Some(sub) {
+            i += 1
+            continue
+        }
+        let stream = n.sessions[si].rxs[i].stream
+        n.sessions[si].acts.push(.Stop { stream, code: .Cancelled })
+        n.sessions[si].acts.push(.Forget(stream))
+        let _ = try n.sessions[si].rxs.remove(i)
+    }
+}
+
+priv fn node_cancel(mut n: Node, si: u64, ri: u64) {
+    let id = n.sessions[si].recvs[ri].id
+    node_stop_groups(mut n, si, id)
+    if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .Cancelled) }
+    let _ = try n.sessions[si].recvs.remove(ri)
+}
+
+/// The peer gave up a subscription of ours. Its stream is the caller's to drop.
+priv fn node_recv_failed(mut n: Node, si: u64, id: u64, code: u64) {
+    let .Some(ri) = sess_recv(n.sessions[si], id) else { return }
+    node_stop_groups(mut n, si, id)
+    if n.sessions[si].recvs[ri].app {
+        if n.sessions[si].recvs[ri].state == .Done { return }
+        n.sessions[si].recvs[ri].state = .Done
+        n.events.push(.SubCancelled { conn: n.sessions[si].conn, sub_id: id, code })
+        return
+    }
+    let track = n.sessions[si].recvs[ri].track
+    let _ = try n.sessions[si].recvs.remove(ri)
+    node_fail_serves(mut n, track, StreamCode.from_u64(code) ?? .Internal)
+}
+
+priv fn node_receiving(s: Session, id: u64) -> bool {
+    for r in s.rxs {
+        if r.sub == .Some(id) { return true }
+    }
+    false
+}
+
+/// What all subscribers of a track want together. None if there are none.
+priv fn node_wanted(n: Node, track: TrackId) -> Option<SubscribeUpdate> {
+    let best: Option<SubscribeUpdate> = .None
+    for s in n.sessions {
+        for v in s.serves {
+            if v.track != track || !v.counted { continue }
+            // An end would make the publisher finish a track that others go on with.
+            let next = SubscribeUpdate {
+                priority: v.opts.priority,
+                max_age_ms: std.num.min(v.opts.max_age_ms, NO_AGE_LIMIT_MS),
+                start: v.opts.start,
+                end: .None,
+            }
+            if best is .Some(b) {
+                next.priority = std.num.max(next.priority, b.priority)
+                next.max_age_ms = std.num.max(next.max_age_ms, b.max_age_ms)
+                if b.start is .Some(start) { next.start = .Some(std.num.min(next.start ?? start, start)) }
+            }
+            best = .Some(next)
+        }
+    }
+    best
+}
+
+/// Makes a relay's one subscription to a track's publisher match its subscribers:
+/// opens, updates or cancels it.
+priv fn node_demand(mut n: Node, track: TrackId) {
+    if n.config.role == .Client { return }
+    let .Some(t) = n.origin.track(track) else { return }
+    let (broadcast, ended) = (t.broadcast, t.ended)
+    let owner = node_owner(n, broadcast)
+    let .Some(conn) = owner else { return }
+    let .Some(si) = n.index.get_cloned(conn) else { return }
+    let shared = sess_shared_recv(n.sessions[si], track)
+    let .Some(opts) = node_wanted(n, track) else {
+        if shared is .Some(ri) { node_cancel(mut n, si, ri) }
+        return
+    }
+    if shared is .Some(ri) {
+        if n.sessions[si].recvs[ri].state == .Active { node_update(mut n, si, ri, opts) }
+        return
+    }
+    if ended { return }
+    if n.sessions[si].lost || n.sessions[si].going_away {
+        node_fail_serves(mut n, track, .GoingAway)
+        return
+    }
+    let opened = try node_subscribe(mut n, si, false, broadcast, track, opts)
+    if opened.is_err() { node_fail_serves(mut n, track, .Internal) }
+}
+
+// Subscriptions of peers
+
+/// Turns away a peer's subscription, or ends it early.
+priv fn node_reject(mut n: Node, si: u64, vi: u64, code: StreamCode) {
+    let key = n.sessions[si].serves[vi].bidi
+    if sess_bidi(n.sessions[si], key) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, code) }
+    let _ = sess_drop_serve(mut n.sessions[si], mut n.origin, vi, false)
+}
+
+priv fn node_fail_serves(mut n: Node, track: TrackId, code: StreamCode) {
+    for si in 0..n.sessions.len() {
+        let vi: u64 = 0
+        while vi < n.sessions[si].serves.len() {
+            if n.sessions[si].serves[vi].track == track && n.sessions[si].serves[vi].counted {
+                node_reject(mut n, si, vi, code)
+            } else {
+                vi += 1
+            }
+        }
+    }
+}
+
+priv fn node_unserve(mut n: Node, si: u64, key: u64) {
+    let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
+    let track = sess_drop_serve(mut n.sessions[si], mut n.origin, vi, false)
+    node_demand(mut n, track)
+}
+
+/// Finds the track that a peer asks for, or says with what code to refuse.
+priv fn node_find_track(mut n: Node, message: Subscribe) -> TrackId fails { StreamCode } {
+    let .Some(id) = n.origin.find_broadcast(message.broadcast) else { fail .Unroutable }
+    let owner = node_owner(n, id)
+    if n.config.role == .Client && owner.is_some() { fail .Unroutable }
+    n.origin.ensure_track(id, message.track) catch { _ => fail .Internal }
+}
+
+priv fn node_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe, now: std.time.Instant) {
+    for v in n.sessions[si].serves {
+        if v.id == message.id && !v.finishing {
+            sess_refuse(mut n.sessions[si], .ProtocolViolation)
+            return
+        }
+    }
+    if n.sessions[si].serves.len() >= n.config.limits.max_subscriptions {
+        sess_drop_bidi(mut n.sessions[si], bi, .Internal)
+        return
+    }
+    let track = node_find_track(mut n, message) catch {
+        code => {
+            sess_drop_bidi(mut n.sessions[si], bi, code)
+            return
+        },
+    }
+    // Groups left from an earlier upstream subscription may be long out of date.
+    let fresh = node_is_fresh(n, track)
+    let counted = (try n.origin.subscribe(track)).is_ok()
+    let v = Serve {
+        bidi: n.sessions[si].bidis[bi].key,
+        id: message.id,
+        track,
+        counted,
+        opts: SubscribeUpdate {
+            priority: message.priority,
+            max_age_ms: message.max_age_ms,
+            start: message.start,
+            end: message.end,
+        },
+    }
+    if fresh {
+        if message.start.is_none() && n.origin.latest_group(track) is .Some(id) {
+            if n.origin.group(id) is .Some(g) { v.floor = g.key }
+        }
+        node_offer_cached(n, mut v, now)
+    }
+    n.sessions[si].serves.push(move v)
+    if counted { node_demand(mut n, track) }
+}
+
+/// Whether what the origin has of a track is what its publisher has.
+priv fn node_is_fresh(n: Node, track: TrackId) -> bool {
+    let .Some(t) = n.origin.track(track) else { return false }
+    if t.ended { return true }
+    let .Some(b) = n.origin.broadcast(t.broadcast) else { return false }
+    let .Some(conn) = b.owner_conn else { return true }
+    let .Some(si) = n.index.get_cloned(conn) else { return false }
+    sess_shared_recv(n.sessions[si], track).is_some()
+}
+
+priv fn node_offer_cached(n: Node, mut v: Serve, now: std.time.Instant) {
+    for id in n.origin.groups_in_range(v.track, .Some(v.opts.start ?? v.floor), v.opts.end) {
+        if n.origin.group(id) is .Some(g) && g.state != .Aborted { sess_offer(mut v, id, g.key, now.ns) }
+    }
+}
+
+priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, now: std.time.Instant) {
+    let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
+    let track = n.sessions[si].serves[vi].track
+    n.sessions[si].serves[vi].opts = opts
+    let .Ok(v) = try n.sessions[si].serves.remove(vi) else { return }
+    let keep: Vec<Item> = []
+    for item in v.queue {
+        if sess_in_range(v, item.key) { keep.push(item) }
+    }
+    v.queue = keep
+    if node_is_fresh(n, track) { node_offer_cached(n, mut v, now) }
+    n.sessions[si].serves.push(move v)
+    node_demand(mut n, track)
+}
+
+/// Queues a group for everyone who wants it.
+priv fn node_offer(mut n: Node, track: TrackId, id: GroupId, key: u64, now: std.time.Instant) {
+    for s in mut n.sessions {
+        if s.lost || s.going_away { continue }
+        for v in mut s.serves {
+            if v.track == track { sess_offer(mut v, id, key, now.ns) }
+        }
+    }
+}
+
+/// Tells a relayed track's subscribers of groups that its publisher won't send.
+priv fn node_pass_drop(mut n: Node, track: TrackId, reply: SubscribeReply) {
+    for si in 0..n.sessions.len() {
+        for vi in 0..n.sessions[si].serves.len() {
+            if n.sessions[si].serves[vi].track != track || !n.sessions[si].serves[vi].ok_sent { continue }
+            if n.sessions[si].serves[vi].finishing { continue }
+            node_reply(mut n, si, vi, reply)
+        }
+    }
+}
+
+priv fn node_reply(mut n: Node, si: u64, vi: u64, reply: SubscribeReply) {
+    let .Some(bi) = sess_bidi(n.sessions[si], n.sessions[si].serves[vi].bidi) else { return }
+    let encoded = try reply.encode(mut n.sessions[si].bidis[bi].out, n.sessions[si].version)
+    if encoded.is_err() { sess_refuse(mut n.sessions[si], .Internal) }
+    node_limit_unsent(mut n, si)
+}
+
+// Work that time or other sessions cause
+
+priv fn node_sweep(mut n: Node, now: std.time.Instant) {
+    for si in 0..n.sessions.len() {
+        if n.sessions[si].lost { continue }
+        let ids: Vec<u64> = []
+        for r in n.sessions[si].recvs { ids.push(r.id) }
+        for id in ids { node_sweep_recv(mut n, si, id, now) }
+    }
+    for si in 0..n.sessions.len() {
+        if n.sessions[si].lost { continue }
+        let keys: Vec<u64> = []
+        for v in n.sessions[si].serves { keys.push(v.bidi) }
+        for key in keys { node_sweep_serve(mut n, si, key, now) }
+    }
+}
+
+priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
+    let .Some(ri) = sess_recv(n.sessions[si], id) else { return }
+    let (app, track) = (n.sessions[si].recvs[ri].app, n.sessions[si].recvs[ri].track)
+    if n.sessions[si].recvs[ri].state == .Done { return }
+    if n.origin.track(track).is_none() {
+        // The peer withdrew the broadcast.
+        if app {
+            if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .Cancelled) }
+            node_recv_failed(mut n, si, id, StreamCode.NotFound.to_u64() ?? 0)
+        } else {
+            node_cancel(mut n, si, ri)
+        }
+        return
+    }
+    let .Draining(until) = n.sessions[si].recvs[ri].state else { return }
+    if until > now.ns || node_receiving(n.sessions[si], id) { return }
+    if app {
+        n.sessions[si].recvs[ri].state = .Done
+        n.events.push(.TrackEnded { conn: n.sessions[si].conn, sub_id: id })
+    } else {
+        let _ = try n.sessions[si].recvs.remove(ri)
+        let _ = try n.origin.end_track(track)
+    }
+}
+
+priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) {
+    let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
+    let .Some(t) = n.origin.track(n.sessions[si].serves[vi].track) else {
+        node_reject(mut n, si, vi, .NotFound)
+        return
+    }
+    let demand = t.demand
+    let local = n.origin.broadcast(t.broadcast) is .Some(b) && b.owner_conn.is_none()
+    sess_expire(mut n.sessions[si], mut n.origin, vi, n.config.max_active_writers, now.ns)
+    if !n.sessions[si].serves[vi].ok_sent && (local || demand == .Live || demand == .Ended) {
+        let SubscribeUpdate { priority, max_age_ms, start, end } = n.sessions[si].serves[vi].opts
+        n.sessions[si].serves[vi].ok_sent = true
+        node_reply(mut n, si, vi, .Ok { priority, max_age_ms, start, end })
+    }
+    if node_can_finish(n, n.sessions[si].serves[vi]) {
+        n.sessions[si].serves[vi].finishing = true
+        if sess_bidi(n.sessions[si], key) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
+    } else if node_is_served(n.sessions[si], n.sessions[si].serves[vi]) {
+        let track = sess_drop_serve(mut n.sessions[si], mut n.origin, vi, true)
+        node_demand(mut n, track)
+    }
+}
+
+/// Whether a subscription can have its FIN: nothing will be added, and every
+/// group has at least named itself on a stream.
+priv fn node_can_finish(n: Node, v: Serve) -> bool {
+    if v.finishing || !v.ok_sent || !v.queue.is_empty() { return false }
+    for w in v.writers {
+        if w.frame == 0 && !w.sized && w.head_at < w.head.len() { return false }
+    }
+    let .Some(t) = n.origin.track(v.track) else { return false }
+    t.ended || node_past_end(n, v, t.latest_key)
+}
+
+/// Whether nothing is left of a subscription but the record.
+priv fn node_is_served(s: Session, v: Serve) -> bool {
+    v.finishing && v.writers.is_empty() && sess_bidi(s, v.bidi).is_none()
+}
+
+/// Whether the last group that a subscriber wants is behind us.
+priv fn node_past_end(n: Node, v: Serve, latest: Option<u64>) -> bool {
+    let .Some(end) = v.opts.end else { return false }
+    let .Some(key) = latest else { return false }
+    if key != end { return key > end }
+    let .Some(id) = n.origin.latest_group(v.track) else { return true }
+    n.origin.group(id) is .Some(g) && g.state != .Receiving
+}
+
+// Reading
+
+priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64) {
+    let left = budget
+    let keys: Vec<u64> = []
+    for b in n.sessions[si].bidis {
+        if b.readable && b.stream.is_some() { keys.push(b.key) }
+    }
+    for key in keys { left = left.saturating_sub(node_read_bidi(mut n, mut l, si, key, now, left)) }
+    let streams: Vec<u64> = []
+    for r in n.sessions[si].rxs {
+        if r.readable { streams.push(r.stream) }
+    }
+    // The last to arrive is likely the newest group.
+    streams.reverse()
+    for stream in streams { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
+}
+
+/// Reads until nothing is left, or the budget is, and returns how much it was.
+priv fn node_read_bidi<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, key: u64, now: std.time.Instant, budget: u64) -> u64 {
+    let total: u64 = 0
+    while total < budget {
+        if n.sessions[si].refused { break }
+        let .Some(bi) = sess_bidi(n.sessions[si], key) else { break }
+        let .Some(stream) = n.sessions[si].bidis[bi].stream else { break }
+        if n.sessions[si].bidis[bi].rx_done { break }
+        let buf = std.mem.take(mut n.scratch)
+        buf.clear()
+        let max = std.num.min(budget - total, n.config.write_chunk_bytes)
+        let read = try l.read(n.sessions[si].conn, stream, mut buf, max)
+        let .Ok(got) = read else {
+            n.scratch = move buf
+            n.sessions[si].bidis[bi].readable = false
+            if read is .Err(.StreamReset(code)) { node_bidi_gone(mut n, si, key, code) }
+            break
+        }
+        total += got.len
+        if got.len == 0 { n.sessions[si].bidis[bi].readable = false }
+        if got.len > 0 || got.fin { node_feed_bidi(mut n, si, key, buf, got.fin, now) }
+        n.scratch = move buf
+        if got.len == 0 || got.fin { break }
+    }
+    total
+}
+
+priv fn node_feed_bidi(mut n: Node, si: u64, key: u64, data: [u8], fin: bool, now: std.time.Instant) {
+    let input = Cursor.new(data)
+    let .Some(first) = sess_bidi(n.sessions[si], key) else { return }
+    if n.sessions[si].bidis[first].kind == .Typing {
+        // A stream that ends before it says what it is asks for nothing.
+        let .Ok(raw) = try n.sessions[si].bidis[first].typ.step(mut input, fin) else {
+            sess_drop_bidi(mut n.sessions[si], first, .Cancelled)
+            return
+        }
+        let .Some(raw) = raw else { return }
+        match BidiType.from_u64(raw) {
+            .Announce => { n.sessions[si].bidis[first].kind = .ServeAnnounce },
+            .Subscribe => { n.sessions[si].bidis[first].kind = .ServeSub },
+            .Goaway => { n.sessions[si].bidis[first].kind = .Goaway },
+            .Probe | .Fetch | .Unknown(_) => {
+                sess_drop_bidi(mut n.sessions[si], first, .NotSupported)
+                return
+            },
+        }
+    }
+    loop {
+        if n.sessions[si].refused { return }
+        // Any message can end this stream, or others before it.
+        let .Some(bi) = sess_bidi(n.sessions[si], key) else { return }
+        let .Ok(event) = try n.sessions[si].bidis[bi].msgs.step(mut input, fin) else {
+            sess_refuse(mut n.sessions[si], .ProtocolViolation)
+            return
+        }
+        match event {
+            .NeedMore => return,
+            .End => {
+                node_bidi_ended(mut n, si, key, now)
+                return
+            },
+            .Ready { kind } => {
+                let handled = try node_on_message(mut n, si, bi, kind, now)
+                if handled.is_err() { sess_refuse(mut n.sessions[si], .ProtocolViolation) }
+            },
+        }
+    }
+}
+
+priv fn node_on_message(mut n: Node, si: u64, bi: u64, kind: Option<u64>, now: std.time.Instant) fails { CodecError } {
+    let version = n.sessions[si].version
+    let first = !n.sessions[si].bidis[bi].asked
+    n.sessions[si].bidis[bi].asked = true
+    let conn = n.sessions[si].conn
+    match n.sessions[si].bidis[bi].kind {
+        .Typing => (),
+        .ServeAnnounce => {
+            if !first { fail .TrailingBytes }
+            let ask = decode_payload<AnnounceInterest>(n.sessions[si].bidis[bi].msgs.payload(), version)?
+            n.sessions[si].bidis[bi].exclude_hop = ask.exclude_hop
+            n.sessions[si].bidis[bi].prefix = ask.prefix.clone()
+            for id in n.origin.announcements(ask.prefix, .None) { node_announce_to(mut n, si, bi, id) }
+        },
+        .Watch => {
+            let message = decode_payload<Announce>(n.sessions[si].bidis[bi].msgs.payload(), version)?
+            node_on_announce(mut n, si, bi, message)
+        },
+        .ServeSub => if first {
+            let message = decode_payload<Subscribe>(n.sessions[si].bidis[bi].msgs.payload(), version)?
+            node_on_subscribe(mut n, si, bi, message, now)
+        } else {
+            let opts = decode_payload<SubscribeUpdate>(n.sessions[si].bidis[bi].msgs.payload(), version)?
+            node_on_update(mut n, si, n.sessions[si].bidis[bi].key, opts, now)
+        },
+        .RecvSub => {
+            let reply = SubscribeReply.decode_payload(kind ?? 0, n.sessions[si].bidis[bi].msgs.payload(), version)?
+            node_on_reply(mut n, si, n.sessions[si].bidis[bi].sub, reply)
+        },
+        .Goaway => {
+            if !first { fail .TrailingBytes }
+            let message = decode_payload<Goaway>(n.sessions[si].bidis[bi].msgs.payload(), version)?
+            n.events.push(.Goaway { conn, uri: message.uri.clone() })
+            node_go_away(mut n, si)
+        },
+    }
+}
+
+priv fn node_on_reply(mut n: Node, si: u64, id: u64, reply: SubscribeReply) {
+    let .Some(ri) = sess_recv(n.sessions[si], id) else { return }
+    let (conn, track) = (n.sessions[si].conn, n.sessions[si].recvs[ri].track)
+    let app = n.sessions[si].recvs[ri].app
+    match reply {
+        .Ok { priority, max_age_ms, start, end } => if app {
+            n.events.push(.SubscribeOk { conn, sub_id: id, priority, max_age_ms, start, end })
+        } else {
+            let _ = try n.origin.mark_live(track)
+        },
+        .Drop { start, end, code } => if app {
+            n.events.push(.SubscribeDrop { conn, sub_id: id, start, end, code })
+        } else {
+            node_pass_drop(mut n, track, reply)
+        },
+    }
+}
+
+/// Gives up all that still needs a stream.
+priv fn node_go_away(mut n: Node, si: u64) {
+    n.sessions[si].going_away = true
+    for v in mut n.sessions[si].serves { v.queue.clear() }
+    let waiting: Vec<u64> = []
+    for b in n.sessions[si].bidis {
+        if b.stream.is_none() { waiting.push(b.key) }
+    }
+    for key in waiting { node_bidi_gone(mut n, si, key, StreamCode.GoingAway.to_u64() ?? 0) }
+}
+
+/// The peer finished its side of a bidirectional stream.
+priv fn node_bidi_ended(mut n: Node, si: u64, key: u64, now: std.time.Instant) {
+    let .Some(bi) = sess_bidi(n.sessions[si], key) else { return }
+    n.sessions[si].bidis[bi].rx_done = true
+    n.sessions[si].bidis[bi].readable = false
+    let sub = n.sessions[si].bidis[bi].sub
+    match n.sessions[si].bidis[bi].kind {
+        .Typing | .ServeAnnounce | .Goaway => (),
+        // After our own FIN this only agrees. Before it, the peer has had enough.
+        .ServeSub => if !n.sessions[si].bidis[bi].fin { node_unserve(mut n, si, key) },
+        .Watch => node_unwatch(mut n, si, bi),
+        .RecvSub => if sess_recv(n.sessions[si], sub) is .Some(ri) {
+            n.sessions[si].recvs[ri].state = .Draining(now.ns.saturating_add(DRAIN_GRACE_NS))
+        },
+    }
+    let .Some(bi) = sess_bidi(n.sessions[si], key) else { return }
+    n.sessions[si].bidis[bi].fin = true
+    sess_settle_bidi(mut n.sessions[si], bi)
+}
+
+/// The peer gave a bidirectional stream up, or it can't be opened any more.
+priv fn node_bidi_gone(mut n: Node, si: u64, key: u64, code: u64) {
+    let .Some(bi) = sess_bidi(n.sessions[si], key) else { return }
+    let sub = n.sessions[si].bidis[bi].sub
+    match n.sessions[si].bidis[bi].kind {
+        .Typing | .ServeAnnounce | .Goaway => (),
+        .ServeSub => node_unserve(mut n, si, key),
+        .Watch => node_unwatch(mut n, si, bi),
+        .RecvSub => node_recv_failed(mut n, si, sub, code),
+    }
+    if sess_bidi(n.sessions[si], key) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .Cancelled) }
+}
+
+priv fn node_read_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, stream: u64, now: std.time.Instant, budget: u64) -> u64 {
+    let total: u64 = 0
+    while total < budget {
+        if n.sessions[si].refused { break }
+        let .Some(ri) = sess_rx(n.sessions[si], stream) else { break }
+        let buf = std.mem.take(mut n.scratch)
+        buf.clear()
+        let max = std.num.min(budget - total, n.config.write_chunk_bytes)
+        let read = try l.read(n.sessions[si].conn, stream, mut buf, max)
+        let .Ok(got) = read else {
+            n.scratch = move buf
+            n.sessions[si].rxs[ri].readable = false
+            if read is .Err(.StreamReset(code)) {
+                node_lose_group(mut n, si, ri, code)
+                n.sessions[si].acts.push(.Forget(stream))
+            }
+            break
+        }
+        total += got.len
+        if got.len == 0 { n.sessions[si].rxs[ri].readable = false }
+        if got.len > 0 || got.fin {
+            node_feed_group(mut n, si, ri, buf, got.fin, now) catch { code => node_refuse_group(mut n, si, stream, code) }
+        }
+        n.scratch = move buf
+        if got.len == 0 || got.fin { break }
+    }
+    total
+}
+
+/// Stops a group stream that we can't use.
+priv fn node_refuse_group(mut n: Node, si: u64, stream: u64, code: StreamCode) {
+    let .Some(ri) = sess_rx(n.sessions[si], stream) else { return }
+    node_lose_group(mut n, si, ri, code.to_u64() ?? 0)
+    n.sessions[si].acts.push(.Stop { stream, code })
+    n.sessions[si].acts.push(.Forget(stream))
+}
+
+/// Takes out a group stream that ended too early.
+priv fn node_lose_group(mut n: Node, si: u64, ri: u64, code: u64) {
+    let (sub, group, key) = (n.sessions[si].rxs[ri].sub, n.sessions[si].rxs[ri].group, n.sessions[si].rxs[ri].key)
+    let _ = try n.sessions[si].rxs.remove(ri)
+    let .Some(id) = group else { return }
+    // Another subscription of ours may be getting the same group.
+    let shared = false
+    for r in n.sessions[si].rxs {
+        if r.group == group { shared = true }
+    }
+    if !shared { let _ = try n.origin.abort_group(id) }
+    let .Some(sub_id) = sub else { return }
+    if sess_recv(n.sessions[si], sub_id) is .Some(i) && n.sessions[si].recvs[i].app {
+        n.events.push(.SubscribeDrop { conn: n.sessions[si].conn, sub_id, start: key, end: key, code })
+    }
+}
+
+/// How to refuse a group that the origin won't take.
+priv fn node_group_code(error: OriginError) -> StreamCode {
+    match error {
+        .Stale | .TooOld | .Ended | .DuplicateGroup => .Old,
+        .FrameTooLarge | .GroupTooLarge | .TooManyFrames => .FrameTooLarge,
+        .BudgetExceeded => .TooFarBehind,
+        _ => .Internal,
+    }
+}
+
+priv fn node_is_app(n: Node, si: u64, ri: u64) -> bool {
+    let .Some(sub) = n.sessions[si].rxs[ri].sub else { return false }
+    let .Some(i) = sess_recv(n.sessions[si], sub) else { return false }
+    n.sessions[si].recvs[i].app
+}
+
+priv fn node_feed_group(mut n: Node, si: u64, ri: u64, data: [u8], fin: bool, now: std.time.Instant) fails { StreamCode } {
+    let input = Cursor.new(data)
+    if !n.sessions[si].rxs[ri].typed {
+        let raw = n.sessions[si].rxs[ri].typ.step(mut input, fin) catch { _ => fail .Internal }
+        let .Some(raw) = raw else { return }
+        if UniType.from_u64(raw) != .Group { fail .NotSupported }
+        n.sessions[si].rxs[ri].typed = true
+    }
+    loop {
+        let event = n.sessions[si].rxs[ri].dec.step(mut input, fin) catch {
+            error => fail if error is .TooLarge { StreamCode.FrameTooLarge } else { StreamCode.Internal },
+        }
+        match event {
+            .NeedMore => return,
+            .Header { header } => node_on_header(mut n, si, ri, header, now)?,
+            .FrameStart { size } => {
+                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+                n.sessions[si].rxs[ri].offset = 0
+                // A group we have some of only continues past that.
+                if node_known_frame(n, si, ri) is .Some(f) {
+                    if f.declared_size != size { fail .WrongSize }
+                    continue
+                }
+                let _ = n.origin.begin_frame(id, size) catch { error => fail node_group_code(error) }
+            },
+            .Chunk { data: chunk } => {
+                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+                let f = node_known_frame(n, si, ri) ?? fail .Old
+                let at = n.sessions[si].rxs[ri].offset
+                let known = std.num.min(f.received.saturating_sub(at), chunk.len())
+                if known < chunk.len() {
+                    n.origin.append_frame_bytes(id, chunk[known..chunk.len()]) catch { error => fail node_group_code(error) }
+                }
+                n.sessions[si].rxs[ri].offset = at + chunk.len()
+            },
+            .FrameEnd => {
+                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+                let (frame_idx, size) = (n.sessions[si].rxs[ri].frame, n.sessions[si].rxs[ri].offset)
+                n.sessions[si].rxs[ri].frame += 1
+                if node_is_app(n, si, ri) {
+                    let sub_id = n.sessions[si].rxs[ri].sub ?? 0
+                    n.events.push(.FrameReceived { conn: n.sessions[si].conn, sub_id, group_id: id, frame_idx, size })
+                }
+            },
+            .GroupComplete => {
+                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+                let g = n.origin.group(id) ?? fail .Old
+                if g.state == .Receiving && n.sessions[si].rxs[ri].frame == g.frames.len() {
+                    n.origin.finish_group(id) catch { error => fail node_group_code(error) }
+                }
+                if node_is_app(n, si, ri) {
+                    n.events.push(.GroupEnded { conn: n.sessions[si].conn, sub_id: n.sessions[si].rxs[ri].sub ?? 0, group_id: id })
+                }
+                n.sessions[si].acts.push(.Forget(n.sessions[si].rxs[ri].stream))
+                let _ = try n.sessions[si].rxs.remove(ri)
+                return
+            },
+        }
+    }
+}
+
+/// The frame a group stream is at, if the origin has it already.
+priv fn node_known_frame(n: Node, si: u64, ri: u64) -> Option<FrameSpan> {
+    let id = n.sessions[si].rxs[ri].group?
+    let g = n.origin.group(id)?
+    g.frames.get_cloned(n.sessions[si].rxs[ri].frame)
+}
+
+priv fn node_on_header(mut n: Node, si: u64, ri: u64, header: GroupHeader, now: std.time.Instant) fails { StreamCode } {
+    let (sub_id, key) = (header.subscribe_id, header.group_key)
+    let .Some(i) = sess_recv(n.sessions[si], sub_id) else { fail .NotFound }
+    if n.sessions[si].recvs[i].state == .Done { fail .NotFound }
+    let (app, track) = (n.sessions[si].recvs[i].app, n.sessions[si].recvs[i].track)
+    let id = match try n.origin.begin_group(track, key, now) {
+        .Ok(id) => id,
+        .Err(.DuplicateGroup) => node_known_group(n, track, key)?,
+        .Err(error) => fail node_group_code(error),
+    }
+    let _ = n.origin.take_evicted()
+    // Data proves the subscription live, even if a known group began it.
+    let _ = try n.origin.mark_live(track)
+    node_offer(mut n, track, id, key, now)
+    if !app && n.origin.group(id) is .Some(g) && g.state == .Complete { fail .Old }
+    n.sessions[si].rxs[ri].sub = .Some(sub_id)
+    n.sessions[si].rxs[ri].group = .Some(id)
+    n.sessions[si].rxs[ri].key = key
+    if app { n.events.push(.GroupStarted { conn: n.sessions[si].conn, sub_id, group_id: id, key }) }
+}
+
+/// A group we got some of before, over a subscription that was cancelled or
+/// another that still runs.
+priv fn node_known_group(n: Node, track: TrackId, key: u64) -> GroupId fails { StreamCode } {
+    for id in n.origin.groups_in_range(track, .Some(key), .Some(key)) {
+        if n.origin.group(id) is .Some(g) && g.state != .Aborted { return id }
+    }
+    fail .Old
+}
+
+// Writing
+
+priv fn node_act<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    if n.sessions[si].acts.is_empty() { return }
+    let conn = n.sessions[si].conn
+    for act in std.mem.take(mut n.sessions[si].acts) {
+        match act {
+            .Finish(stream) => l.finish(conn, stream),
+            .Reset { stream, code } => l.reset(conn, stream, code),
+            .Stop { stream, code } => l.stop(conn, stream, code),
+            .Abandon { stream, code } => l.abandon(conn, stream, code),
+            .Forget(stream) => l.forget(conn, stream),
+            .Disconnect(code) => l.disconnect(conn, code, ""),
+        }
+    }
+}
+
+/// Learns which of the streams reported writable the peer has stopped.
+priv fn node_check<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    let conn = n.sessions[si].conn
+    for stream in std.mem.take(mut n.sessions[si].checks) {
+        if n.sessions[si].lost { return }
+        // Something since may have given it up.
+        if !sess_sends_on(n.sessions[si], stream) { continue }
+        let room = try l.writable(conn, stream)
+        if room is .Err(error) { node_write_failed(mut n, si, stream, error) }
+    }
+}
+
+/// The connection is over, though what it received waits for on_closed. If the
+/// transport doesn't say so itself, we end it.
+priv fn node_link_failed(mut n: Node, si: u64, error: LinkError) {
+    if error == .Closed { n.sessions[si].lost = true } else { sess_refuse(mut n.sessions[si], .Internal) }
+}
+
+priv fn node_write_failed(mut n: Node, si: u64, stream: u64, error: LinkError) {
+    let .StreamStopped(code) = error else {
+        node_link_failed(mut n, si, error)
+        return
+    }
+    if sess_bidi_of_stream(n.sessions[si], stream) is .Some(bi) {
+        let kind = n.sessions[si].bidis[bi].kind
+        if kind == .Watch || kind == .RecvSub {
+            // Our request was read, and the answer can still come.
+            n.sessions[si].acts.push(.Reset { stream, code: .Cancelled })
+            n.sessions[si].bidis[bi].tx_done = true
+            sess_settle_bidi(mut n.sessions[si], bi)
+        } else {
+            node_bidi_gone(mut n, si, n.sessions[si].bidis[bi].key, code)
+        }
+        return
+    }
+    for vi in 0..n.sessions[si].serves.len() {
+        for wi in 0..n.sessions[si].serves[vi].writers.len() {
+            if n.sessions[si].serves[vi].writers[wi].stream != stream { continue }
+            sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Cancelled)
+            return
+        }
+        for fi in 0..n.sessions[si].serves[vi].finished.len() {
+            if n.sessions[si].serves[vi].finished[fi].stream != stream { continue }
+            let _ = try n.sessions[si].serves[vi].finished.remove(fi)
+            n.sessions[si].acts.push(.Reset { stream, code: .Cancelled })
+            n.sessions[si].acts.push(.Forget(stream))
+            return
+        }
+    }
+}
+
+/// Opens the streams of our own requests, oldest first.
+priv fn node_open<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    for bi in 0..n.sessions[si].bidis.len() {
+        if n.sessions[si].lost || n.sessions[si].bidi_blocked { return }
+        if n.sessions[si].bidis[bi].stream.is_some() { continue }
+        match try l.open(n.sessions[si].conn, .Bidi) {
+            .Ok(stream) => { n.sessions[si].bidis[bi].stream = .Some(stream) },
+            .Err(.StreamLimit) => { n.sessions[si].bidi_blocked = true },
+            .Err(error) => node_link_failed(mut n, si, error),
+        }
+    }
+}
+
+priv fn node_flush<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    let keys: Vec<u64> = []
+    for b in n.sessions[si].bidis {
+        if sess_can_flush(b) { keys.push(b.key) }
+    }
+    for key in keys {
+        if n.sessions[si].lost { return }
+        let .Some(bi) = sess_bidi(n.sessions[si], key) else { continue }
+        let .Some(stream) = n.sessions[si].bidis[bi].stream else { continue }
+        let at = n.sessions[si].bidis[bi].out_at
+        let size = sess_unsent(n.sessions[si].bidis[bi])
+        if size > 0 {
+            let took = l.write(n.sessions[si].conn, stream, n.sessions[si].bidis[bi].out.view_of()[at..]) catch {
+                error => {
+                    node_write_failed(mut n, si, stream, error)
+                    continue
+                },
+            }
+            n.sessions[si].bidis[bi].out_at += took
+            if took < size {
+                n.sessions[si].bidis[bi].blocked = true
+                continue
+            }
+            n.sessions[si].bidis[bi].out.clear()
+            n.sessions[si].bidis[bi].out_at = 0
+        }
+        if n.sessions[si].bidis[bi].fin {
+            n.sessions[si].acts.push(.Finish(stream))
+            n.sessions[si].bidis[bi].tx_done = true
+            sess_settle_bidi(mut n.sessions[si], bi)
+        }
+    }
+}
+
+/// Writes groups, a chunk at a time, always of the most urgent one.
+priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    let left = n.config.peer_tick_budget
+    while left > 0 && !n.sessions[si].lost {
+        let .Some(pick) = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers) else { return }
+        n.turn += 1
+        n.sessions[si].serves[pick.serve].turn = n.turn
+        let wi = pick.index
+        if pick.queued {
+            let .Some(opened) = node_open_group(mut n, mut l, si, pick.serve, pick.index) else { continue }
+            wi = opened
+        }
+        let max = std.num.min(left, n.config.write_chunk_bytes)
+        left -= node_write_group(mut n, mut l, si, pick.serve, wi, max)
+    }
+}
+
+/// Gives a queued group its stream, in place of the oldest if all are taken.
+priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, qi: u64) -> Option<u64> {
+    if n.sessions[si].serves[vi].writers.len() >= n.config.max_active_writers {
+        let oldest = sess_oldest_writer(n.sessions[si].serves[vi])?
+        sess_drop_writer(mut n.sessions[si], mut n.origin, vi, oldest, .Old)
+        node_act(mut n, mut l, si)
+    }
+    let stream = l.open(n.sessions[si].conn, .Uni) catch {
+        LinkError.StreamLimit => {
+            n.sessions[si].uni_blocked = true
+            return .None
+        },
+        error => {
+            node_link_failed(mut n, si, error)
+            return .None
+        },
+    }
+    let item = n.sessions[si].serves[vi].queue[qi]
+    let _ = try n.sessions[si].serves[vi].queue.remove(qi)
+    let header = GroupHeader { subscribe_id: n.sessions[si].serves[vi].id, group_key: item.key }
+    let head = std.bytes.Bytes.new()
+    // Both numbers were checked when they came in.
+    let _ = try encode_varint(mut head, UniType.Group.to_u64())
+    let _ = try encode_message(mut head, header, n.sessions[si].version)
+    let _ = try n.origin.pin_group(item.group)
+    n.sessions[si].serves[vi].sent.push(item.group)
+    n.sessions[si].serves[vi].writers.push(Writer { stream, item, head: move head })
+    .Some(n.sessions[si].serves[vi].writers.len() - 1)
+}
+
+/// Writes at most max bytes of a group, and returns how many. Unless it reaches
+/// max, the writer is blocked, waiting for data, or gone.
+priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, wi: u64, max: u64) -> u64 {
+    let conn = n.sessions[si].conn
+    let stream = n.sessions[si].serves[vi].writers[wi].stream
+    let group = n.sessions[si].serves[vi].writers[wi].item.group
+    let total: u64 = 0
+    while total < max {
+        let at = n.sessions[si].serves[vi].writers[wi].head_at
+        let size = std.num.min(n.sessions[si].serves[vi].writers[wi].head.len() - at, max - total)
+        if size > 0 {
+            let took = l.write(conn, stream, n.sessions[si].serves[vi].writers[wi].head.view_of()[at..at + size]) catch {
+                error => {
+                    node_write_failed(mut n, si, stream, error)
+                    return total
+                },
+            }
+            total += took
+            n.sessions[si].serves[vi].writers[wi].head_at += took
+            if took < size {
+                n.sessions[si].serves[vi].writers[wi].blocked = true
+                return total
+            }
+            continue
+        }
+        let (state, count) = if n.origin.group(group) is .Some(g) { (g.state, g.frames.len()) } else { (GroupState.Aborted, 0u64) }
+        if state == .Aborted {
+            sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
+            return total
+        }
+        let (frame, offset) = (n.sessions[si].serves[vi].writers[wi].frame, n.sessions[si].serves[vi].writers[wi].offset)
+        if frame >= count {
+            if state == .Complete { node_finish_group(mut n, si, vi, wi) }
+            return total
+        }
+        let span = if n.origin.group(group) is .Some(g) { g.frames[frame] } else { return total }
+        if !n.sessions[si].serves[vi].writers[wi].sized {
+            n.sessions[si].serves[vi].writers[wi].sized = true
+            n.sessions[si].serves[vi].writers[wi].head.clear()
+            n.sessions[si].serves[vi].writers[wi].head_at = 0
+            let _ = try encode_varint(mut n.sessions[si].serves[vi].writers[wi].head, span.declared_size)
+            continue
+        }
+        if offset == span.declared_size {
+            n.sessions[si].serves[vi].writers[wi].frame += 1
+            n.sessions[si].serves[vi].writers[wi].offset = 0
+            n.sessions[si].serves[vi].writers[wi].sized = false
+            continue
+        }
+        let .Some(data) = n.origin.frame_slice(group, frame, offset, max - total) else { return total }
+        let size = data.len()
+        if size == 0 { return total }
+        let took = l.write(conn, stream, data) catch {
+            error => {
+                node_write_failed(mut n, si, stream, error)
+                return total
+            },
+        }
+        total += took
+        n.sessions[si].serves[vi].writers[wi].offset += took
+        if took < size {
+            n.sessions[si].serves[vi].writers[wi].blocked = true
+            return total
+        }
+    }
+    total
+}
+
+/// Ends a group's stream, and keeps it in reach for a while.
+priv fn node_finish_group(mut n: Node, si: u64, vi: u64, wi: u64) {
+    let (stream, item) = (n.sessions[si].serves[vi].writers[wi].stream, n.sessions[si].serves[vi].writers[wi].item)
+    let _ = try n.origin.unpin_group(item.group)
+    let _ = try n.sessions[si].serves[vi].writers.swap_remove(wi)
+    n.sessions[si].acts.push(.Finish(stream))
+    n.sessions[si].serves[vi].finished.push(Finished { stream, item })
+    if n.sessions[si].serves[vi].finished.len() > n.config.stale_window {
+        n.sessions[si].acts.push(.Forget(n.sessions[si].serves[vi].finished[0].stream))
+        let _ = try n.sessions[si].serves[vi].finished.remove(0)
+    }
+}

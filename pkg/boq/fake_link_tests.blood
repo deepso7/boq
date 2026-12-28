@@ -1,0 +1,469 @@
+namespace boq
+
+// A deterministic transport for any number of endpoints, and a clock. Endpoints
+// are numbers: one with a Node runs by itself, any other is played by the test,
+// which sets `at` to act as it.
+
+/// One direction of a stream.
+priv struct FlHalf {
+    /// Written and not read yet.
+    data: std.bytes.Bytes
+    fin: bool = false
+    reset: Option<u64> = .None
+    stop: Option<u64> = .None
+    stop_told: bool = false
+    /// The reader gave up, which the writer still answers with a reset.
+    cut: bool = false
+    /// The reader needs nothing more.
+    ended: bool = false
+    /// Something the reader hasn't been told of.
+    news: bool = false
+    /// A write fell short, so the writer waits for Writable.
+    starved: bool = false
+}
+
+priv struct FlStream {
+    id: u64
+    dir: Dir
+    /// 0 or 1, as in FlConn.ends.
+    opener: u64
+    /// By the end that writes.
+    halves: Vec<FlHalf>
+    known: Vec<bool>
+    /// Whether the other end was told of it.
+    shown: bool = false
+    /// Late: nothing on it arrives.
+    held: bool = false
+}
+
+priv struct FlConn {
+    ends: Vec<u64>
+    streams: Vec<FlStream> = []
+    opened: u64 = 0
+    /// Open streams that each end allows the other, by Dir.
+    max_uni: u64 = 100
+    max_bidi: u64 = 100
+    /// Opens that were refused, as (end, dir).
+    refused: Vec<(u64, Dir)> = []
+    /// Unread bytes that a stream holds.
+    window: u64 = 65_536
+    /// Unidirectional streams that arrive are not reported or read.
+    paused: bool = false
+    closed: bool = false
+    close_told: bool = false
+    code: Option<SessionCode> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum FlEvent {
+    Opened { stream: u64, dir: Dir }
+    Readable { stream: u64 }
+    Writable { stream: u64 }
+    Available { dir: Dir }
+    Closed
+}
+
+/// A stream that an endpoint reset or stopped before its end.
+@derive(Copy, Eq, Show)
+priv struct FlCut { by: u64, conn: u64, stream: u64, code: u64 }
+
+priv struct FakeLink {
+    /// Who calls.
+    at: u64
+    conns: Vec<FlConn>
+    /// The most that one write takes.
+    max_write: u64
+    resets: Vec<FlCut>
+    stops: Vec<FlCut>
+}
+
+priv fn fl_new() -> FakeLink { FakeLink { at: 0, conns: [], max_write: std.u64.MAX, resets: [], stops: [] } }
+
+/// Which end of a connection is calling.
+priv fn fl_end(l: FakeLink, conn: u64) -> u64 fails { LinkError } {
+    if conn >= l.conns.len() { fail .Unknown }
+    if l.conns[conn].ends[0] == l.at { return 0 }
+    if l.conns[conn].ends[1] == l.at { return 1 }
+    fail .Unknown
+}
+
+priv fn fl_find(l: FakeLink, conn: u64, id: u64) -> u64 fails { LinkError } {
+    let end = fl_end(l, conn)?
+    for i in 0..l.conns[conn].streams.len() {
+        if l.conns[conn].streams[i].id == id && l.conns[conn].streams[i].known[end] { return i }
+    }
+    fail .Unknown
+}
+
+/// Whether an end can write to a stream at all.
+priv fn fl_writes(s: FlStream, end: u64) -> bool { s.dir == .Bidi || s.opener == end }
+
+priv fn fl_over(h: FlHalf) -> bool { h.ended || h.reset.is_some() }
+
+priv fn fl_open_streams(c: FlConn, end: u64, dir: Dir) -> u64 {
+    let count: u64 = 0
+    for s in c.streams {
+        if s.opener != end || s.dir != dir { continue }
+        let other_open = s.dir == .Bidi && !fl_over(s.halves[1 - end])
+        if !fl_over(s.halves[end]) || other_open { count += 1 }
+    }
+    count
+}
+
+priv fn fl_max_streams(c: FlConn, dir: Dir) -> u64 { if dir is .Uni { c.max_uni } else { c.max_bidi } }
+
+impl Link for FakeLink {
+    fn open(mut l: Self, conn: u64, dir: Dir) -> u64 fails { LinkError } {
+        let end = fl_end(l, conn)?
+        if l.conns[conn].closed { fail .Closed }
+        if fl_open_streams(l.conns[conn], end, dir) >= fl_max_streams(l.conns[conn], dir) {
+            if !l.conns[conn].refused.contains((end, dir)) { l.conns[conn].refused.push((end, dir)) }
+            fail .StreamLimit
+        }
+        let id = l.conns[conn].opened * 4 + end + if dir is .Uni { 2 } else { 0 }
+        l.conns[conn].opened += 1
+        let halves: Vec<FlHalf> = [FlHalf { data: std.bytes.Bytes.new() }, FlHalf { data: std.bytes.Bytes.new() }]
+        l.conns[conn].streams.push(FlStream { id, dir, opener: end, halves: move halves, known: [true, true] })
+        id
+    }
+    fn read(mut l: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError } {
+        let end = fl_end(l, conn)?
+        let i = fl_find(l, conn, id)?
+        if !fl_writes(l.conns[conn].streams[i], 1 - end) { return Got { len: 0, fin: true } }
+        let late = l.conns[conn].streams[i].held || (l.conns[conn].paused && l.conns[conn].streams[i].dir == .Uni)
+        if late { return Got { len: 0, fin: false } }
+        if l.conns[conn].streams[i].halves[1 - end].reset is .Some(code) {
+            l.conns[conn].streams[i].halves[1 - end].ended = true
+            fail .StreamReset(code)
+        }
+        let have = l.conns[conn].streams[i].halves[1 - end].data.len()
+        let len = std.num.min(max, have)
+        out.push_bytes(l.conns[conn].streams[i].halves[1 - end].data.view_of()[..len])
+        l.conns[conn].streams[i].halves[1 - end].data.consume(len)
+        let fin = len == have && l.conns[conn].streams[i].halves[1 - end].fin
+        if fin { l.conns[conn].streams[i].halves[1 - end].ended = true }
+        if len == 0 && !fin && l.conns[conn].closed { fail .Closed }
+        Got { len, fin }
+    }
+    fn write(mut l: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { LinkError } {
+        let room = l.writable(conn, id)?
+        let end = fl_end(l, conn)?
+        let i = fl_find(l, conn, id)?
+        let took = std.num.min(std.num.min(room, data.len()), l.max_write)
+        l.conns[conn].streams[i].halves[end].data.push_bytes(data[..took])
+        if took > 0 { l.conns[conn].streams[i].halves[end].news = true }
+        if took < data.len() { l.conns[conn].streams[i].halves[end].starved = true }
+        took
+    }
+    fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError } {
+        let end = fl_end(l, conn)?
+        let i = fl_find(l, conn, id)?
+        if l.conns[conn].closed { fail .Closed }
+        if l.conns[conn].streams[i].halves[end].stop is .Some(code) {
+            // Said once, like bquic does.
+            l.conns[conn].streams[i].halves[end].stop = .None
+            fail .StreamStopped(code)
+        }
+        if l.conns[conn].streams[i].halves[end].fin || fl_over(l.conns[conn].streams[i].halves[end]) { return 0 }
+        l.conns[conn].window.saturating_sub(l.conns[conn].streams[i].halves[end].data.len())
+    }
+    fn finish(mut l: Self, conn: u64, id: u64) {
+        let .Ok(end) = try fl_end(l, conn) else { return }
+        let .Ok(i) = try fl_find(l, conn, id) else { return }
+        if fl_over(l.conns[conn].streams[i].halves[end]) { return }
+        l.conns[conn].streams[i].halves[end].fin = true
+        l.conns[conn].streams[i].halves[end].news = true
+    }
+    fn reset(mut l: Self, conn: u64, id: u64, code: StreamCode) {
+        let .Ok(end) = try fl_end(l, conn) else { return }
+        let .Ok(i) = try fl_find(l, conn, id) else { return }
+        if !fl_writes(l.conns[conn].streams[i], end) || l.conns[conn].streams[i].halves[end].reset.is_some() { return }
+        if l.conns[conn].streams[i].halves[end].ended && !l.conns[conn].streams[i].halves[end].cut { return }
+        let raw = code.to_u64() ?? 0
+        l.conns[conn].streams[i].halves[end].reset = .Some(raw)
+        l.conns[conn].streams[i].halves[end].data.clear()
+        l.conns[conn].streams[i].halves[end].news = true
+        l.resets.push(FlCut { by: l.at, conn, stream: id, code: raw })
+    }
+    fn stop(mut l: Self, conn: u64, id: u64, code: StreamCode) {
+        let .Ok(end) = try fl_end(l, conn) else { return }
+        let .Ok(i) = try fl_find(l, conn, id) else { return }
+        if !fl_writes(l.conns[conn].streams[i], 1 - end) || fl_over(l.conns[conn].streams[i].halves[1 - end]) { return }
+        let raw = code.to_u64() ?? 0
+        l.conns[conn].streams[i].halves[1 - end].stop = .Some(raw)
+        l.conns[conn].streams[i].halves[1 - end].ended = true
+        l.conns[conn].streams[i].halves[1 - end].cut = true
+        l.conns[conn].streams[i].halves[1 - end].data.clear()
+        l.stops.push(FlCut { by: l.at, conn, stream: id, code: raw })
+    }
+    fn abandon(mut l: Self, conn: u64, id: u64, code: StreamCode) {
+        l.reset(conn, id, code)
+        l.stop(conn, id, code)
+    }
+    fn forget(mut l: Self, conn: u64, id: u64) {
+        let .Ok(end) = try fl_end(l, conn) else { return }
+        let .Ok(i) = try fl_find(l, conn, id) else { return }
+        l.conns[conn].streams[i].known[end] = false
+    }
+    fn disconnect(mut l: Self, conn: u64, code: SessionCode, _reason: str) {
+        if conn >= l.conns.len() || l.conns[conn].closed { return }
+        l.conns[conn].closed = true
+        l.conns[conn].code = .Some(code)
+    }
+}
+
+/// The streams that an endpoint still has a handle of and that were shown to it.
+priv fn fl_known(l: FakeLink, conn: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    for s in l.conns[conn].streams {
+        if s.known[end] && (s.opener == end || s.shown) { count += 1 }
+    }
+    count
+}
+
+/// What there is to tell both ends of a connection, as (endpoint, event).
+priv fn fl_take_events(mut l: FakeLink, conn: u64) -> Vec<(u64, FlEvent)> {
+    let out: Vec<(u64, FlEvent)> = []
+    let (paused, window) = (l.conns[conn].paused, l.conns[conn].window)
+    let ends = l.conns[conn].ends.clone()
+    for s in mut l.conns[conn].streams {
+        for end in 0..2 {
+            if !fl_writes(s, end) { continue }
+            let late = s.held || (paused && s.dir == .Uni)
+            if s.halves[end].news && !late {
+                if end == s.opener && !s.shown {
+                    s.shown = true
+                    out.push((ends[1 - end], .Opened { stream: s.id, dir: s.dir }))
+                }
+                s.halves[end].news = false
+                if s.known[1 - end] { out.push((ends[1 - end], .Readable(s.id))) }
+            }
+            let roomy = s.halves[end].starved && s.halves[end].data.len() < window
+            let stopped = s.halves[end].stop.is_some() && !s.halves[end].stop_told
+            if stopped { s.halves[end].stop_told = true }
+            if roomy { s.halves[end].starved = false }
+            if (roomy || stopped) && s.known[end] { out.push((ends[end], .Writable(s.id))) }
+        }
+    }
+    for (end, dir) in std.mem.take(mut l.conns[conn].refused) {
+        if fl_open_streams(l.conns[conn], end, dir) < fl_max_streams(l.conns[conn], dir) {
+            out.push((ends[end], .Available(dir)))
+        } else {
+            l.conns[conn].refused.push((end, dir))
+        }
+    }
+    if l.conns[conn].closed && !l.conns[conn].close_told {
+        l.conns[conn].close_told = true
+        out.push((ends[0], .Closed))
+        out.push((ends[1], .Closed))
+    }
+    out
+}
+
+/// Nodes, the network among them, and the time.
+priv struct Sim {
+    link: FakeLink
+    nodes: Vec<Node>
+    /// Events by node, oldest first.
+    logs: Vec<Vec<NodeEvent>>
+    now: u64
+}
+
+priv fn sim_new(configs: Vec<NodeConfig>) -> Sim {
+    let nodes: Vec<Node> = []
+    let logs: Vec<Vec<NodeEvent>> = []
+    for c in configs {
+        nodes.push(Node.new(c, [7; 32]))
+        logs.push([])
+    }
+    Sim { link: fl_new(), nodes: move nodes, logs: move logs, now: 1_000_000_000 }
+}
+
+priv fn sim_time(s: Sim) -> std.time.Instant { std.time.Instant { ns: s.now } }
+
+/// Connects two endpoints. The connection has the same number at both.
+priv fn sim_connect(mut s: Sim, a: u64, b: u64) -> u64 {
+    let conn = s.link.conns.len()
+    s.link.conns.push(FlConn { ends: [a, b] })
+    let now = sim_time(s)
+    if a < s.nodes.len() { s.nodes[a].on_connected(conn, .Lite04, now) }
+    if b < s.nodes.len() { s.nodes[b].on_connected(conn, .Lite04, now) }
+    conn
+}
+
+priv fn sim_deliver(mut s: Sim, conn: u64, to: u64, e: FlEvent) {
+    if to >= s.nodes.len() { return }
+    let now = sim_time(s)
+    match e {
+        .Opened { stream, dir } => s.nodes[to].on_opened(conn, stream, dir, now),
+        .Readable(stream) => s.nodes[to].on_readable(conn, stream, now),
+        .Writable(stream) => s.nodes[to].on_writable(conn, stream, now),
+        .Available(dir) => s.nodes[to].on_streams_available(conn, dir, now),
+        .Closed => {
+            s.link.at = to
+            s.nodes[to].on_closed(mut s.link, conn, now)
+        },
+    }
+}
+
+/// Runs until nothing moves, without letting time pass. Fails if that never comes.
+priv fn sim_run(mut s: Sim) fails { NotFound } {
+    for _ in 0..20_000 {
+        let busy = false
+        for i in 0..s.nodes.len() {
+            s.link.at = i
+            if s.nodes[i].pump(mut s.link, sim_time(s)) { busy = true }
+            s.logs[i].append_move(s.nodes[i].take_events())
+        }
+        for conn in 0..s.link.conns.len() {
+            for (to, e) in fl_take_events(mut s.link, conn) {
+                busy = true
+                sim_deliver(mut s, conn, to, e)
+            }
+        }
+        if !busy { return }
+    }
+    fail NotFound {}
+}
+
+/// Lets time pass, then runs.
+priv fn sim_wait(mut s: Sim, ms: u64) fails { NotFound } {
+    s.now += ms * 1_000_000
+    sim_run(mut s)?
+}
+
+/// Plays an endpoint without a Node: opens a stream and writes to it.
+priv fn sim_say(mut s: Sim, at: u64, conn: u64, dir: Dir, data: [u8], fin: bool) -> u64 fails { LinkError } {
+    s.link.at = at
+    let id = s.link.open(conn, dir)?
+    sim_add(mut s, at, conn, id, data, fin)?
+    id
+}
+
+priv fn sim_add(mut s: Sim, at: u64, conn: u64, id: u64, data: [u8], fin: bool) fails { LinkError } {
+    s.link.at = at
+    let took = s.link.write(conn, id, data)?
+    if took != data.len() { fail .Io }
+    if fin { s.link.finish(conn, id) }
+}
+
+/// Plays an endpoint without a Node: takes all that arrived on a stream.
+priv fn sim_hear(mut s: Sim, at: u64, conn: u64, id: u64) -> (std.bytes.Bytes, bool) fails { LinkError } {
+    s.link.at = at
+    let out = std.bytes.Bytes.new()
+    let got = s.link.read(conn, id, mut out, std.u64.MAX)?
+    (move out, got.fin)
+}
+
+/// The IDs of the streams that an end opened, oldest first.
+priv fn sim_streams(s: Sim, conn: u64, end: u64, dir: Dir) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for x in s.link.conns[conn].streams {
+        if x.opener == end && x.dir == dir { ids.push(x.id) }
+    }
+    ids
+}
+
+/// The frames that a node was told of, as "key:text", in order of arrival.
+priv fn sim_frames(s: Sim, node: u64, sub: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.logs[node] {
+        if e is .FrameReceived { sub_id, group_id, frame_idx, size, .. } && sub_id == sub {
+            let key = if s.nodes[node].origin().group(group_id) is .Some(g) { g.key } else { std.u64.MAX }
+            let text = if s.nodes[node].origin().frame_slice(group_id, frame_idx, 0, size) is .Some(data) {
+                std.text.from_utf8_slice(data) ?? "?"
+            } else {
+                "gone"
+            }
+            out.push("$key:$text")
+        }
+    }
+    out
+}
+
+/// How many events of a node satisfy a test.
+priv fn sim_count(s: Sim, node: u64, want: NodeEvent -> bool) -> u64 {
+    let count: u64 = 0
+    for e in s.logs[node] {
+        if want(e) { count += 1 }
+    }
+    count
+}
+
+/// Publishes a finished group with these frames.
+priv fn sim_group(mut s: Sim, node: u64, track: TrackId, key: u64, frames: Vec<str>) -> GroupId fails { OriginError } {
+    let id = s.nodes[node].begin_group(track, key, sim_time(s))?
+    for text in frames { let _ = s.nodes[node].publish_frame(id, std.bytes.of_str(text))? }
+    s.nodes[node].finish_group(id)?
+    id
+}
+
+/// The codes with which an endpoint reset streams of a connection.
+priv fn sim_resets(s: Sim, by: u64, conn: u64) -> Vec<u64> {
+    let codes: Vec<u64> = []
+    for r in s.link.resets {
+        if r.by == by && r.conn == conn { codes.push(r.code) }
+    }
+    codes
+}
+
+test "fake link takes short writes and reports when there is room" {
+    let s = sim_new([])
+    let conn = sim_connect(mut s, 0, 1)
+    s.link.max_write = 3
+    s.link.conns[conn].window = 5
+    let id = s.link.open(conn, .Uni)?
+    let first = s.link.write(conn, id, "abcdef")?
+    let second = s.link.write(conn, id, "def")?
+    let full = fl_take_events(mut s.link, conn)
+    let (data, fin) = sim_hear(mut s, 1, conn, id)?
+    let roomy = fl_take_events(mut s.link, conn)
+    assert first == 3 && second == 2
+    assert full == [(1, .Opened { stream: id, dir: .Uni }), (1, .Readable(id))]
+    assert data.to_str()? == "abcde" && !fin
+    assert roomy == [(0, .Writable(id))]
+}
+
+test "fake link limits streams until one ends" {
+    let s = sim_new([])
+    let conn = sim_connect(mut s, 0, 1)
+    s.link.conns[conn].max_uni = 1
+    let id = sim_say(mut s, 0, conn, .Uni, "x", true)?
+    let refused = try s.link.open(conn, .Uni)
+    let other = try s.link.open(conn, .Bidi)
+    let _ = fl_take_events(mut s.link, conn)
+    let _ = sim_hear(mut s, 1, conn, id)?
+    let events = fl_take_events(mut s.link, conn)
+    s.link.at = 0
+    let again = try s.link.open(conn, .Uni)
+    assert refused == .Err(.StreamLimit)
+    assert other.is_ok() && again.is_ok()
+    assert events == [(0, .Available(.Uni))]
+}
+
+test "fake link carries resets, stops and late streams" {
+    let s = sim_new([])
+    let conn = sim_connect(mut s, 0, 1)
+    let a = sim_say(mut s, 0, conn, .Uni, "lost", false)?
+    s.link.reset(conn, a, .Old)
+    let b = sim_say(mut s, 0, conn, .Uni, "unwanted", false)?
+    let c = sim_say(mut s, 0, conn, .Uni, "late", true)?
+    s.link.conns[conn].streams[2].held = true
+    let _ = fl_take_events(mut s.link, conn)
+    let reset = try sim_hear(mut s, 1, conn, a)
+    s.link.stop(conn, b, .Cancelled)
+    let events = fl_take_events(mut s.link, conn)
+    s.link.at = 0
+    let stopped = try s.link.writable(conn, b)
+    let quiet = try s.link.writable(conn, b)
+    s.link.conns[conn].streams[2].held = false
+    let late = fl_take_events(mut s.link, conn)
+    let _ = sim_hear(mut s, 1, conn, c)?
+    s.link.forget(conn, c)
+    let gone = try sim_hear(mut s, 1, conn, c)
+    assert reset.err() == .Some(.StreamReset(0x34))
+    assert events == [(0, .Writable(b))]
+    assert stopped == .Err(.StreamStopped(1)) && quiet == .Ok(0)
+    assert late == [(1, .Opened { stream: c, dir: .Uni }), (1, .Readable(c))]
+    assert gone.err() == .Some(.Unknown)
+}

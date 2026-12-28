@@ -1,0 +1,377 @@
+namespace boq
+
+// Node 0 is always the relay, and node 1 the publisher of "live/a".
+
+priv const RELAY: NodeConfig = NodeConfig { role: .Relay, hop_id: 77 }
+
+/// A relay with a publisher, on connection 0, and subscribers from node 2 on,
+/// each on the connection before its number. Returns the publisher's track.
+priv fn sim_relay(relay: NodeConfig, subscribers: u64) -> (Sim, TrackId) fails { PathError, OriginError, NotFound } {
+    let configs: Vec<NodeConfig> = [relay]
+    for _ in 0..subscribers + 1 { configs.push(NodeConfig {}) }
+    let s = sim_new(configs)
+    for i in 0..subscribers + 1 { let _ = sim_connect(mut s, i + 1, 0) }
+    let track = sim_publish(mut s, 1, "live/a")?
+    sim_run(mut s)?
+    (move s, track)
+}
+
+/// Subscribes nodes 2 and up. Each is the first subscription of its connection.
+priv fn sim_join(mut s: Sim, node: u64, opts: SubscribeUpdate) -> u64 fails { PathError, NodeError, NotFound } {
+    let id = sim_subscribe(mut s, node, node - 1, "live/a", opts)?
+    sim_run(mut s)?
+    id
+}
+
+/// The relay's copy of the publisher's track.
+priv fn relay_track(s: Sim) -> TrackId fails { PathError, NotFound } {
+    let .Some(b) = s.nodes[0].origin().find_broadcast(Path.parse("live/a")?) else { fail NotFound {} }
+    s.nodes[0].origin().find_track(b, "video") ?? fail NotFound {}
+}
+
+test "relay fans one upstream subscription out to three subscribers" {
+    let (s, track) = sim_relay(RELAY, 3)?
+    let _ = s.nodes[2].watch_announcements(1, Path.empty())?
+    for node in 2..5 { assert sim_join(mut s, node, VIDEO)? == 0 }
+    assert s.logs[2][0] == .Announced { conn: 1, path: Path.parse("live/a")?, active: true, hops: [77] }
+    let g = s.nodes[1].begin_group(track, 10, sim_time(s))?
+    let _ = s.nodes[1].publish_frame(g, "hello")?
+    sim_run(mut s)?
+    // Frames pass before the group is complete.
+    for node in 2..5 { assert sim_frames(s, node, 0) == ["10:hello"] }
+    let _ = s.nodes[1].publish_frame(g, "again")?
+    s.nodes[1].finish_group(g)?
+    sim_run(mut s)?
+    for node in 2..5 {
+        assert sim_frames(s, node, 0) == ["10:hello", "10:again"]
+        assert sim_count(s, node, { e => e is .GroupEnded { .. } }) == 1
+    }
+    // The announce request and one subscription; one stream for the group.
+    assert sim_streams(s, 0, 1, .Bidi).len() == 2
+    assert sim_streams(s, 0, 0, .Uni).len() == 1
+    assert s.nodes[0].origin().total_bytes() == 10
+    let .Some(t) = s.nodes[0].origin().track(relay_track(s)?) else { fail NotFound {} }
+    assert t.subscriber_count == 3
+    // The relay's own subscription makes no events.
+    assert s.logs[0].is_empty()
+}
+
+test "relay passes the end of a track on once its groups are through" {
+    let (s, track) = sim_relay(RELAY, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    let _ = sim_group(mut s, 1, track, 1, ["x"])?
+    s.nodes[1].end_track(track)?
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    assert sim_count(s, 2, { e => e is .TrackEnded { .. } }) == 0
+    sim_wait(mut s, 250)?
+    assert sim_frames(s, 2, 0) == ["1:x"]
+    assert sim_count(s, 2, { e => e is .TrackEnded { .. } }) == 1
+    assert s.nodes[0].sessions[1].serves.is_empty()
+}
+
+test "relay gives a late joiner the latest group and what follows" {
+    let (s, track) = sim_relay(RELAY, 2)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    for key in [1u64, 2] { let _ = sim_group(mut s, 1, track, key, ["x"])? }
+    let g = s.nodes[1].begin_group(track, 3, sim_time(s))?
+    let _ = s.nodes[1].publish_frame(g, "a")?
+    sim_run(mut s)?
+    let _ = sim_join(mut s, 3, VIDEO)?
+    assert sim_frames(s, 3, 0) == ["3:a"]
+    let _ = s.nodes[1].publish_frame(g, "b")?
+    s.nodes[1].finish_group(g)?
+    let _ = sim_group(mut s, 1, track, 4, ["c"])?
+    sim_run(mut s)?
+    // The next group can overtake the rest of the last.
+    let got = sim_frames(s, 3, 0)
+    got.sort()
+    assert got == ["3:a", "3:b", "4:c"]
+    assert sim_streams(s, 0, 1, .Bidi).len() == 2
+}
+
+test "relay subscriber can join before the publisher has any group" {
+    let (s, track) = sim_relay(RELAY, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    assert sim_count(s, 2, { e => e is .SubscribeOk { .. } }) == 1
+    let _ = sim_group(mut s, 1, track, 1, ["x"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 2, 0) == ["1:x"]
+}
+
+test "relay resets old groups for a slow subscriber alone" {
+    let (s, track) = sim_relay(RELAY, 2)?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    // Node 2 reads no groups, and its streams hold little.
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 20
+    let big = "0123456789012345678901234567890123456789"
+    for key in 1..=4 {
+        let _ = sim_group(mut s, 1, track, key, [big.clone()])?
+        sim_run(mut s)?
+    }
+    assert sim_frames(s, 3, 0) == ["1:$big", "2:$big", "3:$big", "4:$big"]
+    assert sim_resets(s, 0, 2).is_empty()
+    assert sim_resets(s, 0, 1) == [0x34, 0x34]
+    assert s.nodes[0].sessions[1].serves[0].writers.len() == 2
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    let got = sim_frames(s, 2, 0)
+    got.sort()
+    assert got == ["3:$big", "4:$big"]
+}
+
+test "relay frees a stream for a newer group when the subscriber allows no more" {
+    let (s, track) = sim_relay(RELAY, 2)?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    s.link.conns[1].max_uni = 2
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=4 {
+        let _ = sim_group(mut s, 1, track, key, ["longer than the window"])?
+        sim_run(mut s)?
+    }
+    assert sim_frames(s, 3, 0).len() == 4
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    let got = sim_frames(s, 2, 0)
+    got.sort()
+    assert got == ["3:longer than the window", "4:longer than the window"]
+    assert sim_resets(s, 0, 1) == [0x34, 0x34]
+}
+
+test "relay drops groups that its origin evicts" {
+    let limits = OriginLimits { max_groups_per_track: 1 }
+    let (s, track) = sim_relay(NodeConfig { origin_limits: limits, ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=3 {
+        let _ = sim_group(mut s, 1, track, key, ["longer than the window"])?
+        sim_run(mut s)?
+    }
+    assert sim_resets(s, 0, 1) == [0x34, 0x34]
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 2, 0) == ["3:longer than the window"]
+}
+
+test "relay cancels upstream when the last subscriber leaves, and can start again" {
+    let (s, track) = sim_relay(RELAY, 2)?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    let _ = sim_group(mut s, 1, track, 1, ["x"])?
+    sim_run(mut s)?
+    s.nodes[2].unsubscribe(1, 0)
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0).is_empty()
+    s.nodes[3].unsubscribe(2, 0)
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [1]
+    assert s.nodes[1].sessions[0].serves.is_empty()
+    let .Some(t) = s.nodes[0].origin().track(relay_track(s)?) else { fail NotFound {} }
+    assert t.demand == .Idle && t.subscriber_count == 0
+    // What the relay kept is out of date: the publisher has moved on.
+    let _ = sim_group(mut s, 1, track, 2, ["y"])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    assert sim_frames(s, 2, 1) == ["2:y"]
+}
+
+test "relay asks for the most that any subscriber wants" {
+    let (s, _) = sim_relay(RELAY, 2)?
+    let _ = sim_join(mut s, 2, SubscribeUpdate { priority: 1, max_age_ms: 100, start: .Some(5), end: .Some(9) })?
+    let _ = sim_join(mut s, 3, SubscribeUpdate { priority: -1, max_age_ms: 700, start: .Some(3), end: .None })?
+    let want = SubscribeUpdate { priority: 1, max_age_ms: 700, start: .Some(3), end: .None }
+    assert s.nodes[1].sessions[0].serves[0].opts == want
+    s.nodes[3].unsubscribe(2, 0)
+    sim_run(mut s)?
+    assert s.nodes[1].sessions[0].serves[0].opts == SubscribeUpdate { max_age_ms: 100, start: .Some(5), ..want }
+}
+
+test "relay cleans up after a broadcast is withdrawn" {
+    let (s, track) = sim_relay(RELAY, 2)?
+    let _ = s.nodes[3].watch_announcements(2, Path.empty())?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    let _ = sim_group(mut s, 1, track, 1, ["x"])?
+    sim_run(mut s)?
+    let .Some(b) = s.nodes[1].origin().find_broadcast(Path.parse("live/a")?) else { fail NotFound {} }
+    s.nodes[1].unpublish_broadcast(b)?
+    sim_run(mut s)?
+    assert sim_count(s, 3, { e => e is .Announced { active: false, .. } }) == 1
+    assert sim_count(s, 2, { e => e is .SubCancelled { .. } }) == 1
+    assert s.nodes[0].origin().total_bytes() == 0
+    assert s.nodes[0].origin().announcements(Path.empty(), .None).is_empty()
+    for x in s.nodes[0].sessions { assert x.serves.is_empty() && x.recvs.is_empty() }
+    // The same path can come back.
+    let _ = sim_publish(mut s, 1, "live/a")?
+    sim_run(mut s)?
+    assert sim_count(s, 3, { e => e is .Announced { active: true, .. } }) == 2
+}
+
+test "relay cleans up after a publisher that disconnects in the middle of a frame" {
+    let s = sim_new([RELAY, NodeConfig {}, NodeConfig {}])
+    let up = sim_connect(mut s, 9, 0)
+    let down = sim_connect(mut s, 1, 0)
+    let watch = sim_connect(mut s, 2, 0)
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("b")?, hops: [5] }, .Lite04)?
+    sim_add(mut s, 9, up, sim_streams(s, up, 1, .Bidi)[0], out, false)?
+    let _ = s.nodes[2].watch_announcements(watch, Path.empty())?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 1, down, "b", VIDEO)?
+    sim_run(mut s)?
+    let part = wire_group(0, 1, ["whole", "torn"])?
+    part.truncate(part.len() - 2)
+    let _ = sim_say(mut s, 9, up, .Uni, part, false)?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["1:whole"]
+    assert s.nodes[0].origin().total_bytes() == 7
+    s.link.at = 9
+    s.link.disconnect(up, .None, "")
+    sim_run(mut s)?
+    assert s.logs[0] == [.SessionClosed(up)]
+    assert s.logs[2].len() == 2
+    assert s.logs[2][0] == .Announced { conn: watch, path: Path.parse("b")?, active: true, hops: [5, 77] }
+    assert s.logs[2][1] == .Announced { conn: watch, path: Path.parse("b")?, active: false, hops: [] }
+    assert sim_count(s, 1, { e => e is .SubCancelled { .. } }) == 1
+    assert s.nodes[0].origin().total_bytes() == 0
+}
+
+test "relay ignores announcements that came through it, and tells peers nothing they excluded" {
+    let s = sim_new([RELAY])
+    let conn = sim_connect(mut s, 9, 0)
+    sim_run(mut s)?
+    let request = sim_streams(s, conn, 1, .Bidi)[0]
+    let (asked, _) = sim_hear(mut s, 9, conn, request)?
+    let c = Cursor.new(asked.view_of()[1..])
+    assert decode_message<AnnounceInterest>(mut c, .Lite04)? == AnnounceInterest { prefix: Path.empty(), exclude_hop: 77 }
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("loop")?, hops: [4, 77] }, .Lite04)?
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("fine")?, hops: [4] }, .Lite04)?
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("other")?, hops: [6] }, .Lite04)?
+    // The end of what was ignored is ignored too.
+    encode_message(mut out, Announce { active: false, suffix: Path.parse("loop")?, hops: [] }, .Lite04)?
+    sim_add(mut s, 9, conn, request, out, false)?
+    sim_run(mut s)?
+    let known = [s.nodes[0].origin().find_broadcast(Path.parse(p)?).is_some() for p in ["loop", "fine", "other"]]
+    assert known == [false, true, true]
+    let ask = std.bytes.Bytes.new()
+    encode_varint(mut ask, 1)?
+    encode_message(mut ask, AnnounceInterest { prefix: Path.empty(), exclude_hop: 4 }, .Lite04)?
+    let id = sim_say(mut s, 9, conn, .Bidi, ask, false)?
+    sim_run(mut s)?
+    let (told, _) = sim_hear(mut s, 9, conn, id)?
+    let c = Cursor.new(told)
+    assert decode_message<Announce>(mut c, .Lite04)? == Announce { active: true, suffix: Path.parse("other")?, hops: [6, 77] }
+    assert c.is_empty()
+    assert !s.link.conns[conn].closed
+}
+
+test "relay refuses a subscription to a broadcast that nobody announced" {
+    let s = sim_new([RELAY, NodeConfig {}])
+    let conn = sim_connect(mut s, 1, 0)
+    let sub = sim_subscribe(mut s, 1, conn, "nowhere", VIDEO)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, conn) == [0x36]
+    assert s.logs[1] == [.SubCancelled { conn, sub_id: sub, code: 0x36 }]
+}
+
+test "relay passes on that the publisher refused" {
+    let s = sim_new([RELAY, NodeConfig {}])
+    let up = sim_connect(mut s, 9, 0)
+    let down = sim_connect(mut s, 1, 0)
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("b")?, hops: [] }, .Lite04)?
+    sim_add(mut s, 9, up, sim_streams(s, up, 1, .Bidi)[0], out, false)?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 1, down, "b", VIDEO)?
+    sim_run(mut s)?
+    // No reply before the publisher's.
+    assert s.logs[1].is_empty()
+    s.link.at = 9
+    s.link.abandon(up, sim_streams(s, up, 1, .Bidi)[1], .NotFound)
+    sim_run(mut s)?
+    assert s.logs[1] == [.SubCancelled { conn: down, sub_id: sub, code: 0x33 }]
+}
+
+test "relay falls back to another publisher of the same broadcast" {
+    let s = sim_new([RELAY, NodeConfig { hop_id: 1 }, NodeConfig { hop_id: 2 }, NodeConfig {}])
+    for i in 0..3 { let _ = sim_connect(mut s, i + 1, 0) }
+    let _ = s.nodes[3].watch_announcements(2, Path.empty())?
+    let _ = sim_publish(mut s, 1, "live/a")?
+    sim_run(mut s)?
+    let backup = sim_publish(mut s, 2, "live/a")?
+    sim_run(mut s)?
+    assert sim_count(s, 3, { e => e is .Announced { .. } }) == 1
+    s.link.disconnect(0, .None, "")
+    sim_run(mut s)?
+    let hops: Vec<Vec<u64>> = []
+    for e in s.logs[3] { if e is .Announced { active: true, hops: h, .. } { hops.push(h.clone()) } }
+    assert hops == [[1, 77], [2, 77]]
+    let sub = sim_subscribe(mut s, 3, 2, "live/a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 2, backup, 1, ["x"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 3, sub) == ["1:x"]
+}
+
+test "relay chain carries a broadcast and stops loops" {
+    // Relays 0 and 1 are connected twice over, which makes a cycle.
+    let s = sim_new([RELAY, NodeConfig { role: .Relay, hop_id: 78 }, NodeConfig {}, NodeConfig {}])
+    for _ in 0..2 { let _ = sim_connect(mut s, 0, 1) }
+    let _ = sim_connect(mut s, 2, 0)
+    let down = sim_connect(mut s, 3, 1)
+    let track = sim_publish(mut s, 2, "live/a")?
+    let _ = s.nodes[3].watch_announcements(down, Path.parse("live")?)?
+    sim_run(mut s)?
+    assert s.logs[3] == [.Announced { conn: down, path: Path.parse("live/a")?, active: true, hops: [77, 78] }]
+    let sub = sim_subscribe(mut s, 3, down, "live/a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 2, track, 1, ["x"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 3, sub) == ["1:x"]
+    s.link.disconnect(2, .None, "")
+    sim_run(mut s)?
+    for node in 0..2 {
+        assert s.nodes[node].origin().announcements(Path.empty(), .None).is_empty()
+        assert s.nodes[node].origin().total_bytes() == 0
+    }
+    // Relay 1 may try the way over the other connection first, but not for long.
+    let started = sim_count(s, 3, { e => e is .Announced { active: true, .. } })
+    assert sim_count(s, 3, { e => e is .Announced { active: false, .. } }) == started
+}
+
+test "relay delivers whole frames under random loss of capacity" (seed: u64) {
+    let state = (seed + 1) * 0x9e37_79b9
+    let (s, track) = sim_relay(RELAY, 3)?
+    for node in 2..5 { let _ = sim_join(mut s, node, VIDEO)? }
+    for key in 1..=40 {
+        for conn in 0..4 {
+            s.link.conns[conn].window = 1 + next_random(mut state) % 64
+            s.link.conns[conn].max_uni = 1 + next_random(mut state) % 4
+            s.link.conns[conn].paused = conn > 0 && next_random(mut state) % 3 == 0
+        }
+        s.link.max_write = 1 + next_random(mut state) % 9
+        let text = "frame $key " .repeat(1 + next_random(mut state) % 9)
+        let _ = sim_group(mut s, 1, track, key, [text, "end $key"])?
+        sim_wait(mut s, next_random(mut state) % 50)?
+        assert s.nodes[0].origin().total_bytes() <= 4 * 200
+        for node in 2..5 {
+            for f in sim_frames(s, node, 0) {
+                let whole = f.ends_with("gone") || f.contains(":end ") || f.contains(":frame ")
+                assert whole
+            }
+        }
+    }
+    for conn in 0..4 {
+        s.link.conns[conn].window = 1000
+        s.link.conns[conn].max_uni = 100
+        s.link.conns[conn].paused = false
+    }
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 1, track, 41, ["last"])?
+    sim_run(mut s)?
+    for node in 2..5 { assert sim_frames(s, node, 0).contains("41:last") }
+    assert s.nodes[1].is_drained() && s.nodes[0].is_drained()
+}
