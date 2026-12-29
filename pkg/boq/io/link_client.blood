@@ -124,6 +124,8 @@ pub fn ClientLink.register_stream(mut l: ClientLink, s: bquic.io.Stream) -> u64 
 /// How many streams are known: those that were opened by either side and not forgotten.
 pub fn ClientLink.stream_count(l: ClientLink) -> u64 { l.streams.len() }
 
+pub fn ClientLink.idle_timeout(l: ClientLink) -> std.time.Duration { l.client.idle_timeout() }
+
 pub fn ClientLink.stats(l: ClientLink) -> bquic.Stats { l.client.stats() }
 
 /// Waits until the server has acknowledged everything that was written, and then closes the connection with code 0.
@@ -175,6 +177,16 @@ impl boq.Link for ClientLink {
     fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { boq.LinkError } {
         let s = open_client_stream(l, conn, id)?
         l.client.writable(s) catch { error => fail link_error(error) }
+    }
+    fn conn_send_buffered(l: Self, conn: u64) -> u64 {
+        if conn == 0 { l.client.stats().send_buffered } else { 0 }
+    }
+    fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
+        let .Ok(s) = try client_stream(l, conn, id) else { return .None }
+        l.client.send_buffered(s)
+    }
+    fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64) {
+        if (try client_stream(l, conn, id)) is .Ok(s) { l.client.set_priority(s, priority) }
     }
     fn finish(mut l: Self, conn: u64, id: u64) { if (try client_stream(l, conn, id)) is .Ok(s) { l.client.finish(s) } }
     fn reset(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try client_stream(l, conn, id)) is .Ok(s) { l.client.reset(s, stream_code(code)) } }

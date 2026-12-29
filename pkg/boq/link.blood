@@ -39,6 +39,12 @@ pub trait Link {
     /// How many bytes `write` would take now. Call it when the stream is reported writable, even with nothing to
     /// write: this is how to learn that the peer stopped reading, which fails with `StreamStopped`, once.
     fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError }
+    /// Bytes held across all streams, including control.
+    fn conn_send_buffered(l: Self, conn: u64) -> u64
+    /// None for terminal or unknown streams. Some(0) can still await FIN acknowledgement.
+    fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64>
+    /// Higher priorities send first.
+    fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64)
     /// Says that nothing more will be written. What was written is still delivered.
     fn finish(mut l: Self, conn: u64, id: u64)
     /// Gives up sending. What the peer doesn't have yet may be lost.

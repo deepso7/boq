@@ -3,7 +3,7 @@
 namespace boq.io.loopback
 
 @derive(Copy, Eq)
-priv enum Scenario { Sparse, Burst, Fanout, Credit, Slow, Backlog, Disconnect, Cancel }
+priv enum Scenario { Sparse, Burst, Fanout, Credit, Slow, Backlog, Disconnect, Cancel, Tiny }
 
 priv struct Network {
     priv at: std.sys.SocketAddr
@@ -22,6 +22,30 @@ priv fn peer(n: Network, slow: bool) -> boq.io.Client
     let config = client_config(n.pem)?.with_limits(n.limits)
     if slow { config.limits.stream_window = 8192 }
     boq.io.Client.connect_addr(n.at, NAME, move config, boq.io.ClientOptions {}) catch { e => fail Failed { why: "$e" } }
+}
+
+/// Keeps one group per track, and never releases it. Whatever a turn reports
+/// must be readable after it all the same.
+priv fn tiny(n: Network, mut source: boq.io.Client, track: boq.TrackId)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.OriginError, boq.NodeError } {
+    let options = boq.io.ClientOptions { node: boq.NodeConfig { origin_limits: boq.OriginLimits { max_groups_per_track: 1 } } }
+    let config = client_config(n.pem)?.with_limits(n.limits)
+    let sink = boq.io.Client.connect_addr(n.at, NAME, move config, options) catch { e => fail Failed { why: "$e" } }
+    defer sink.close()
+    let _ = ready(n, mut source, mut sink, 9_007_199_254_740_991)?
+    for key in 0..50u64 {
+        publish(mut source, track, key, false)?
+        assert source.step(std.time.nanos(100_000))?
+    }
+    loop {
+        for e in events(n, mut source, mut sink)? {
+            if e is .FrameReceived { group_id, frame_idx, size, .. } {
+                assert sink.origin().frame_slice(group_id, frame_idx, 0, size).is_some()
+            }
+            if e is .GroupEnded { group_id, .. } && sink.origin().group(group_id) is .Some(g) && g.key == 49 { return }
+        }
+    }
 }
 
 /// Poll both sockets until the receiving side has something to report.
@@ -222,6 +246,7 @@ priv fn exercise(n: Network, scenario: Scenario)
         assert frames == 200
         return
     }
+    if scenario == .Tiny { return tiny(n, mut source, track)? }
     if scenario == .Fanout { return fanout(n, mut source, track, mut sink, sub)? }
     if scenario == .Slow { return stalled(n, mut source, track, mut sink, sub)? }
     let count: u64 = if scenario == .Credit { 256 } else if scenario == .Sparse { 3 } else { 1 }
@@ -325,6 +350,10 @@ test "MoQ: unpaced burst of 100 groups through the relay" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Burst)? }
 }
 
+test "MoQ: a client with room for one group can read all it is told of" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Tiny)? }
+}
+
 test "MoQ: sparse groups, exact frames and track end" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Sparse)? }
 }
@@ -357,8 +386,7 @@ priv fn quiet_watcher(at: std.sys.SocketAddr, pem: TestPem, stop: std.sync.WaitF
         waker.wake()
     }
     let config = client_config(pem)?
-    config.idle_timeout = std.time.nanos(500_000_000)
-    let options = boq.io.ClientOptions { keepalive: std.time.nanos(50_000_000) }
+    let options = boq.io.ClientOptions {}
     let c = boq.io.Client.connect_addr(at, NAME, move config, options) catch { e => fail Failed { why: "$e" } }
     defer c.close()
     let _ = c.watch_announcements(boq.Path.empty()) catch { e => fail Failed { why: "$e" } }
@@ -382,6 +410,7 @@ test "MoQ: keepalive sustains a quiet watch until the relay wakes and closes" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
         let pem = new_pem()?
         let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+        config.idle_timeout = std.time.nanos(500_000_000)
         let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions {})?
         defer relay.close()
         let at = relay.local_address()

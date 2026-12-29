@@ -350,6 +350,27 @@ pub fn Origin.remove_by_owner(mut o: Origin, owner_conn: Option<u64>) -> Vec<Rem
     removed
 }
 
+/// Which group begin_group would evict for a new key, if the track is full.
+priv fn origin_group_victim(o: Origin, track: TrackId, key: u64) -> Option<GroupId> {
+    let .Some(t) = o.track(track) else { return .None }
+    if t.ended || t.groups.len() < o.limits.max_groups_per_track { return .None }
+    let victim: Option<GroupId> = .None
+    let found_unpinned = false
+    // Only older keys may yield their slot to this arrival.
+    for entry in t.groups {
+        if entry.key >= key { break }
+        if victim.is_none() { victim = .Some(entry.id) }
+        if o.group(entry.id) is .Some(g) && g.readers == 0 {
+            if g.state != .Receiving { return .Some(entry.id) }
+            if !found_unpinned {
+                found_unpinned = true
+                victim = .Some(entry.id)
+            }
+        }
+    }
+    victim
+}
+
 pub fn Origin.begin_group(mut o: Origin, track: TrackId, key: u64, now: std.time.Instant) -> GroupId fails { OriginError } {
     let t = o.tracks.resolve(track.slot, track.gen)?
     if o.tracks.data[t].ended { fail .Ended }
@@ -362,23 +383,7 @@ pub fn Origin.begin_group(mut o: Origin, track: TrackId, key: u64, now: std.time
     }
     if n >= o.limits.max_groups_per_track {
         // Never displace newer history with an already expired arrival.
-        if pos == 0 { fail .TooOld }
-        // Only older keys may yield their slot to this arrival.
-        let victim = o.tracks.data[t].groups[0].id
-        let found_unpinned = false
-        for entry in o.tracks.data[t].groups {
-            if entry.key >= key { break }
-            if o.group(entry.id) is .Some(g) && g.readers == 0 {
-                if g.state != .Receiving {
-                    victim = entry.id
-                    break
-                }
-                if !found_unpinned {
-                    found_unpinned = true
-                    victim = entry.id
-                }
-            }
-        }
+        let victim = origin_group_victim(o, track, key) ?? fail .TooOld
         o.evict(victim)?
         pos -= 1
     }

@@ -34,7 +34,7 @@ priv fn local_server(pem: TestPem, move alpn: Vec<str>, limits: bquic.Limits) ->
 
 priv fn client_config(pem: TestPem) -> boq.io.MoqClientConfig fails { Failed } {
     let roots = boq.io.trust_store_from_pem(pem.roots) catch { e => fail Failed { why: "$e" } }
-    let config = boq.io.MoqClientConfig {}.with_roots(move roots)
+    let config = boq.io.MoqClientConfig {}.with_trust(.Roots(move roots))
     config.timeout = std.time.seconds(10)
     config
 }

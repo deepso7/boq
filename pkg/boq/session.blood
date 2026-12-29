@@ -96,8 +96,8 @@ priv struct Writer {
 }
 
 priv struct Finished {
+    delivered: bool = false
     charge: u64
-    grace_until: u64
     evicted: bool = false
     retired: Option<u64> = .None
     stream: u64
@@ -114,6 +114,7 @@ priv struct Serve {
     /// Whether the origin counts it. It refuses to once a track has ended.
     counted: bool
     opts: SubscribeUpdate
+    priority_changed: bool = false
     /// Without a start, delivery begins at the latest group there was.
     floor: u64 = 0
     ok_sent: bool = false
@@ -160,8 +161,17 @@ priv struct PendingFrame {
     fin: bool
 }
 
+/// A decoded group header that has to wait, and the remainder of its read.
+priv struct HeldGroup {
+    header: GroupHeader
+    track: TrackId
+    tail: std.bytes.Bytes
+    fin: bool
+}
+
 /// A unidirectional stream of the peer's.
 priv struct Rx {
+    held: Option<HeldGroup> = .None
     pending: Option<PendingFrame> = .None
     stream: u64
     typ: StreamTypeDecoder
@@ -193,6 +203,10 @@ priv struct Session {
     /// FIN transfers ownership of the payload to QUIC, not necessarily to the peer.
     /// Keep reset handles in completion order, even across subscription turnover.
     finished: Vec<Finished> = []
+    media_blocked: bool = false
+    /// Since when media_send_cap has left no room, in clock nanoseconds.
+    media_full_since: Option<u64> = .None
+    ack_retry: u64 = std.u64.MAX
     finished_bytes: u64 = 0
     finished_deadline: u64 = std.u64.MAX
     displaced: bool = false
@@ -309,6 +323,7 @@ priv fn sess_unpin(mut o: Origin, group: GroupId) {
 priv fn sess_drop_writer(mut s: Session, mut o: Origin, vi: u64, wi: u64, code: StreamCode) {
     let stream = s.serves[vi].writers[wi].stream
     sess_unpin(mut o, s.serves[vi].writers[wi].item.group)
+    s.serves[vi].priority_changed = true
     let removed = try s.serves[vi].writers.swap_remove(wi)
     assert removed.is_ok()
     s.acts.push(.Reset { stream, code })
@@ -388,10 +403,30 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
     }
 }
 
+/// ACKs arrive only between pumps. Refresh once before expiry or cancellation,
+/// then account for new streams as they finish during this turn.
+priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, mut l: L) {
+    let total = 0u64
+    let delivered = false
+    for f in mut s.finished {
+        if l.send_buffered(s.conn, f.stream) is .Some(bytes) {
+            f.charge = bytes
+            total += bytes
+        } else {
+            f.delivered = true
+            for v in mut s.serves { if v.bidi == f.bidi { v.priority_changed = true } }
+            l.forget(s.conn, f.stream)
+            delivered = true
+        }
+    }
+    if delivered { s.finished.retain { f => !f.delivered } }
+    s.finished_bytes = total
+}
+
 priv fn sess_drop_finished(mut s: Session, i: u64, code: StreamCode) {
     let stream = s.finished[i].stream
+    if sess_serve(s, s.finished[i].bidi) is .Some(vi) { s.serves[vi].priority_changed = true }
     s.finished_bytes -= s.finished[i].charge
-    // Reset is a no-op once QUIC has acknowledged the stream.
     s.acts.push(.Reset { stream, code })
     s.acts.push(.Forget(stream))
     let removed = try s.finished.remove(i)
@@ -402,8 +437,9 @@ priv fn sess_evictions(mut s: Session, o: Origin) {
     for v in mut s.serves { v.sent.retain { group => o.group(group).is_some() } }
     for f in mut s.finished {
         if o.group(f.item.group).is_some() { continue }
+        if f.evicted { continue }
         f.evicted = true
-        s.finished_deadline = std.num.min(s.finished_deadline, f.grace_until)
+        s.finished_deadline = 0
     }
 }
 
@@ -414,6 +450,11 @@ priv fn sess_expire_finished(mut s: Session, now: u64) {
     s.finished_deadline = std.u64.MAX
     let i = 0u64
     while i < s.finished.len() {
+        // Evictions can happen outside pump, where there is no clock.
+        if s.finished[i].evicted {
+            let grace = now.saturating_add(20_000_000)
+            s.finished[i].retired = .Some(std.num.min(grace, s.finished[i].retired ?? std.u64.MAX))
+        }
         let at = sess_finished_expiry(s.finished[i])
         if at <= now {
             sess_drop_finished(mut s, i, .Old)
@@ -437,8 +478,7 @@ priv fn sess_update_finished(mut finished: Vec<Finished>, mut deadline: u64, bid
 }
 
 priv fn sess_finished_expiry(f: Finished) -> u64 {
-    let at = std.num.min(sess_expiry(f.item, f.limit) ?? std.u64.MAX, f.retired ?? std.u64.MAX)
-    if f.evicted { std.num.min(at, f.grace_until) } else { at }
+    std.num.min(sess_expiry(f.item, f.limit) ?? std.u64.MAX, f.retired ?? std.u64.MAX)
 }
 
 priv fn sess_writer_count(s: Session) -> u64 {
@@ -483,6 +523,14 @@ priv fn sess_can_write(w: Writer, o: Origin) -> bool {
     if w.frame >= g.frames.len() { return g.state == .Complete }
     let f = g.frames[w.frame]
     !w.sized || w.offset < f.received || w.offset == f.declared_size
+}
+
+/// Whether a writer has written every frame there is, so that moving on takes
+/// no room in the transport.
+priv fn sess_wrote_all(w: Writer, g: Group) -> bool {
+    if w.head_at < w.head.len() || g.state == .Aborted { return false }
+    if w.frame >= g.frames.len() { return true }
+    w.sized && w.frame + 1 == g.frames.len() && w.offset == g.frames[w.frame].declared_size
 }
 
 @derive(Copy)
