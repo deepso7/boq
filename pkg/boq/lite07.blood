@@ -25,32 +25,104 @@ priv struct Given07 { path: Path, token: Option<str> }
 
 priv struct KnownInfo07 { track: TrackId, info: TrackInfo07 }
 
-/// How a group ended, where its key and frames don't tell.
+/// How many spans of groups a subscription remembers. The gap between the oldest two
+/// closes beyond that, as nothing so late would still be kept.
+priv const MAX_SPANS: u64 = 1024
+
+/// What a relay asks of a publisher on behalf of many ranges: one range of each kind.
+/// No single one covers two kinds without groups that nobody asked for.
 @derive(Copy, Eq)
-priv enum GroupEnd07 {
-    /// The publisher only closed it, and never said that it is whole.
-    Bare
-    At { end: u64 }
+priv enum AskKind07 {
+    /// From a group or time on.
+    History
+    /// From the latest group on.
+    Latest
+    /// From the oldest group within an age limit on.
+    Recent
+}
+
+/// A range of a subscription of ours, and how the publisher answered it.
+priv struct Asked07 {
+    id: u64
+    range: SubRange07
+    /// SUBSCRIBE_START arrived, and where it said to start.
+    started: bool = false
+    first: Option<u64> = .None
+}
+
+/// Ranges of one kind, summed up.
+@derive(Copy)
+priv struct Want07 {
+    kind: AskKind07
+    priority: i8
+    order: GroupOrder07
+    from: u64 = 0
+    /// Whether from is a time.
+    timed: bool = false
+    to: Option<u64> = .None
+    max_age_ms: Option<u64>
 }
 
 /// One range of a peer's subscription, in keys. Both bounds are included.
-@derive(Copy)
 priv struct Range07 {
     id: u64
     from: u64
     to: Option<u64>
-    /// Starts at the latest group there is.
+    /// Whether from is known. Only the publisher can tell where a relay's range of a
+    /// time or of the live edge starts, and until then it holds no group.
+    placed: bool = true
+    /// The time that it starts at.
+    time: Option<u64> = .None
+    /// Starts at the latest group there is, or the oldest within max_age_ms.
     live: bool = false
+    latest: bool = false
     /// Holds no group at all.
     empty: bool = false
     /// Where delivery resumes within the group at from.
     frame: u64 = 0
+    /// The frame of the group at to that delivery stops before.
+    stop: Option<u64> = .None
     priority: i8
+    order: GroupOrder07 = .Descending
     /// Whether max_age_ms applies. None is no limit.
     ages: bool = false
     max_age_ms: Option<u64> = .None
-    /// SUBSCRIBE_START was sent.
+    /// SUBSCRIBE_START was sent, with this start.
     told: bool = false
+    start: u64 = 0
+}
+
+/// Adds the groups from start up to end to sorted spans that don't touch.
+priv fn l7_settle(mut spans: Vec<W07Span>, start: u64, end: u64) {
+    if start >= end { return }
+    // Mostly the last ones.
+    let first = spans.len()
+    while first > 0 && spans[first - 1].end >= start { first -= 1 }
+    let past = first
+    let sum = W07Span { start, end }
+    while past < spans.len() && spans[past].start <= end {
+        sum = W07Span { start: std.num.min(sum.start, spans[past].start), end: std.num.max(sum.end, spans[past].end) }
+        past += 1
+    }
+    for _ in first..past { let _ = spans.remove(first) catch { NotFound {} => return } }
+    spans.insert_copy(first, sum) catch { NotFound {} => return }
+    if spans.len() > MAX_SPANS {
+        spans[1].start = spans[0].start
+        let _ = spans.remove(0) catch { NotFound {} => return }
+    }
+}
+
+/// The groups from start up to end that no span has.
+priv fn l7_gaps(spans: Vec<W07Span>, start: u64, end: u64) -> Vec<W07Span> {
+    let out: Vec<W07Span> = []
+    let at = start
+    for s in spans {
+        if s.start >= end { break }
+        if s.start > at { out.push(W07Span { start: at, end: s.start }) }
+        at = std.num.max(at, s.end)
+    }
+    if at < end { out.push(W07Span { start: at, end }) }
+    out
 }
 
 /// What someone here wants to hear of a peer's announcements.
@@ -355,6 +427,7 @@ priv fn l7_on_request(mut n: Node, si: u64, message: AnnounceRequest07) fails { 
             if below { let _ = n.sessions[si].ann.told.remove(told) }
         }
     }
+    if n.sessions[si].ann.asks.len() + edit.add.len() > n.config.limits.max_announcements { fail .TooLarge }
     let first = n.sessions[si].ann.next_ask
     for add in edit.add {
         for ask in n.sessions[si].ann.asks {
@@ -434,7 +507,38 @@ priv fn l7_edit_wants(mut n: Node, si: u64) {
     n.sessions[si].ann.wants = move keep
     if remove.is_empty() && add.is_empty() { return }
     n.sessions[si].ann.editing = .Some(move gone)
-    l7_announce(mut n, si, .Request { request: AnnounceRequest07 { remove: move remove, add: move add } })
+    for request in l7_split_edit(remove, add) { l7_announce(mut n, si, .Request { request: request.clone() }) }
+}
+
+/// An edit as the messages it takes. The peer answers them once.
+priv fn l7_split_edit(remove: Vec<u64>, add: Vec<PrefixAdd07>) -> Vec<AnnounceRequest07> {
+    // The flag and both counts, at their longest.
+    let room = MAX_MESSAGE_BYTES - 1 - 2 * MAX_VARINT07_BYTES
+    let out: Vec<AnnounceRequest07> = []
+    let part = AnnounceRequest07 { remove: [], add: [] }
+    let size: u64 = 0
+    for id in remove {
+        if size + MAX_VARINT07_BYTES > room {
+            part.more = true
+            out.push(std.mem.replace(mut part, AnnounceRequest07 { remove: [], add: [] }))
+            size = 0
+        }
+        part.remove.push(id)
+        size += MAX_VARINT07_BYTES
+    }
+    for a in add {
+        // Its length prefix, and whether it wants hidden paths.
+        let cost = a.prefix.as_str().len() + MAX_VARINT07_BYTES + 1
+        if size + cost > room {
+            part.more = true
+            out.push(std.mem.replace(mut part, AnnounceRequest07 { remove: [], add: [] }))
+            size = 0
+        }
+        part.add.push(a.clone())
+        size += cost
+    }
+    out.push(move part)
+    out
 }
 
 /// Our oldest edit took effect: the claims below what it removes are gone.
@@ -907,19 +1011,82 @@ priv fn l7_bidi_ended(mut n: Node, si: u64, key: u64, now: std.time.Instant) {
 
 priv fn l7_wants(ranges: Vec<Range07>, key: u64) -> bool {
     for r in ranges {
-        if !r.empty && key >= r.from && key <= (r.to ?? std.u64.MAX) { return true }
+        if l7_covers(r, key) { return true }
     }
     false
+}
+
+priv fn l7_covers(r: Range07, key: u64) -> bool {
+    r.placed && !r.empty && key >= r.from && key <= (r.to ?? std.u64.MAX)
+}
+
+/// The age limit of a group: none if any range that covers it has none.
+priv fn l7_age_limit(v: Serve, key: u64) -> Option<u64> {
+    let most: Option<u64> = .None
+    for r in v.ranges {
+        if !l7_covers(r, key) { continue }
+        if !r.ages { return .None }
+        most = .Some(std.num.max(most ?? 0, r.max_age_ms?))
+    }
+    // Ranges may have gone while the group was on its way.
+    let ms = most ?? v.opts.max_age_ms
+    if ms >= NO_AGE_LIMIT_MS { .None } else { .Some(ms.saturating_mul(1_000_000)) }
+}
+
+/// A group is as urgent as the most urgent range that covers it.
+priv fn l7_rank(v: Serve, key: u64) -> Rank {
+    let best: Option<Rank> = .None
+    for r in v.ranges {
+        if !l7_covers(r, key) { continue }
+        let rank = Rank { priority: r.priority, order: r.order, key }
+        if best is .Some(b) && !sess_outranks(rank, b) { continue }
+        best = .Some(rank)
+    }
+    best ?? Rank { priority: v.opts.priority, key }
 }
 
 /// The frame that a group's stream starts with.
 priv fn l7_first_frame(ranges: Vec<Range07>, key: u64) -> u64 {
     let first = std.u64.MAX
     for r in ranges {
-        if r.empty || key < r.from || key > (r.to ?? std.u64.MAX) { continue }
+        if !l7_covers(r, key) { continue }
         first = std.num.min(first, if key == r.from { r.frame } else { 0 })
     }
     if first == std.u64.MAX { 0 } else { first }
+}
+
+/// The frame that a group's stream stops before, or None to send all of it.
+priv fn l7_stop_frame(ranges: Vec<Range07>, key: u64) -> Option<u64> {
+    let stop: Option<u64> = .None
+    for r in ranges {
+        if !l7_covers(r, key) { continue }
+        if r.to != .Some(key) { return .None }
+        stop = .Some(std.num.max(stop ?? 0, r.stop?))
+    }
+    stop
+}
+
+/// Whether a track comes from a lite-07 peer, that can say where a range starts. An
+/// ended one has nothing more to say.
+priv fn l7_feeder(n: Node, track: TrackId) -> Option<u64> {
+    let t = n.origin.track(track)?
+    if t.ended { return .None }
+    let si = n.index.get_cloned(node_owner(n, t.broadcast)?)?
+    if n.sessions[si].version == .Lite07 { .Some(si) } else { .None }
+}
+
+priv fn l7_kind(live: bool, latest: bool) -> AskKind07 {
+    if !live { .History } else if latest { .Latest } else { .Recent }
+}
+
+priv fn l7_kind_of(range: SubRange07) -> AskKind07 {
+    if range.start is .Some(.Live { latest, .. }) { l7_kind(true, latest) } else { .History }
+}
+
+/// The range that a relay asked for a kind of ranges.
+priv fn l7_ask_of(r: Recv, kind: AskKind07) -> Option<u64> {
+    for i in 0..r.asks.len() { if l7_kind_of(r.asks[i].range) == kind { return .Some(i) } }
+    .None
 }
 
 /// Where a live join starts: at the latest group, or the oldest that is still
@@ -939,17 +1106,12 @@ priv fn l7_live_from(n: Node, track: TrackId, latest: bool, max_age_ms: Option<u
 
 /// Puts a range in terms of the groups we know.
 priv fn l7_range(n: Node, track: TrackId, id: u64, ask: SubRange07, now: std.time.Instant) -> Range07 {
-    let r = Range07 { id, from: 0, to: .None, priority: ask.priority }
+    let r = Range07 { id, from: 0, to: .None, priority: ask.priority, order: ask.order }
     match ask.start {
         .None => {},
         .Some(.Time { time }) => {
-            // The group that this time falls into.
             r.from = time
-            if node_is_fresh(n, track) {
-                for g in n.origin.groups_in_range(track, .None, .Some(time)) {
-                    if n.origin.group(g) is .Some(x) && x.state != .Aborted { r.from = x.key }
-                }
-            }
+            r.time = .Some(time)
         },
         .Some(.Position { group, frame }) => {
             r.from = group
@@ -957,10 +1119,9 @@ priv fn l7_range(n: Node, track: TrackId, id: u64, ask: SubRange07, now: std.tim
         },
         .Some(.Live { latest, max_age_ms }) => {
             r.live = true
+            r.latest = latest
             r.ages = true
             r.max_age_ms = max_age_ms
-            // Without news from the publisher our latest group may be an old one.
-            if node_is_fresh(n, track) { r.from = l7_live_from(n, track, latest, max_age_ms, now) }
         },
         .Some(.Joined { group, frame, max_age_ms }) => {
             r.from = group
@@ -971,21 +1132,77 @@ priv fn l7_range(n: Node, track: TrackId, id: u64, ask: SubRange07, now: std.tim
     }
     match ask.end {
         .Some(.Time { time }) => { r.to = .Some(time) },
-        // An end within a group still brings that group whole.
         .Some(.Position { group, frame }) => {
-            if frame > 0 { r.to = .Some(group) } else if group > 0 { r.to = .Some(group - 1) } else { r.empty = true }
+            if frame > 0 {
+                r.to = .Some(group)
+                r.stop = .Some(frame)
+            } else if group > 0 {
+                r.to = .Some(group - 1)
+            } else {
+                r.empty = true
+            }
         },
         _ => {},
     }
-    if r.to is .Some(to) && to < r.from { r.empty = true }
+    if r.stop is .Some(stop) && r.to == .Some(r.from) && r.time.is_none() && !r.live && stop <= r.frame { r.empty = true }
+    if r.live || r.time.is_some() {
+        r.placed = false
+        if l7_feeder(n, track) is .Some(si) {
+            // A live edge that we follow already is where our newest groups are. For
+            // anything else, l7_answer places it once the publisher said its start.
+            let ri = sess_shared_recv(n.sessions[si], track)
+            if r.live && ri is .Some(ri) && l7_ask_of(n.sessions[si].recvs[ri], l7_kind(true, r.latest)) is .Some(ai) {
+                let first = n.sessions[si].recvs[ri].asks[ai].first
+                if n.sessions[si].recvs[ri].asks[ai].started {
+                    l7_place(n, track, mut r, now)
+                    r.from = std.num.max(r.from, first ?? 0)
+                }
+            }
+        } else if node_is_fresh(n, track) {
+            l7_place(n, track, mut r, now)
+        } else {
+            // Without news from the publisher our latest group may be an old one.
+            r.placed = true
+        }
+    }
+    if r.placed { l7_check_empty(mut r) }
     r
+}
+
+priv fn l7_check_empty(mut r: Range07) {
+    if r.to is .Some(to) && to < r.from { r.empty = true }
+}
+
+/// Finds where a range of a time or of the live edge starts, among the groups we have.
+priv fn l7_place(n: Node, track: TrackId, mut r: Range07, now: std.time.Instant) {
+    r.placed = true
+    if r.live {
+        r.from = l7_live_from(n, track, r.latest, r.max_age_ms, now)
+        return
+    }
+    // The group that this time falls into.
+    for g in n.origin.groups_in_range(track, .None, r.time) {
+        if n.origin.group(g) is .Some(x) && x.state != .Aborted { r.from = x.key }
+    }
+}
+
+/// Places a range where the publisher said that one of its kind starts. It may have
+/// been asked for more than this range alone.
+priv fn l7_place_at(n: Node, track: TrackId, mut r: Range07, first: Option<u64>) {
+    r.placed = true
+    r.from = first ?? r.time ?? 0
+    if first is .Some(oldest) && r.time is .Some(time) && oldest <= time {
+        for g in n.origin.groups_in_range(track, .Some(oldest), .Some(time)) {
+            if n.origin.group(g) is .Some(x) && x.state != .Aborted { r.from = x.key }
+        }
+    }
+    l7_check_empty(mut r)
 }
 
 /// Sums the ranges up as what one lite-04 subscription would ask for.
 priv fn l7_sum_ranges(mut v: Serve) {
-    let any = false
+    let history = false
     let live = false
-    let ages = false
     let age: u64 = 0
     let from = std.u64.MAX
     let to: Option<u64> = .Some(0)
@@ -993,22 +1210,104 @@ priv fn l7_sum_ranges(mut v: Serve) {
     for r in v.ranges {
         priority = std.num.max(priority, r.priority)
         if r.empty { continue }
-        any = true
-        if r.live { live = true }
-        if r.ages {
-            ages = true
-            age = std.num.max(age, r.max_age_ms ?? NO_AGE_LIMIT_MS)
-        }
+        if r.live { live = true } else { history = true }
+        age = std.num.max(age, if r.ages { r.max_age_ms ?? NO_AGE_LIMIT_MS } else { NO_AGE_LIMIT_MS })
         from = std.num.min(from, r.from)
         to = if to is .Some(a) && r.to is .Some(b) { .Some(std.num.max(a, b)) } else { .None }
     }
     if v.opts.priority != priority { v.priority_changed = true }
     v.opts = SubscribeUpdate {
         priority,
-        max_age_ms: if ages { std.num.min(age, NO_AGE_LIMIT_MS) } else { NO_AGE_LIMIT_MS },
-        start: if live || !any { .None } else { .Some(from) },
+        max_age_ms: if history || live { std.num.min(age, NO_AGE_LIMIT_MS) } else { NO_AGE_LIMIT_MS },
+        // No single start covers both kinds, as the live edge may be below the history
+        // asked for. Only all there is does.
+        start: if !history { .None } else if live { .Some(0) } else { .Some(from) },
         end: to,
     }
+}
+
+/// What a relay asks a lite-07 publisher for, so that every subscriber of a track gets
+/// its ranges: at most one range of each kind.
+priv fn l7_demand(n: Node, track: TrackId) -> Vec<SubRange07> {
+    let wants: Vec<Want07> = []
+    let priority: i8 = -128
+    for s in n.sessions {
+        for v in s.serves {
+            if v.track != track || !v.counted { continue }
+            priority = std.num.max(priority, v.opts.priority)
+            if !v.lite07 {
+                let max_age_ms: Option<u64> = if v.opts.max_age_ms >= NO_AGE_LIMIT_MS { .None } else { .Some(v.opts.max_age_ms) }
+                l7_add_want(mut wants, Want07 {
+                    kind: l7_kind(v.opts.start.is_none(), true),
+                    priority: v.opts.priority,
+                    order: .Descending,
+                    from: v.opts.start ?? 0,
+                    to: v.opts.end,
+                    max_age_ms,
+                })
+                continue
+            }
+            for r in v.ranges {
+                if r.empty { continue }
+                l7_add_want(mut wants, Want07 {
+                    kind: l7_kind(r.live, r.latest),
+                    priority: r.priority,
+                    order: r.order,
+                    from: if r.live { 0 } else { r.time ?? r.from },
+                    timed: r.time.is_some(),
+                    to: r.to,
+                    max_age_ms: if r.ages { r.max_age_ms } else { .None },
+                })
+            }
+        }
+    }
+    // Even who wants no group hears of the track's end.
+    if wants.is_empty() { wants.push(Want07 { kind: .Latest, priority, order: .Descending, max_age_ms: .None }) }
+    let out: Vec<SubRange07> = []
+    for w in wants {
+        let start: Anchor07 = match w.kind {
+            .Latest => .Live { latest: true, max_age_ms: w.max_age_ms },
+            .Recent => .Live { latest: false, max_age_ms: w.max_age_ms },
+            .History => if w.timed {
+                .Time { time: w.from }
+            } else if w.max_age_ms.is_some() {
+                .Joined { group: w.from, frame: 0, max_age_ms: w.max_age_ms }
+            } else {
+                .Position { group: w.from, frame: 0 }
+            },
+        }
+        // History alone goes on, for subscribers still to come. With a live range beside
+        // it, that would bring all groups between the two.
+        let end: Option<Anchor07> = .None
+        if w.kind == .History && wants.len() > 1 && w.to is .Some(to) && to < std.u64.MAX { end = .Some(.Position { group: to + 1, frame: 0 }) }
+        out.push(SubRange07 { priority: w.priority, order: w.order, start: .Some(start), end })
+    }
+    out
+}
+
+priv fn l7_add_want(mut wants: Vec<Want07>, want: Want07) {
+    for w in mut wants {
+        if w.kind != want.kind { continue }
+        w.priority = std.num.max(w.priority, want.priority)
+        if want.order == .Descending { w.order = .Descending }
+        // What a time falls into is never past a group that starts at or after it.
+        w.from = std.num.min(w.from, want.from)
+        if want.timed { w.timed = true }
+        w.to = if w.to is .Some(a) && want.to is .Some(b) { .Some(std.num.max(a, b)) } else { .None }
+        w.max_age_ms = if w.max_age_ms is .Some(a) && want.max_age_ms is .Some(b) { .Some(std.num.max(a, b)) } else { .None }
+        return
+    }
+    wants.push(want)
+}
+
+/// Whether a lite-04 subscriber of the live edge has to wait to learn where that is,
+/// since its publisher also brings older groups for others.
+priv fn l7_awaits_floor(n: Node, v: Serve) -> bool {
+    if v.lite07 || v.opts.start.is_some() { return false }
+    let .Some(si) = l7_feeder(n, v.track) else { return false }
+    let .Some(ri) = sess_shared_recv(n.sessions[si], v.track) else { return false }
+    let .Some(ai) = l7_ask_of(n.sessions[si].recvs[ri], .Latest) else { return false }
+    n.sessions[si].recvs[ri].asks.len() > 1 && !n.sessions[si].recvs[ri].asks[ai].started
 }
 
 priv fn l7_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe07, now: std.time.Instant) {
@@ -1088,6 +1387,7 @@ priv fn l7_on_update(mut n: Node, si: u64, key: u64, edit: SubscribeUpdate07, no
         // Only a live join has an age to change.
         if tune.max_age_ms.is_some() && !ranges[at].ages { fail .InvalidRange }
         ranges[at].priority = tune.priority
+        ranges[at].order = tune.order
         ranges[at].max_age_ms = tune.max_age_ms
     }
     for ask in edit.add {
@@ -1097,6 +1397,8 @@ priv fn l7_on_update(mut n: Node, si: u64, key: u64, edit: SubscribeUpdate07, no
     let .Ok(v) = try n.sessions[si].serves.remove(vi) else { return }
     v.ranges = move ranges
     l7_sum_ranges(mut v)
+    v.priority_changed = true
+    v.quiet = .None
     // Even past the end of the track there can be groups to catch up on.
     if !v.peer_fin { v.finishing = false }
     let keep: Vec<Item> = []
@@ -1105,7 +1407,7 @@ priv fn l7_on_update(mut n: Node, si: u64, key: u64, edit: SubscribeUpdate07, no
     let previous = v.newest
     if node_is_fresh(n, track) { l7_offer_cached(n, mut v, now) }
     if previous != v.newest { v.latest_fin = .None }
-    sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v.bidi, v.newest, sess_age_limit(v), now.ns)
+    sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v, now.ns)
     n.sessions[si].serves.push(move v)
     node_demand(mut n, track)
 }
@@ -1116,30 +1418,39 @@ priv fn l7_reply(mut n: Node, si: u64, vi: u64, reply: SubscribeReply07) {
     node_limit_unsent(mut n, si)
 }
 
-/// Whether a range's start can be told: None is not yet, Some(None) that it has
-/// no group. fed is whether a peer may still bring some of its older groups.
-priv fn l7_range_start(n: Node, v: Serve, r: Range07, largest: Option<Position>, first: Option<u64>, fed: bool) -> Option<Option<u64>> {
-    let track = v.track
+/// Whether a range's start can be told: None is not yet, Some(None) that it has no
+/// group. first is where the publisher started what it was asked for, fed whether it
+/// may still bring some of the range's older groups, and over that it will bring none
+/// but those that we have.
+priv fn l7_range_start(n: Node, v: Serve, r: Range07, largest: Option<Position>, first: Option<u64>, fed: bool, over: bool) -> Option<Option<u64>> {
     if r.empty { return .Some(.None) }
+    let .Some(t) = n.origin.track(v.track) else { return .None }
     if r.live {
-        // What we have may be left from long ago, so only what it gets counts.
-        if first is .Some(f) { return .Some(.Some(std.num.max(f, r.from))) }
-        let oldest = std.u64.MAX
-        for item in v.queue { if item.key >= r.from { oldest = std.num.min(oldest, item.key) } }
-        for id in v.sent {
-            if n.origin.group(id) is .Some(g) && g.key >= r.from { oldest = std.num.min(oldest, g.key) }
+        if first is .Some(f) {
+            let at = std.num.max(f, r.from)
+            return .Some(if at > (r.to ?? std.u64.MAX) { .None } else { .Some(at) })
         }
-        if oldest <= (r.to ?? std.u64.MAX) && oldest != std.u64.MAX { return .Some(.Some(oldest)) }
-        return if n.origin.track(track) is .Some(t) && t.ended { .Some(.None) } else { .None }
+        // What we have may be left from long ago, so only what it gets counts.
+        let oldest = std.u64.MAX
+        for item in v.queue { if l7_covers(r, item.key) { oldest = std.num.min(oldest, item.key) } }
+        for id in v.sent {
+            if n.origin.group(id) is .Some(g) && l7_covers(r, g.key) { oldest = std.num.min(oldest, g.key) }
+        }
+        if oldest != std.u64.MAX { return .Some(.Some(oldest)) }
+        // The live edge may have jumped past its end, and never goes back.
+        let edge = std.num.max(t.latest_key ?? 0, if largest is .Some(l) { l.group } else { 0 })
+        return if t.ended || edge > (r.to ?? std.u64.MAX) { .Some(.None) } else { .None }
     }
-    for id in n.origin.groups_in_range(track, .Some(r.from), r.to) {
+    for id in n.origin.groups_in_range(v.track, .Some(r.from), r.to) {
         let .Some(g) = n.origin.group(id) else { continue }
         if g.state == .Aborted { continue }
         // An older one that the publisher has started with may still arrive.
         if first is .Some(f) && f >= r.from && f < g.key { return .Some(.Some(f)) }
         return .Some(.Some(g.key))
     }
-    if n.origin.track(track) is .Some(t) && t.ended { return .Some(.None) }
+    if t.ended || over { return .Some(.None) }
+    // The publisher has nothing before its start.
+    if first is .Some(f) && f >= r.from { return .Some(if f > (r.to ?? std.u64.MAX) { .None } else { .Some(f) }) }
     let .Some(top) = largest else { return .Some(.Some(r.from)) }
     if r.from > top.group { return .Some(.Some(r.from)) }
     if fed { return .None }
@@ -1149,7 +1460,7 @@ priv fn l7_range_start(n: Node, v: Serve, r: Range07, largest: Option<Position>,
 
 /// Tells a subscriber where each range starts, once that is known. A range that
 /// follows the live edge must be told where that is.
-priv fn l7_answer(mut n: Node, si: u64, vi: u64) {
+priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
     let track = n.sessions[si].serves[vi].track
     if !node_is_fresh(n, track) { return }
     let .Some(t) = n.origin.track(track) else { return }
@@ -1160,16 +1471,18 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64) {
         return
     }
     let largest = t.largest
-    let first: Option<u64> = .None
-    let start: Option<Option<u64>> = .None
+    let start: Option<u64> = .None
+    let recv: Option<(u64, u64)> = .None
     if node_owner(n, t.broadcast) is .Some(conn) && n.index.get_cloned(conn) is .Some(from) {
         if sess_shared_recv(n.sessions[from], track) is .Some(ri) {
-            // A group can overtake what the publisher says of the start.
-            if n.sessions[from].version == .Lite07 && !n.sessions[from].recvs[ri].started && !t.ended { return }
             let edge = n.sessions[from].recvs[ri].edge
             if edge is .Some(e) && (largest is .None || (largest is .Some(l) && e.group > l.group)) { largest = edge }
-            first = n.sessions[from].recvs[ri].first
-            start = .Some(n.sessions[from].recvs[ri].opts.start)
+            start = n.sessions[from].recvs[ri].opts.start
+            if l7_feeder(n, track).is_some() {
+                // A group can overtake what the publisher says of the start.
+                if !n.sessions[from].recvs[ri].started { return }
+                recv = .Some((from, ri))
+            }
         }
     }
     let edge: Edge07 = .Empty
@@ -1181,26 +1494,92 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64) {
         edge = .Largest { group: l.group, frame: l.frame, ended }
     }
     for i in 0..n.sessions[si].serves[vi].ranges.len() {
-        let r = n.sessions[si].serves[vi].ranges[i]
+        let r = n.sessions[si].serves[vi].ranges[i].clone()
         if r.told { continue }
-        let fed = start is .Some(.Some(s)) && s <= r.from
-        let .Some(at) = l7_range_start(n, n.sessions[si].serves[vi], r, largest, first, fed) else { continue }
-        n.sessions[si].serves[vi].ranges[i].told = true
+        let first: Option<u64> = .None
+        let fed = start is .Some(s) && s <= r.from
+        let over = false
+        if recv is .Some((from, ri)) && !r.empty {
+            let .Some(ai) = l7_ask_of(n.sessions[from].recvs[ri], l7_kind(r.live, r.latest)) else { continue }
+            if !n.sessions[from].recvs[ri].asks[ai].started { continue }
+            first = n.sessions[from].recvs[ri].asks[ai].first
+            // Without a start, the publisher has nothing there to bring.
+            fed = first.is_some()
+            if !r.placed {
+                l7_place_at(n, track, mut r, first)
+                n.sessions[si].serves[vi].ranges[i] = r.clone()
+                // Of what came before its start was known, it wanted these.
+                if first.is_some() { l7_offer_range(mut n, si, vi, r, now) }
+            }
+            over = r.to is .Some(to) && l7_gaps(n.sessions[from].recvs[ri].settled, r.from, to.saturating_add(1)).is_empty()
+        } else if !r.placed && !r.empty {
+            // The track ended before its publisher answered.
+            l7_place(n, track, mut r, now)
+            l7_check_empty(mut r)
+            n.sessions[si].serves[vi].ranges[i] = r.clone()
+            l7_offer_range(mut n, si, vi, r, now)
+        }
+        let .Some(at) = l7_range_start(n, n.sessions[si].serves[vi], r, largest, first, fed, over) else { continue }
+        r.told = true
+        r.start = at ?? 0
+        if at.is_none() { r.empty = true }
+        // Beside history, older groups may come that are not for this range.
+        if r.live && at is .Some(key) && n.sessions[si].serves[vi].opts.start.is_some() { r.from = key }
+        n.sessions[si].serves[vi].ranges[i] = r.clone()
         n.sessions[si].serves[vi].ok_sent = true
         l7_reply(mut n, si, vi, .Start { range_id: r.id, start: at, largest: edge })
+    }
+    if !n.sessions[si].serves[vi].early.is_empty() {
+        for reply in std.mem.take(mut n.sessions[si].serves[vi].early) { l7_name_gone(mut n, si, vi, reply) }
+    }
+}
+
+/// Queues the groups we have of one range.
+priv fn l7_offer_range(mut n: Node, si: u64, vi: u64, r: Range07, now: std.time.Instant) {
+    if r.empty { return }
+    for id in n.origin.groups_in_range(n.sessions[si].serves[vi].track, .Some(r.from), r.to) {
+        let .Some(g) = n.origin.group(id) else { continue }
+        if g.state != .Aborted { sess_offer(mut n.sessions[si].serves[vi], id, g.key, now.ns) }
     }
 }
 
 /// Whether a subscription's groups are all written, and that is worth telling.
 priv fn l7_finish_pending(n: Node, v: Serve) -> bool {
     if v.finishing || !v.queue.is_empty() || !v.writers.is_empty() { return false }
-    let some = false
-    for r in v.ranges {
-        if !r.told { return false }
-        if !r.empty { some = true }
-    }
+    for r in v.ranges { if !r.told { return false } }
     let .Some(t) = n.origin.track(v.track) else { return false }
-    t.ended || (v.peer_fin && (!some || node_past_end(n, v, t.latest_key)))
+    t.ended || (v.peer_fin && l7_past_end(n, v, t.latest_key))
+}
+
+/// Whether the last group that any range wants is behind us.
+priv fn l7_past_end(n: Node, v: Serve, latest: Option<u64>) -> bool {
+    for r in v.ranges {
+        if r.empty || l7_settled(n, v, r) { continue }
+        let .Some(to) = r.to else { return false }
+        let .Some(key) = latest else { return false }
+        if key > to { continue }
+        if key < to { return false }
+        let .Some(id) = n.origin.latest_group(v.track) else { continue }
+        let .Some(g) = n.origin.group(id) else { return false }
+        if g.state == .Receiving && g.frames.len() < (r.stop ?? std.u64.MAX) { return false }
+    }
+    true
+}
+
+/// Whether a relay's publisher accounted for every group of a range.
+priv fn l7_settled(n: Node, v: Serve, r: Range07) -> bool {
+    let .Some(to) = r.to else { return false }
+    let .Some(si) = l7_feeder(n, v.track) else { return false }
+    let .Some(ri) = sess_shared_recv(n.sessions[si], v.track) else { return false }
+    l7_gaps(n.sessions[si].recvs[ri].settled, r.start, to.saturating_add(1)).is_empty()
+}
+
+/// Whether groups of a range may be on their way to a relay, though newer ones came.
+/// Keys may skip, so nothing tells if there are any.
+priv fn l7_awaits_more(n: Node, v: Serve) -> bool {
+    if l7_feeder(n, v.track).is_none() { return false }
+    for r in v.ranges { if !r.empty && !l7_settled(n, v, r) { return true } }
+    false
 }
 
 /// Says where the track ends. The peer closes the stream when it has had enough.
@@ -1212,6 +1591,7 @@ priv fn l7_finish_serve(mut n: Node, si: u64, vi: u64) {
         if t.latest_key is .Some(key) { group = key.saturating_add(1) }
         if n.origin.latest_group(track) is .Some(id) { group = std.num.max(group, l7_group_end(n, id) ?? 0) }
         n.sessions[si].serves[vi].end_sent = true
+        l7_name_gaps(mut n, si, vi, group)
         l7_reply(mut n, si, vi, .End { group })
     }
     n.sessions[si].serves[vi].finishing = true
@@ -1219,15 +1599,34 @@ priv fn l7_finish_serve(mut n: Node, si: u64, vi: u64) {
     if sess_bidi(n.sessions[si], n.sessions[si].serves[vi].bidi) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
 }
 
+/// Names the groups before the end of a track that got neither a stream nor a word, so
+/// that the peer need not wait for them.
+priv fn l7_name_gaps(mut n: Node, si: u64, vi: u64, end: u64) {
+    let .Some(t) = n.origin.track(n.sessions[si].serves[vi].track) else { return }
+    // Of an application's track we know which groups there never were.
+    let known: Option<u64> = if node_owner(n, t.broadcast).is_some() { .None } else if t.evicted_key is .Some(key) { .Some(key.saturating_add(1)) } else { .Some(0) }
+    for i in 0..n.sessions[si].serves[vi].ranges.len() {
+        let r = n.sessions[si].serves[vi].ranges[i].clone()
+        if r.empty { continue }
+        for gap in l7_gaps(n.sessions[si].serves[vi].named, r.start, std.num.min(end, (r.to ?? std.u64.MAX).saturating_add(1))) {
+            let never = known is .Some(from) && gap.start >= from
+            l7_settle(mut n.sessions[si].serves[vi].named, gap.start, gap.end)
+            l7_reply(mut n, si, vi, if never { .Skip { start: gap.start, end: gap.end } } else { .Drop { start: gap.start, end: gap.end } })
+        }
+    }
+}
+
 /// Names queued groups that are about to be dropped, as no stream will.
 priv fn l7_tell_stale(mut n: Node, si: u64, vi: u64, now: u64) {
     if !n.sessions[si].serves[vi].ok_sent { return }
-    let limit = sess_age_limit(n.sessions[si].serves[vi])
     let keys: Vec<u64> = []
     for item in n.sessions[si].serves[vi].queue {
-        if sess_stale(item, limit, n.origin, now) { keys.push(item.key) }
+        if sess_stale(item, sess_age_limit(n.sessions[si].serves[vi], item.key), n.origin, now) { keys.push(item.key) }
     }
-    for key in keys { l7_reply(mut n, si, vi, .Drop { start: key, end: key.saturating_add(1) }) }
+    for key in keys {
+        l7_settle(mut n.sessions[si].serves[vi].named, key, key.saturating_add(1))
+        l7_reply(mut n, si, vi, .Drop { start: key, end: key.saturating_add(1) })
+    }
 }
 
 /// Tells a relayed track's subscribers of groups that its publisher won't send.
@@ -1237,15 +1636,34 @@ priv fn l7_pass_gone(mut n: Node, track: TrackId, reply: SubscribeReply07) {
         for vi in 0..n.sessions[si].serves.len() {
             if n.sessions[si].serves[vi].track != track || n.sessions[si].serves[vi].finishing { continue }
             if n.sessions[si].serves[vi].lite07 {
-                // Before a start, the subscriber expects none of them.
-                if n.sessions[si].serves[vi].ok_sent { l7_reply(mut n, si, vi, reply) }
+                l7_name_gone(mut n, si, vi, reply)
                 continue
             }
-            if start > MAX_VARINT { continue }
+            // Lite-04 has no word for groups that never were, and expects none.
+            if start > MAX_VARINT || reply is .Skip { .. } { continue }
+            // One that joins live needs no word of the history that others get.
+            if l7_awaits_floor(n, n.sessions[si].serves[vi]) || end <= n.sessions[si].serves[vi].floor { continue }
             node_acknowledge(mut n, si, vi)
             node_reply(mut n, si, vi, .Drop { start, end: std.num.min(end - 1, MAX_VARINT), code })
         }
     }
+}
+
+/// Tells one subscriber of groups that won't come, if it expects them. What a range
+/// may expect that has no start yet has to wait for that.
+priv fn l7_name_gone(mut n: Node, si: u64, vi: u64, reply: SubscribeReply07) {
+    let (start, end, _) = l7_span(reply)
+    let waits = false
+    for r in n.sessions[si].serves[vi].ranges {
+        if !r.told {
+            waits = true
+        } else if !r.empty && r.start < end && (r.to ?? std.u64.MAX) >= start {
+            l7_settle(mut n.sessions[si].serves[vi].named, start, end)
+            l7_reply(mut n, si, vi, reply)
+            return
+        }
+    }
+    if waits && n.sessions[si].serves[vi].early.len() < MAX_SPANS { n.sessions[si].serves[vi].early.push(reply) }
 }
 
 /// The groups that a reply gives up, and a code for why.
@@ -1259,58 +1677,71 @@ priv fn l7_span(reply: SubscribeReply07) -> (u64, u64, u64) {
 
 // Subscriptions of ours
 
-/// What to ask for. A start of ours with an age limit is a live join that was
-/// placed already, since no other start has one.
+/// What to ask for. Lite-07 has an age limit for live joins alone. A start with one is
+/// such a join that was placed there already.
 priv fn l7_ask_range(opts: SubscribeUpdate) -> SubRange07 {
     let max_age_ms: Option<u64> = if opts.max_age_ms >= NO_AGE_LIMIT_MS { .None } else { .Some(opts.max_age_ms) }
     let start: Anchor07 = match opts.start {
         .None => .Live { latest: true, max_age_ms },
-        .Some(group) => if max_age_ms.is_none() || opts.end.is_some() {
-            .Position { group, frame: 0 }
-        } else {
-            .Joined { group, frame: 0, max_age_ms }
-        },
+        .Some(group) => if max_age_ms.is_none() { .Position { group, frame: 0 } } else { .Joined { group, frame: 0, max_age_ms } },
     }
     let end: Option<Anchor07> = .None
     if opts.end is .Some(last) { end = .Some(.Position { group: last + 1, frame: 0 }) }
     SubRange07 { priority: opts.priority, start: .Some(start), end }
 }
 
-priv fn l7_subscribe(mut n: Node, si: u64, mut b: Bidi, message: Subscribe, opts: SubscribeUpdate, track: TrackId) fails { CodecError } {
+priv fn l7_subscribe(mut n: Node, si: u64, mut b: Bidi, message: Subscribe, move ranges: Vec<SubRange07>, track: TrackId) fails { CodecError } {
     encode_varint07(mut b.out, BidiType07.Subscribe.to_u64())
     encode_msg07(mut b.out, Subscribe07 {
         id: message.id,
         target: Target07.any(message.broadcast.clone()),
         track: message.track.clone(),
-        ranges: [l7_ask_range(opts)],
+        ranges: move ranges,
     })?
     // Only after this does the publisher close a subscription with an end by itself.
-    if opts.end.is_some() { b.fin = true }
+    if message.end.is_some() { b.fin = true }
     l7_ask_info(mut n, si, track)?
 }
 
-priv fn l7_update(mut n: Node, si: u64, ri: u64, bi: u64, opts: SubscribeUpdate) {
-    let old = l7_ask_range(n.sessions[si].recvs[ri].opts)
-    let new = l7_ask_range(opts)
-    let edit = SubscribeUpdate07 { remove: [], add: [], retune: [] }
-    let ages: Option<Option<u64>> = match (old.start, new.start) {
-        (.Some(.Live { .. }), .Some(.Live { max_age_ms, .. })) => .Some(max_age_ms),
+/// Whether a range can become another without moving its start, and the age limit that
+/// takes.
+priv fn l7_tuned_age(old: SubRange07, new: SubRange07) -> Option<Option<u64>> {
+    if old.end != new.end { return .None }
+    match (old.start, new.start) {
+        (.Some(.Live { latest: a, .. }), .Some(.Live { latest: b, max_age_ms })) if a == b => .Some(max_age_ms),
         (.Some(.Joined { group: a, .. }), .Some(.Joined { group: b, max_age_ms, .. })) if a == b => .Some(max_age_ms),
         (.Some(.Position { group: a, .. }), .Some(.Position { group: b, .. })) if a == b => .Some(.None),
+        (.Some(.Time { time: a }), .Some(.Time { time: b })) if a == b => .Some(.None),
         _ => .None,
     }
-    let range_id = n.sessions[si].recvs[ri].range_id
-    if ages is .Some(max_age_ms) && old.end == new.end {
-        edit.retune.push(Retune07 { range_id, priority: opts.priority, max_age_ms })
-    } else {
-        edit.remove.push(range_id)
-        edit.add.push(new)
+}
+
+priv fn l7_update(mut n: Node, si: u64, ri: u64, bi: u64, opts: SubscribeUpdate, ranges: Vec<SubRange07>) {
+    let edit = SubscribeUpdate07 { remove: [], add: [], retune: [] }
+    let asks: Vec<Asked07> = []
+    let next = n.sessions[si].recvs[ri].next_range
+    for range in ranges {
+        let kept = for a in n.sessions[si].recvs[ri].asks {
+            let .Some(max_age_ms) = l7_tuned_age(a.range, range) else { continue }
+            if a.range != range { edit.retune.push(Retune07 { range_id: a.id, priority: range.priority, order: range.order, max_age_ms }) }
+            asks.push(Asked07 { id: a.id, range: range.clone(), started: a.started, first: a.first })
+            break true
+        } else { false }
+        if kept { continue }
+        edit.add.push(range.clone())
+        asks.push(Asked07 { id: next, range: range.clone() })
+        next += 1
     }
-    if (try encode_msg07(mut n.sessions[si].bidis[bi].out, edit)).is_err() { return }
-    if !edit.add.is_empty() {
-        n.sessions[si].recvs[ri].range_id = n.sessions[si].recvs[ri].next_range
-        n.sessions[si].recvs[ri].next_range += 1
+    for a in n.sessions[si].recvs[ri].asks {
+        let kept = false
+        for b in asks { if b.id == a.id { kept = true } }
+        if !kept { edit.remove.push(a.id) }
     }
+    if !edit.remove.is_empty() || !edit.add.is_empty() || !edit.retune.is_empty() {
+        if (try encode_msg07(mut n.sessions[si].bidis[bi].out, edit)).is_err() { return }
+    }
+    n.sessions[si].recvs[ri].asks = move asks
+    n.sessions[si].recvs[ri].next_range = next
     n.sessions[si].recvs[ri].opts = opts
     node_limit_unsent(mut n, si)
 }
@@ -1325,9 +1756,15 @@ priv fn l7_on_reply(mut n: Node, si: u64, id: u64, reply: SubscribeReply07, now:
             if largest is .Largest { group, frame, .. } { n.sessions[si].recvs[ri].edge = .Some(Position { group, frame }) }
             n.sessions[si].recvs[ri].confirmed = true
             l7_mark_live(mut n, track)
+            let found: Option<u64> = .None
+            for i in 0..n.sessions[si].recvs[ri].asks.len() {
+                if n.sessions[si].recvs[ri].asks[i].id == range_id { found = .Some(i) }
+            }
             // An update may have replaced the range since.
-            if range_id != n.sessions[si].recvs[ri].range_id { return }
-            n.sessions[si].recvs[ri].first = start
+            let .Some(ai) = found else { return }
+            n.sessions[si].recvs[ri].asks[ai].started = true
+            n.sessions[si].recvs[ri].asks[ai].first = start
+            if !app && start is .Some(floor) && l7_kind_of(n.sessions[si].recvs[ri].asks[ai].range) == .Latest { l7_set_floor(mut n, track, floor) }
             let again = n.sessions[si].recvs[ri].started
             n.sessions[si].recvs[ri].started = true
             if !app || again { return }
@@ -1342,8 +1779,10 @@ priv fn l7_on_reply(mut n: Node, si: u64, id: u64, reply: SubscribeReply07, now:
         },
         .Drop { .. } | .Skip { .. } | .Old { .. } => {
             let (start, end, code) = l7_span(reply)
-            l7_reached(mut n, si, ri, end)
+            l7_settle(mut n.sessions[si].recvs[ri].settled, start, end)
             if app {
+                // Groups that never were are no loss.
+                if reply is .Skip { .. } { return }
                 n.events.push(.SubscribeDrop { conn, sub_id: id, start, end: end - 1, code })
             } else {
                 l7_pass_gone(mut n, track, reply)
@@ -1352,35 +1791,47 @@ priv fn l7_on_reply(mut n: Node, si: u64, id: u64, reply: SubscribeReply07, now:
     }
 }
 
-/// Notes how far a subscription got. At the end of the track only groups that were
-/// overtaken can be missing then.
-priv fn l7_reached(mut n: Node, si: u64, ri: u64, key: u64) {
-    n.sessions[si].recvs[ri].reach = std.num.max(n.sessions[si].recvs[ri].reach, key)
+/// Lets lite-04 subscribers of the live edge in, where the publisher says that it is.
+priv fn l7_set_floor(mut n: Node, track: TrackId, floor: u64) {
+    for s in mut n.sessions {
+        for v in mut s.serves {
+            if v.track != track || v.lite07 || v.ok_sent || v.opts.start.is_some() { continue }
+            v.floor = std.num.max(v.floor, floor)
+            v.queue.retain { item => item.key >= floor }
+        }
+    }
 }
 
-/// Waits no longer than needed for the groups before the end of a track.
+/// Waits no longer than needed for the groups before the end of a track: not at all
+/// once each is accounted for that the publisher started with.
 priv fn l7_hasten(mut r: Recv, now: std.time.Instant) {
     let .Some(last) = r.last else { return }
-    if r.reach < last { return }
-    if r.state is .Draining(until) { r.state = .Draining(std.num.min(until, now.ns.saturating_add(DRAIN_GRACE_NS))) }
+    let .Draining(until) = r.state else { return }
+    if last > 0 {
+        for a in r.asks {
+            if !a.started { return }
+            let .Some(first) = a.first else { continue }
+            let end = last
+            if a.range.end is .Some(.Position { group, .. }) { end = std.num.min(end, group) }
+            if !l7_gaps(r.settled, first, end).is_empty() { return }
+        }
+    }
+    r.state = .Draining(std.num.min(until, now.ns.saturating_add(DRAIN_GRACE_NS)))
 }
 
 // Groups
 
-/// Where a complete group ends, or None if nobody said that it is whole. Nothing
-/// starts between a group and its end.
+/// Where a whole group ends, or None if it isn't, or nobody said so. Nothing starts
+/// between a group and its end.
 priv fn l7_group_end(n: Node, id: GroupId) -> Option<u64> {
     let .Some(g) = n.origin.group(id) else { return .None }
     // Every group has a first frame, so lite-07 can't call this one whole.
-    if g.frames.is_empty() { return .None }
-    match n.ends.get_cloned(id) {
-        .Some(.Bare) => .None,
-        .Some(.At { end }) => .Some(end),
-        .None => {
-            let last = g.frames[g.frames.len() - 1].timestamp ?? 0
-            .Some(std.num.max(g.key.saturating_add(1), last))
-        },
-    }
+    if g.state != .Complete || g.frames.is_empty() { return .None }
+    if n.ends.get_cloned(id) is .Some(end) { return .Some(end) }
+    // A frame without a time has that of the one before.
+    let last = g.key
+    for f in g.frames { last = f.timestamp ?? last }
+    .Some(std.num.max(g.key.saturating_add(1), last))
 }
 
 priv fn l7_group_head(n: Node, si: u64, vi: u64, mut w: Writer) fails { CodecError } {
@@ -1388,6 +1839,7 @@ priv fn l7_group_head(n: Node, si: u64, vi: u64, mut w: Writer) fails { CodecErr
     encode_varint07(mut w.head, UniType07.Group.to_u64())
     encode_msg07(mut w.head, GroupHeader07 { subscribe_id: n.sessions[si].serves[vi].id, group_key: w.item.key, frame_start: first })?
     w.frame = first
+    w.stop = l7_stop_frame(n.sessions[si].serves[vi].ranges, w.item.key)
     w.clock = .Some(GroupClock07.new(w.item.key, first))
     w.timed = n.origin.track(n.sessions[si].serves[vi].track) is .Some(t) && t.info.timescale != 0
 }
@@ -1404,10 +1856,13 @@ priv fn l7_frame_head(mut w: Writer, span: FrameSpan) fails { CodecError } {
 }
 
 /// Queues GROUP_END behind the last frame. False means that it was already, or
-/// that this group gets none.
+/// that this group gets none: it isn't whole, or its reader gets only some of it.
 priv fn l7_queue_end(mut n: Node, si: u64, vi: u64, wi: u64) -> bool fails { CodecError } {
     let .Some(clock) = n.sessions[si].serves[vi].writers[wi].clock else { return false }
     if n.sessions[si].serves[vi].writers[wi].ended { return false }
+    if n.sessions[si].serves[vi].writers[wi].stop is .Some(stop) {
+        if n.origin.group(n.sessions[si].serves[vi].writers[wi].item.group) is .Some(g) && g.frames.len() > stop { return false }
+    }
     let .Some(end) = l7_group_end(n, n.sessions[si].serves[vi].writers[wi].item.group) else { return false }
     let delta = clock.encode_end(end)?
     n.sessions[si].serves[vi].writers[wi].ended = true
@@ -1451,12 +1906,14 @@ priv fn l7_feed_group(mut n: Node, si: u64, ri: u64, data: [u8], fin: bool, now:
                 let id = n.sessions[si].rxs[ri].group ?? fail .Internal
                 let key = n.sessions[si].rxs[ri].key
                 let sub = n.sessions[si].rxs[ri].sub ?? 0
-                if !n.ends.contains(id) || end.is_some() {
-                    n.ends.insert(id, if end is .Some(at) { .At { end: at } } else { .Bare })
+                if end is .Some(at) {
+                    node_rx_complete(mut n, si, ri)?
+                    n.ends.insert(id, at)
+                } else {
+                    node_rx_incomplete(mut n, si, ri)?
                 }
-                node_rx_complete(mut n, si, ri)?
                 if sess_recv(n.sessions[si], sub) is .Some(i) {
-                    l7_reached(mut n, si, i, std.num.max(end ?? 0, key.saturating_add(1)))
+                    l7_settle(mut n.sessions[si].recvs[i].settled, key, std.num.max(end ?? 0, key.saturating_add(1)))
                 }
                 return
             },

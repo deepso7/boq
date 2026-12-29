@@ -131,12 +131,21 @@ pub struct Track {
     pub largest: Option<Position> = .None
     pub ended: bool = false
     priv app_owned: bool = false
+    /// The highest key that was evicted.
+    priv evicted_key: Option<u64> = .None
     priv charged: u64 = 0
     priv groups: Vec<GroupEntry>
 }
 
 @derive(Copy, Eq, Show)
-pub enum GroupState { Receiving, Complete, Aborted }
+pub enum GroupState {
+    Receiving
+    Complete
+    Aborted
+    /// Its stream closed without saying that the group is whole. Another stream of
+    /// the same group may still bring the rest.
+    Incomplete
+}
 
 @derive(Copy, Eq, Show)
 pub struct FrameSpan {
@@ -337,8 +346,10 @@ pub fn Origin.end_track(mut o: Origin, id: TrackId) fails { OriginError } {
     o.tracks.data[i].demand = .Ended
 }
 
+/// InvalidCount means that the timescale exceeds MAX_VARINT, so no peer could be told.
 pub fn Origin.set_track_info(mut o: Origin, id: TrackId, info: TrackInfo) fails { OriginError } {
     let i = o.tracks.resolve(id.slot, id.gen)?
+    if info.timescale > MAX_VARINT { fail .InvalidCount }
     o.tracks.data[i].info = info
 }
 
@@ -375,6 +386,8 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
         let count = o.tracks.data[t].groups.len()
         o.tracks.data[t].latest_key = if count == 0 { .None } else { .Some(o.tracks.data[t].groups[count - 1].key) }
     }
+    let gone = o.groups.data[i].key
+    o.tracks.data[t].evicted_key = .Some(std.num.max(gone, o.tracks.data[t].evicted_key ?? 0))
     o.received -= o.groups.data[i].bytes.len()
     o.tracks.data[t].charged -= o.groups.data[i].charged
     o.charged -= o.groups.data[i].charged
@@ -598,6 +611,19 @@ pub fn Origin.abort_group(mut o: Origin, id: GroupId) fails { OriginError } {
     if o.groups.data[i].state != .Receiving { fail .ClosedGroup }
     origin_release_frame(mut o, id)
     o.groups.data[i].state = .Aborted
+}
+
+/// Ends a group that may lack frames. Only origin_reopen_group takes that back.
+priv fn origin_close_group(mut o: Origin, id: GroupId) fails { OriginError } {
+    o.finish_group(id)?
+    let i = o.groups.resolve(id.slot, id.gen)?
+    o.groups.data[i].state = .Incomplete
+}
+
+/// Lets another stream continue an incomplete group. Others stay as they are.
+priv fn origin_reopen_group(mut o: Origin, id: GroupId) {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return }
+    if o.groups.data[i].state == .Incomplete { o.groups.data[i].state = .Receiving }
 }
 
 // A cancelled stream may replay its prefix later. Keep only the bytes and spans.

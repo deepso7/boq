@@ -518,6 +518,8 @@ test "lite-07 subscribes with a live range, and reports what the publisher says"
         .Start { range_id: 0, start: .Some(3), largest: .Largest { group: 3, frame: 0, ended: false } },
         .Drop { start: 4, end: 6 },
         .Old { start: 7, end: 8, max_age_ms: 40 },
+        // No loss, as there never was such a group.
+        .Skip { start: 6, end: 7 },
     ])?, false)?
     let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 3, ["x"], true)?, true)?
     sim_run(mut s)?
@@ -530,8 +532,9 @@ test "lite-07 subscribes with a live range, and reports what the publisher says"
     let c = Cursor.new(data.view_of())
     let edit = decode_msg07<SubscribeUpdate07>(mut c)?
     assert edit.remove.is_empty() && edit.add.is_empty() && edit.retune == [Retune07 { range_id: 0, priority: 2, max_age_ms: .Some(90) }]
-    // The end waits for a group that is still to come, but not forever.
-    sim_add(mut s, 9, 0, id, wire07_replies([.End { group: 10 }])?, false)?
+    assert sim_count(s, 0, { e => e is .SubscribeDrop { .. } }) == 2
+    // The end waits for a group that is still to come, but not once all are there.
+    sim_add(mut s, 9, 0, id, wire07_replies([.Skip { start: 8, end: 9 }, .End { group: 10 }])?, false)?
     sim_run(mut s)?
     sim_wait(mut s, 1000)?
     assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 0
@@ -758,4 +761,281 @@ test "lite-07 session survives whatever a peer sends" (seed: u64) {
             assert s.nodes[0].origin().announcements(Path.empty(), .None).len() == 1
         }
     }
+}
+
+// Findings of review
+
+/// What the peer hears of a request: the group and frame keys of each stream since.
+priv fn hear07_groups(mut s: Sim, conn: u64, at: u64, skip: u64) -> Vec<(u64, std.bytes.Bytes)> fails { LinkError, CodecError } {
+    let out: Vec<(u64, std.bytes.Bytes)> = []
+    for id in sim_streams(s, conn, 0, .Uni)[2 + skip..] {
+        let (data, _) = sim_hear(mut s, at, conn, id)?
+        let c = Cursor.new(data.view_of()[1..])
+        let header = decode_msg07<GroupHeader07>(mut c)?
+        out.push((header.group_key, move data))
+    }
+    out
+}
+
+priv fn wire07_update(remove: Vec<u64>, add: Vec<SubRange07>) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, SubscribeUpdate07 { remove: remove.clone(), add: add.clone(), retune: [] })?
+    out
+}
+
+priv fn position07(group: u64, frame: u64) -> Option<Anchor07> { .Some(.Position { group, frame }) }
+
+priv fn prefix07(text: str) -> PrefixAdd07 fails { PathError } { PrefixAdd07 { prefix: Path.parse(text)?, hidden: false } }
+
+test "lite-07 limits all prefixes that a peer watches, not those of one edit" {
+    let s = sim_solo07(NodeConfig { limits: ResourceLimits { max_announcements: 2 } })?
+    let up = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [
+        .Request { request: AnnounceRequest07 { remove: [], add: [prefix07("a")?, prefix07("b")?] } },
+        // What goes makes room in the same edit.
+        .Request { request: AnnounceRequest07 { remove: [0], add: [prefix07("c")?] } },
+    ])?, false)?
+    sim_run(mut s)?
+    assert !s.link.conns[0].closed && s.nodes[0].sessions[0].ann.asks.len() == 2
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Request { request: AnnounceRequest07 { remove: [], add: [prefix07("d")?] } }])?, false)?
+    expect_refused(mut s)?
+}
+
+test "lite-07 splits an edit that is too long for one message" {
+    let long = ""
+    for _ in 0..4000 { long.push("x") }
+    let s = sim_solo07(NodeConfig {})?
+    s.link.conns[0].window = 1_000_000
+    let _ = s.nodes[0].watch_announcements(0, Path.parse("first")?)?
+    sim_run(mut s)?
+    let _ = hear07_control(mut s)?
+    for i in 0..40 { let _ = s.nodes[0].watch_announcements(0, Path.parse("$i$long")?)? }
+    let up = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [.Ok, .Synced { prefix_id: 0 }])?, false)?
+    let said = hear07_more(mut s)?
+    assert !s.link.conns[0].closed && said.len() == 3
+    let count: u64 = 0
+    for i in 0..said.len() {
+        let .Request { request } = said[i] else { fail NotFound {} }
+        assert request.more == (i + 1 < said.len())
+        for a in request.add {
+            assert a.prefix.as_str() == "$count$long"
+            count += 1
+        }
+    }
+    assert count == 40
+    // One answer is for all of it.
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Ok, .Synced { prefix_id: 40 }])?, false)?
+    sim_run(mut s)?
+    assert !s.link.conns[0].closed && s.nodes[0].sessions[0].ann.editing.is_none()
+    // A node takes such an edit too.
+    let s = sim_pair07()
+    let _ = s.nodes[1].watch_announcements(0, Path.parse("first")?)?
+    for i in 0..40 { let _ = s.nodes[1].watch_announcements(0, Path.parse("$i$long")?)? }
+    let _ = s.nodes[0].publish_broadcast(Path.parse("39$long/a")?)?
+    sim_run(mut s)?
+    assert !s.link.conns[0].closed && heard07(s, "39$long/a", true) == 1
+}
+
+test "lite-07 connection ends with its announce stream" {
+    let s = sim_solo07(NodeConfig {})?
+    s.link.at = 9
+    s.link.stop(0, sim_streams(s, 0, 0, .Uni)[1], .Cancelled)
+    expect_refused(mut s)?
+    assert (try s.nodes[0].watch_announcements(0, Path.empty())).is_err()
+}
+
+test "lite-07 opens its announce stream even after a goaway" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+    s.link.conns[conn].max_uni = 1
+    let _ = sim_say(mut s, 9, conn, .Bidi, wire07_bidi(.Goaway, Goaway07 { uri: "" })?, true)?
+    sim_run(mut s)?
+    assert !s.link.conns[conn].closed && sim_streams(s, conn, 0, .Uni).len() == 1
+    let _ = sim_hear(mut s, 9, conn, sim_streams(s, conn, 0, .Uni)[0])?
+    sim_run(mut s)?
+    assert !s.link.conns[conn].closed && sim_streams(s, conn, 0, .Uni).len() == 2
+}
+
+test "lite-07 ends a group at the time that its last frame inherits" {
+    let s = sim_pair07()
+    let track = sim_publish(mut s, 0, "a")?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let g = s.nodes[0].begin_group(track, 500, sim_time(s))?
+    for at in [500u64, 533] { let _ = s.nodes[0].publish_frame_at(g, "x", at)? }
+    let _ = s.nodes[0].publish_frame(g, "y")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    assert s.link.resets.is_empty()
+    let .GroupEnded { group_id, .. } = s.logs[1][sim_when(s, 1, { e => e is .GroupEnded { .. } })?] else { fail NotFound {} }
+    let .Some(copy) = s.nodes[1].origin().group(group_id) else { fail NotFound {} }
+    assert copy.state == .Complete && [f.timestamp for f in copy.frames] == [.Some(500), .Some(533), .Some(533)]
+    assert s.nodes[1].ends.get_cloned(group_id) == .Some(533)
+}
+
+test "lite-07 sends an ascending range oldest first, and others newest first" {
+    for order in [GroupOrder07.Ascending, .Descending] {
+        let s = sim_solo07(NodeConfig {})?
+        let track = sim_publish(mut s, 0, "a")?
+        for key in 1..=4 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+        let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { order, start: position07(1, 0) }])?, false)?
+        sim_run(mut s)?
+        let ids = sim_streams(s, 0, 0, .Uni)[2..].to_vec()
+        let ranks: Vec<i64> = []
+        for x in s.link.conns[0].streams { if ids.contains(x.id) { ranks.push(x.halves[0].priority) } }
+        // Whichever goes first is the most urgent to the transport too.
+        assert ranks == [0, -1, -2, -3]
+        let keys = [g.0 for g in hear07_groups(mut s, 0, 9, 0)?]
+        assert keys == (if order is .Ascending { [1u64, 2, 3, 4] } else { [4u64, 3, 2, 1] })
+    }
+}
+
+test "lite-07 retune changes the order of what is still to be sent" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    for key in 1..=3 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    s.link.conns[0].max_uni = 2
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0) }])?, false)?
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, SubscribeUpdate07 { remove: [], add: [], retune: [Retune07 { range_id: 0, order: .Ascending }] })?
+    sim_add(mut s, 9, 0, id, out, false)?
+    sim_run(mut s)?
+    s.link.conns[0].max_uni = 100
+    s.link.conns[0].refused.push((0, .Uni))
+    sim_run(mut s)?
+    assert [g.0 for g in hear07_groups(mut s, 0, 9, 0)?] == [1, 2, 3]
+}
+
+test "lite-07 stops at the frame a range ends before, and calls no slice whole" {
+    for whole in [true, false] {
+        let s = sim_solo07(NodeConfig {})?
+        let track = sim_publish(mut s, 0, "a")?
+        let _ = sim_group(mut s, 0, track, 4, ["p", "q"])?
+        let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+        for text in ["a", "b", "c"] { let _ = s.nodes[0].publish_frame(g, std.bytes.of_str(text))? }
+        // A slice needs no more of its group than its own frames.
+        if whole { s.nodes[0].finish_group(g)? }
+        let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(4, 0), end: position07(5, 2) }])?, true)?
+        sim_run(mut s)?
+        let got = hear07_groups(mut s, 0, 9, 0)?
+        assert got.len() == 2
+        assert got[0].1.view_of() == wire07_group(0, 5, ["a", "b"], false)?.view_of()
+        assert got[1].1.view_of() == wire07_group(0, 4, ["p", "q"], true)?.view_of()
+        sim_wait(mut s, 5)?
+        let (said, fin) = hear07_replies(mut s, id)?
+        assert fin && said.len() == 1 && s.nodes[0].sessions[0].serves.is_empty()
+        for r in s.link.resets { assert r.by != 0 }
+    }
+}
+
+test "lite-07 sends a group whole if another range goes on past the slice" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_group(mut s, 0, track, 5, ["a", "b", "c"])?
+    let ranges: Vec<SubRange07> = [SubRange07 { end: position07(5, 2) }, SubRange07 { start: position07(5, 0) }, SubRange07 { start: position07(5, 2), end: position07(5, 2) }]
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
+    sim_run(mut s)?
+    assert hear07_groups(mut s, 0, 9, 0)?[0].1.view_of() == wire07_group(0, 5, ["a", "b", "c"], true)?.view_of()
+    let (said, _) = hear07_replies(mut s, id)?
+    assert said.len() == 3 && said[2] is .Start { range_id: 2, start: .None, .. }
+}
+
+test "lite-07 finishes a live range whose end the track jumped over" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(LIVE07), end: position07(5, 0) }])?, true)?
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies(mut s, id)?
+    assert said.is_empty() && !fin
+    let _ = sim_group(mut s, 0, track, 10, ["x"])?
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies(mut s, id)?
+    assert said == [.Start { range_id: 0, start: .None, largest: .Largest { group: 10, frame: 0, ended: true } }] && fin
+    assert s.nodes[0].sessions[0].serves.is_empty() && sim_streams(s, 0, 0, .Uni).len() == 2
+}
+
+test "lite-07 keeps history that no age limit covers beside a live range with one" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    for key in 1..=5 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    s.link.conns[0].max_uni = 2
+    let now: Option<Anchor07> = .Some(.Live { latest: true, max_age_ms: .Some(0) })
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0), end: position07(6, 0) }, SubRange07 { start: now }])?, false)?
+    sim_run(mut s)?
+    for key in 6..=7 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    sim_wait(mut s, 100)?
+    // Both cover 5. Only what the live range alone does got too old.
+    let (said, _) = hear07_replies(mut s, id)?
+    assert [r for r in said if r is .Drop { .. }] == [.Drop { start: 6, end: 7 }]
+    s.link.conns[0].max_uni = 100
+    s.link.conns[0].refused.push((0, .Uni))
+    sim_run(mut s)?
+    assert [g.0 for g in hear07_groups(mut s, 0, 9, 0)?] == [7, 5, 4, 3, 2, 1]
+}
+
+test "lite-07 asks for exact groups with an age limit" {
+    let opts = SubscribeUpdate { start: .Some(2), end: .Some(4), max_age_ms: 70, ..VIDEO }
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, opts, TrackInfo07 { priority: 0 })?
+    let (data, fin) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of()[1..])
+    let ask = decode_msg07<Subscribe07>(mut c)?
+    assert fin && ask.ranges == [SubRange07 { start: .Some(.Joined { group: 2, frame: 0, max_age_ms: .Some(70) }), end: position07(5, 0) }]
+    // The publisher holds itself to both.
+    let s = sim_pair07()
+    let track = sim_publish(mut s, 0, "a")?
+    for key in 1..=6 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    let _ = sim_subscribe(mut s, 1, 0, "a", opts)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves.is_empty() || s.nodes[0].sessions[0].serves[0].opts.max_age_ms == 70
+    assert sim_count(s, 1, { e => e is .SubscribeOk { start: .Some(2), end: .Some(4), max_age_ms: 70, .. } }) == 1
+    let got = sim_frames(s, 1, 0)
+    got.sort()
+    assert got == ["2:x", "3:x", "4:x"]
+}
+
+test "lite-07 waits for groups before the end that nobody accounted for" {
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, VIDEO, TrackInfo07 { priority: 0 })?
+    let edge: Edge07 = .Largest { group: 8, frame: 0, ended: true }
+    sim_add(mut s, 9, 0, id, wire07_replies([.Start { range_id: 0, start: .Some(8), largest: edge }, .End { group: 11 }])?, false)?
+    for key in [8u64, 10] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    sim_wait(mut s, 2000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 0
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 9, ["late"], true)?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, 0) == ["8:x", "10:x", "9:late"]
+    sim_wait(mut s, 250)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 1
+}
+
+test "lite-07 publisher names the gaps before it ends a track" {
+    let s = sim_solo07(NodeConfig { origin_limits: OriginLimits { max_groups_per_track: 2 } })?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: .Some(LIVE07) }])?
+    for key in [5u64, 9, 12, 20] {
+        let _ = sim_group(mut s, 0, track, key, ["x"])?
+        sim_run(mut s)?
+        let _ = hear07_groups(mut s, 0, 9, sim_streams(s, 0, 0, .Uni).len() - 3)?
+    }
+    let _ = hear07_replies(mut s, id)?
+    s.nodes[0].end_track(track)?
+    sim_run(mut s)?
+    sim_wait(mut s, 5)?
+    let (said, _) = hear07_replies(mut s, id)?
+    // Only of what it never had to drop it knows that there never was more.
+    assert said == [.Drop { start: 6, end: 9 }, .Skip { start: 10, end: 12 }, .Skip { start: 13, end: 20 }, .End { group: 21 }]
+}
+
+test "lite-07 spans of groups merge, and stay few" {
+    let spans: Vec<W07Span> = []
+    for (a, b) in [(10u64, 12u64), (20, 22), (12, 13), (5, 6), (21, 30), (6, 6)] { l7_settle(mut spans, a, b) }
+    assert [(x.start, x.end) for x in spans] == [(5, 6), (10, 13), (20, 30)]
+    assert [(x.start, x.end) for x in l7_gaps(spans, 4, 32)] == [(4, 5), (6, 10), (13, 20), (30, 32)]
+    assert l7_gaps(spans, 20, 30).is_empty() && l7_gaps(spans, 9, 9).is_empty()
+    l7_settle(mut spans, 0, 40)
+    assert [(x.start, x.end) for x in spans] == [(0, 40)]
+    for i in 0..3000 { l7_settle(mut spans, 100 + i * 2, 101 + i * 2) }
+    assert spans.len() == MAX_SPANS && spans[0].start == 0
 }

@@ -58,6 +58,8 @@ pub enum NodeEvent {
     SubscribeDrop { conn: u64, sub_id: u64, start: u64, end: u64, code: u64 }
     GroupStarted { conn: u64, sub_id: u64, group_id: GroupId, key: u64 }
     FrameReceived { conn: u64, sub_id: u64, group_id: GroupId, frame_idx: u64, size: u64 }
+    /// Its stream is over. A lite-07 publisher may leave the group .Incomplete, as its
+    /// state in the origin says.
     GroupEnded { conn: u64, sub_id: u64, group_id: GroupId }
     /// The publisher finished, and nothing more will arrive.
     TrackEnded { conn: u64, sub_id: u64 }
@@ -81,8 +83,8 @@ pub struct Node {
     priv detached: Vec<GroupId>
     priv next_key: u64 = 0
     priv turn: u64 = 0
-    /// How lite-07 groups ended, where their frames don't tell.
-    priv ends: Map<GroupId, GroupEnd07>
+    /// Where lite-07 publishers said that whole groups end.
+    priv ends: Map<GroupId, u64>
     /// What set_setup was told, by connection.
     priv setups: Map<u64, Given07>
     /// Tells our broadcasts from those of the same name that others publish.
@@ -325,7 +327,7 @@ priv fn node_has_work(n: Node, s: Session) -> bool {
         if node_rx_ready(n, r) { return true }
     }
     for v in s.serves {
-        if (s.ack_retry == std.u64.MAX && node_finish_pending(n, v)) || node_is_served(s, v) { return true }
+        if (s.ack_retry == std.u64.MAX && v.quiet.is_none() && node_finish_pending(n, v)) || node_is_served(s, v) { return true }
     }
     !s.media_blocked && sess_pick(s, n.origin, n.config.max_active_writers).is_some()
 }
@@ -337,9 +339,9 @@ pub fn Node.next_deadline(n: Node, now: std.time.Instant) -> Option<std.time.Ins
     for s in n.sessions {
         if s.lost { continue }
         for v in s.serves {
-            let limit = sess_age_limit(v)
-            for item in v.queue { best = std.num.min(best, sess_expiry(item, limit) ?? std.u64.MAX) }
-            for w in v.writers { best = std.num.min(best, sess_expiry(w.item, limit) ?? std.u64.MAX) }
+            for item in v.queue { best = std.num.min(best, sess_expiry(item, sess_age_limit(v, item.key)) ?? std.u64.MAX) }
+            for w in v.writers { best = std.num.min(best, sess_expiry(w.item, sess_age_limit(v, w.item.key)) ?? std.u64.MAX) }
+            if v.quiet is .Some(until) && node_finish_pending(n, v) { best = std.num.min(best, until) }
         }
         best = std.num.min(best, s.ack_retry)
         best = std.num.min(best, s.finished_deadline)
@@ -405,7 +407,8 @@ pub fn Node.publish_frame_at(mut n: Node, group: GroupId, payload: [u8], timesta
 }
 
 /// Describes a track of ours. Subscribers learn it once, so do this right after
-/// ensure_track. With a timescale, frames have times.
+/// ensure_track. With a timescale, frames have times. InvalidCount means that it
+/// exceeds MAX_VARINT.
 pub fn Node.set_track_info(mut n: Node, track: TrackId, info: TrackInfo) fails { OriginError } {
     n.origin.set_track_info(track, info)?
 }
@@ -751,24 +754,29 @@ priv fn node_subscribe(
     }
     let b = node_bidi(mut n, .RecvSub)
     b.sub = id
+    let asks: Vec<Asked07> = []
     if n.sessions[si].version == .Lite07 {
-        l7_subscribe(mut n, si, mut b, message, opts, track)?
+        let ranges: Vec<SubRange07> = if app { [l7_ask_range(opts)] } else { l7_demand(n, track) }
+        for range in ranges { asks.push(Asked07 { id: asks.len(), range: range.clone() }) }
+        l7_subscribe(mut n, si, mut b, message, move ranges, track)?
     } else {
         encode_varint(mut b.out, BidiType.Subscribe.to_u64())?
         encode_message(mut b.out, message, n.sessions[si].version)?
     }
     n.sessions[si].next_sub += 1
-    n.sessions[si].recvs.push(Recv { id, app, broadcast, track, opts })
+    n.sessions[si].recvs.push(Recv { id, app, broadcast, track, opts, next_range: asks.len(), asks: move asks })
     n.sessions[si].bidis.push(move b)
     id
 }
 
 priv fn node_update(mut n: Node, si: u64, ri: u64, opts: SubscribeUpdate) {
-    if n.sessions[si].recvs[ri].opts == opts { return }
+    let lite07 = n.sessions[si].version == .Lite07
+    if !lite07 && n.sessions[si].recvs[ri].opts == opts { return }
     let .Some(bi) = sess_bidi_of_recv(n.sessions[si], n.sessions[si].recvs[ri].id) else { return }
     if n.sessions[si].bidis[bi].fin { return }
-    if n.sessions[si].version == .Lite07 {
-        l7_update(mut n, si, ri, bi, opts)
+    if lite07 {
+        let ranges: Vec<SubRange07> = if n.sessions[si].recvs[ri].app { [l7_ask_range(opts)] } else { l7_demand(n, n.sessions[si].recvs[ri].track) }
+        l7_update(mut n, si, ri, bi, opts, ranges)
         return
     }
     let encoded = try encode_message(mut n.sessions[si].bidis[bi].out, opts, n.sessions[si].version)
@@ -1020,7 +1028,7 @@ priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, no
     let previous = v.newest
     if node_is_fresh(n, track) { node_offer_cached(n, mut v, now) }
     if previous != v.newest { v.latest_fin = .None }
-    sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v.bidi, v.newest, sess_age_limit(v), now.ns)
+    sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v, now.ns)
     n.sessions[si].serves.push(move v)
     node_demand(mut n, track)
 }
@@ -1063,10 +1071,7 @@ priv fn node_pass_drop(mut n: Node, track: TrackId, reply: SubscribeReply) {
             if n.sessions[si].serves[vi].track != track { continue }
             if n.sessions[si].serves[vi].finishing { continue }
             if n.sessions[si].serves[vi].lite07 {
-                // Before a start, the subscriber expects none of them.
-                if reply is .Drop { start, end, .. } && n.sessions[si].serves[vi].ok_sent {
-                    l7_reply(mut n, si, vi, .Drop { start, end: end.saturating_add(1) })
-                }
+                if reply is .Drop { start, end, .. } { l7_name_gone(mut n, si, vi, .Drop { start, end: end.saturating_add(1) }) }
                 continue
             }
             node_acknowledge(mut n, si, vi)
@@ -1160,11 +1165,16 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
     if lite07 { l7_tell_stale(mut n, si, vi, now.ns) }
     sess_expire(mut n.sessions[si], mut n.origin, vi, now.ns)
     if lite07 {
-        l7_answer(mut n, si, vi)
-    } else if !n.sessions[si].serves[vi].ok_sent && (local || demand == .Live || demand == .Ended) {
+        l7_answer(mut n, si, vi, now)
+    } else if !n.sessions[si].serves[vi].ok_sent && !l7_awaits_floor(n, n.sessions[si].serves[vi]) && (local || demand == .Live || demand == .Ended) {
         node_acknowledge(mut n, si, vi)
     }
     if node_finish_pending(n, n.sessions[si].serves[vi]) {
+        if lite07 && l7_awaits_more(n, n.sessions[si].serves[vi]) {
+            let until = n.sessions[si].serves[vi].quiet ?? now.ns.saturating_add(DRAIN_GRACE_NS)
+            n.sessions[si].serves[vi].quiet = .Some(until)
+            if until > now.ns { return }
+        }
         // ACKs need not produce a Writable event.
         if !node_can_finish(n.sessions[si], key) {
             n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000)
@@ -1373,7 +1383,8 @@ priv fn node_go_away(mut n: Node, si: u64) {
     for v in mut n.sessions[si].serves { v.queue.clear() }
     let waiting: Vec<u64> = []
     for b in n.sessions[si].bidis {
-        if b.stream.is_none() { waiting.push(b.key) }
+        // Every lite-07 connection has our control streams, however short it is.
+        if b.stream.is_none() && !sess_is_uni(b) { waiting.push(b.key) }
     }
     for key in waiting { node_bidi_gone(mut n, si, key, StreamCode.GoingAway.to_u64() ?? 0) }
 }
@@ -1405,7 +1416,12 @@ priv fn node_bidi_gone(mut n: Node, si: u64, key: u64, code: u64) {
     let sub = n.sessions[si].bidis[bi].sub
     match n.sessions[si].bidis[bi].kind {
         .Typing | .ServeAnnounce | .Goaway => (),
-        .SendSetup | .SendAnnounce | .ServeTrack | .ServeAuth => (),
+        .SendSetup | .ServeTrack | .ServeAuth => (),
+        // Without it neither side can announce or ask any more, and there is no second.
+        .SendAnnounce => {
+            sess_refuse(mut n.sessions[si], .ProtocolViolation)
+            return
+        },
         .AskTrack => if n.sessions[si].bidis[bi].track is .Some(track) && l7_info(n.sessions[si], track).is_none() {
             l7_info_failed(mut n, si, track, StreamCode.from_u64(code) ?? .Internal)
         },
@@ -1547,7 +1563,7 @@ priv fn node_lose_group(mut n: Node, si: u64, ri: u64, code: u64) {
     let .Some(sub_id) = rx.sub else { return }
     let .Some(i) = sess_recv(n.sessions[si], sub_id) else { return }
     let key = rx.key
-    l7_reached(mut n, si, i, key.saturating_add(1))
+    l7_settle(mut n.sessions[si].recvs[i].settled, key, key.saturating_add(1))
     if n.sessions[si].recvs[i].app {
         n.events.push(.SubscribeDrop { conn: n.sessions[si].conn, sub_id, start: key, end: key, code })
     } else if rx.group.is_none() {
@@ -1673,6 +1689,26 @@ priv fn node_rx_complete(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
     assert removed.is_ok()
 }
 
+/// Closes a received group that its publisher gave up, and forgets its stream.
+priv fn node_rx_incomplete(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
+    let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+    if node_is_app(n, si, ri) {
+        n.events.push(.GroupEnded { conn: n.sessions[si].conn, sub_id: n.sessions[si].rxs[ri].sub ?? 0, group_id: id })
+    }
+    n.sessions[si].acts.push(.Forget(n.sessions[si].rxs[ri].stream))
+    let removed = try n.sessions[si].rxs.remove(ri)
+    assert removed.is_ok()
+    // Another stream may still bring more of it.
+    if node_attached(n.sessions[si], id) { return }
+    let .Some(g) = n.origin.group(id) else { return }
+    if g.state != .Receiving { return }
+    // An earlier stream can have left a frame unfinished that this one lacks.
+    if (try origin_close_group(mut n.origin, id)).is_err() {
+        let aborted = try n.origin.abort_group(id)
+        assert aborted.is_ok()
+    }
+}
+
 /// The frame a group stream is at, if the origin has it already.
 priv fn node_known_frame(n: Node, si: u64, ri: u64) -> Option<FrameSpan> {
     let id = n.sessions[si].rxs[ri].group?
@@ -1687,7 +1723,11 @@ priv fn node_on_header(mut n: Node, si: u64, ri: u64, header: GroupHeader, now: 
     let (app, track) = (n.sessions[si].recvs[i].app, n.sessions[si].recvs[i].track)
     let id = match try n.origin.begin_group(track, key, now) {
         .Ok(id) => id,
-        .Err(.DuplicateGroup) => node_known_group(n, track, key)?,
+        .Err(.DuplicateGroup) => {
+            let known = node_known_group(n, track, key)?
+            origin_reopen_group(mut n.origin, known)
+            known
+        },
         .Err(error) => {
             // A rejected header still identifies the lost range.
             n.sessions[si].rxs[ri].sub = .Some(sub_id)
@@ -1854,20 +1894,26 @@ priv fn node_settle_writers<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) 
         while wi < n.sessions[si].serves[vi].writers.len() {
             let group = n.sessions[si].serves[vi].writers[wi].item.group
             let wrote_all = false
-            let complete = false
+            let closed = false
+            let cut = false
             let count: u64 = 0
             if n.origin.group(group) is .Some(g) {
                 wrote_all = sess_wrote_all(n.sessions[si].serves[vi].writers[wi], g)
-                complete = g.state == .Complete
-                count = g.frames.len()
+                closed = sess_closed(n.sessions[si].serves[vi].writers[wi], g)
+                cut = node_cuts_short(n.sessions[si].serves[vi].writers[wi], g.state)
+                count = sess_frames(n.sessions[si].serves[vi].writers[wi], g)
             }
             if wrote_all {
                 n.sessions[si].serves[vi].writers[wi].frame = count
                 n.sessions[si].serves[vi].writers[wi].offset = 0
                 n.sessions[si].serves[vi].writers[wi].sized = false
             }
-            if !wrote_all || !complete {
+            if !wrote_all || !closed {
                 wi += 1
+                continue
+            }
+            if cut {
+                node_cut_group(mut n, si, vi, wi)
                 continue
             }
             // A lite-07 group says so itself when it is whole, in a few more bytes.
@@ -1987,10 +2033,12 @@ priv fn node_priorities<L: Link + ?Discard>(mut s: Session, mut l: L) {
     for vi in 0..s.serves.len() {
         if !s.serves[vi].priority_changed { continue }
         s.serves[vi].priority_changed = false
-        let streams: Vec<(u64, u64)> = []
-        for w in s.serves[vi].writers { streams.push((w.item.key, w.stream)) }
-        for f in s.finished { if f.bidi == s.serves[vi].bidi { streams.push((f.item.key, f.stream)) } }
-        streams.sort()
+        let streams: Vec<(Rank, u64)> = []
+        for w in s.serves[vi].writers { streams.push((sess_rank(s.serves[vi], w.item.key), w.stream)) }
+        for f in s.finished { if f.bidi == s.serves[vi].bidi { streams.push((sess_rank(s.serves[vi], f.item.key), f.stream)) } }
+        streams.sort_by { a, b =>
+            if sess_outranks(b.0, a.0) { .Less } else if sess_outranks(a.0, b.0) { .Greater } else { .Equal }
+        }
         let base = s.serves[vi].opts.priority.to_i64() * (1i64 << 55)
         // Equal-priority subscriptions share the same top rank regardless of backlog.
         for i in 0..streams.len() {
@@ -2025,6 +2073,7 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
     }
     n.sessions[si].serves[vi].priority_changed = true
     n.sessions[si].serves[vi].sent.push(item.group)
+    if n.sessions[si].serves[vi].lite07 { l7_settle(mut n.sessions[si].serves[vi].named, item.key, item.key.saturating_add(1)) }
     n.sessions[si].serves[vi].writers.push(move w)
     .Some(n.sessions[si].serves[vi].writers.len() - 1)
 }
@@ -2041,6 +2090,17 @@ priv fn node_group_head(n: Node, si: u64, vi: u64, mut w: Writer) fails { CodecE
     let header = GroupHeader { subscribe_id: n.sessions[si].serves[vi].id, group_key: w.item.key }
     encode_varint(mut w.head, UniType.Group.to_u64())?
     encode_message(mut w.head, header, n.sessions[si].version)?
+}
+
+/// Whether a reader would take the end of a stream for that of a whole group. Only
+/// lite-07 can say that it isn't.
+priv fn node_cuts_short(w: Writer, state: GroupState) -> bool { state == .Incomplete && w.clock.is_none() }
+
+/// Fails such a stream. The reset can overtake its header, so the group is named too.
+priv fn node_cut_group(mut n: Node, si: u64, vi: u64, wi: u64) {
+    let key = n.sessions[si].serves[vi].writers[wi].item.key
+    sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Internal)
+    node_reply(mut n, si, vi, .Drop { start: key, end: key, code: StreamCode.Internal.to_u64() ?? 0 })
 }
 
 /// Writes at most max bytes of a group, and returns how many. Unless it reaches
@@ -2068,14 +2128,22 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             }
             continue
         }
-        let (state, count) = if n.origin.group(group) is .Some(g) { (g.state, g.frames.len()) } else { (GroupState.Aborted, 0u64) }
+        let (state, count, closed) = if n.origin.group(group) is .Some(g) {
+            (g.state, sess_frames(n.sessions[si].serves[vi].writers[wi], g), sess_closed(n.sessions[si].serves[vi].writers[wi], g))
+        } else {
+            (GroupState.Aborted, 0u64, true)
+        }
         if state == .Aborted {
             sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
             return total
         }
         let (frame, offset) = (n.sessions[si].serves[vi].writers[wi].frame, n.sessions[si].serves[vi].writers[wi].offset)
         if frame >= count {
-            if state != .Complete { return total }
+            if !closed { return total }
+            if node_cuts_short(n.sessions[si].serves[vi].writers[wi], state) {
+                node_cut_group(mut n, si, vi, wi)
+                return total
+            }
             let .Ok(queued) = try l7_queue_end(mut n, si, vi, wi) else {
                 sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Internal)
                 return total
@@ -2127,6 +2195,9 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
     let removed = try n.sessions[si].serves[vi].writers.swap_remove(wi)
     assert removed.is_ok()
     let conn = n.sessions[si].conn
+    if n.sessions[si].serves[vi].lite07 {
+        l7_settle(mut n.sessions[si].serves[vi].named, item.key, l7_group_end(n, item.group) ?? item.key)
+    }
     l.finish(conn, stream)
     let .Some(charge) = l.send_buffered(conn, stream) else {
         n.sessions[si].serves[vi].priority_changed = true
@@ -2134,7 +2205,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         return
     }
     let bidi = n.sessions[si].serves[vi].bidi
-    let limit = sess_age_limit(n.sessions[si].serves[vi])
+    let limit = sess_age_limit(n.sessions[si].serves[vi], item.key)
     if item.superseded.is_none() { n.sessions[si].serves[vi].latest_fin = .Some(stream) }
     n.sessions[si].finished_bytes += charge
     if sess_expiry(item, limit) is .Some(at) {
@@ -2153,7 +2224,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
 /// group still needed for fanout. A stalled peer cannot grow a second cache.
 priv fn node_trim_history(mut n: Node, id: GroupId) {
     let .Some(g) = n.origin.group(id) else { return }
-    if g.readers != 0 || g.state != .Complete || n.origin.latest_group(g.track) == .Some(id) { return }
+    if g.readers != 0 || g.state == .Receiving || g.state == .Aborted || n.origin.latest_group(g.track) == .Some(id) { return }
     for s in n.sessions {
         for v in s.serves {
             if v.track != g.track { continue }
