@@ -528,3 +528,110 @@ test "relay asks a lite-04 publisher for all it has when history and the live ed
     got.sort()
     assert got.contains(10) && got.contains(11) && got.contains(100)
 }
+
+/// Groups received by subscriber 8 on connection 1, paired as (subscribe_id, group_key).
+priv fn down07_sub_keys(mut s: Sim) -> Vec<(u64, u64)> fails { LinkError, CodecError } {
+    let out: Vec<(u64, u64)> = []
+    for id in sim_streams(s, 1, 0, .Uni)[2..] {
+        let (data, _) = sim_hear(mut s, 8, 1, id)?
+        let c = Cursor.new(data.view_of()[1..])
+        let header = decode_msg07<GroupHeader07>(mut c)?
+        out.push((header.subscribe_id, header.group_key))
+    }
+    out
+}
+
+test "lite-07 relay places distinct time starts separately on a cold relay" {
+    let s = sim_middle07()?
+    let id0 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(.Time { time: 15 }) }])?, false)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == [SubRange07 { start: .Some(.Time { time: 15 }) }]
+    let id1 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: .Some(.Time { time: 35 }) }])?, false)?
+    sim_run(mut s)?
+    let (data, _) = sim_hear(mut s, 9, 0, up)?
+    let c = Cursor.new(data.view_of())
+    let edit = decode_msg07<SubscribeUpdate07>(mut c)?
+    assert edit.remove.is_empty() && edit.retune.is_empty() && edit.add == [SubRange07 { start: .Some(.Time { time: 35 }) }]
+    // Start(10) for Time(15) arrives before any groups and before Time(35)'s Start.
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(10), largest: largest07(30) }])?, false)?
+    sim_run(mut s)?
+    let (said0, _) = hear07_replies07(mut s, id0)?
+    let (said1_early, _) = hear07_replies07(mut s, id1)?
+    assert said0 == [.Start { range_id: 0, start: .Some(10), largest: unseen07(30) }]
+    assert said1_early.is_empty()
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 1, start: .Some(30), largest: largest07(30) }])?, false)?
+    for key in [10u64, 20, 30] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    let (said1, _) = hear07_replies07(mut s, id1)?
+    assert said1 == [.Start { range_id: 0, start: .Some(30), largest: largest07(30) }]
+    let all = down07_sub_keys(mut s)?
+    let got0 = [p.1 for p in all if p.0 == 0]
+    let got1 = [p.1 for p in all if p.0 == 1]
+    got0.sort()
+    got1.sort()
+    assert got0 == [10, 20, 30]
+    assert got1 == [30]
+}
+
+test "lite-07 relay widens a recent age request with a new upstream range" {
+    let s = sim_middle07()?
+    let narrow: Option<Anchor07> = .Some(.Live { latest: false, max_age_ms: .Some(100) })
+    let wide: Option<Anchor07> = .Some(.Live { latest: false, max_age_ms: .Some(5000) })
+    let id0 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: narrow }])?, false)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == [SubRange07 { start: narrow }]
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(100), largest: largest07(100) }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 100, ["x"], true)?, true)?
+    sim_run(mut s)?
+    let (said0, _) = hear07_replies07(mut s, id0)?
+    assert said0 == [.Start { range_id: 0, start: .Some(100), largest: largest07(100) }]
+    // A second reader asks for a wider 5 s window; relay must replace the narrower range.
+    let id1 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: wide }])?, false)?
+    sim_run(mut s)?
+    let (data, _) = sim_hear(mut s, 9, 0, up)?
+    let c = Cursor.new(data.view_of())
+    let edit = decode_msg07<SubscribeUpdate07>(mut c)?
+    assert edit.remove == [0] && edit.retune.is_empty() && edit.add == [SubRange07 { start: wide }]
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 1, start: .Some(90), largest: largest07(100) }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 90, ["old"], true)?, true)?
+    sim_run(mut s)?
+    let (said1, _) = hear07_replies07(mut s, id1)?
+    assert said1 == [.Start { range_id: 0, start: .Some(90), largest: largest07(100) }]
+    let all = down07_sub_keys(mut s)?
+    let got0 = [p.1 for p in all if p.0 == 0]
+    let got1 = [p.1 for p in all if p.0 == 1]
+    got0.sort()
+    got1.sort()
+    assert got0 == [100]
+    assert got1 == [90, 100]
+}
+
+test "lite-07 relay applies live floor to lite-04 readers acknowledged before start" {
+    for before_start in [false, true] {
+        let s = sim_middle07()?
+        let _ = sim_connect_as(mut s, 1, 0, .Lite04)
+        let _ = sim_subscribe(mut s, 1, 2, "a", VIDEO)?
+        // upstream07_ask delivers TrackInfo before Start(100), acknowledging the lite-04 reader.
+        let (up, _) = upstream07_ask(mut s)?
+        assert sim_count(s, 1, { e => e is .SubscribeOk { .. } }) == 1
+        if !before_start {
+            sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(100), largest: largest07(100) }])?, false)?
+            sim_run(mut s)?
+        }
+        // A second reader asks for history groups 10 and 20.
+        let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(10, 0), end: position07(21, 0) }])?, false)?
+        sim_run(mut s)?
+        sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 1, start: .Some(10), largest: largest07(100) }])?, false)?
+        for key in [10u64, 20] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+        sim_run(mut s)?
+        if before_start {
+            sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(100), largest: largest07(100) }])?, false)?
+        }
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 100, ["x"], true)?, true)?
+        sim_run(mut s)?
+        assert sim_frames(s, 1, 0) == ["100:x"]
+        let got = down07_keys(mut s)?
+        got.sort()
+        assert got == [10, 20]
+    }
+}

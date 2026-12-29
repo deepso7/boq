@@ -987,9 +987,16 @@ priv fn node_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe, now
             end: message.end,
         },
     }
-    if fresh {
+    if message.start.is_none() {
+        if l7_live_floor(n, track) is .Some(floor) {
+            v.floor = floor
+        } else if l7_feeder(n, track).is_some() {
+            v.floor_pending = true
+        }
+    }
+    if fresh && !l7_awaits_floor(n, v) {
         if message.start.is_none() && n.origin.latest_group(track) is .Some(id) {
-            if n.origin.group(id) is .Some(g) { v.floor = g.key }
+            if n.origin.group(id) is .Some(g) { v.floor = std.num.max(v.floor, g.key) }
         }
         node_offer_cached(n, mut v, now)
     }
@@ -1017,8 +1024,19 @@ priv fn node_offer_cached(n: Node, mut v: Serve, now: std.time.Instant) {
 priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, now: std.time.Instant) {
     let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
     let track = n.sessions[si].serves[vi].track
+    let prev_start = n.sessions[si].serves[vi].opts.start
     if n.sessions[si].serves[vi].opts.priority != opts.priority { n.sessions[si].serves[vi].priority_changed = true }
     n.sessions[si].serves[vi].opts = opts
+    if opts.start.is_some() {
+        n.sessions[si].serves[vi].floor_pending = false
+    } else if prev_start.is_some() {
+        if l7_live_floor(n, track) is .Some(floor) {
+            n.sessions[si].serves[vi].floor = std.num.max(n.sessions[si].serves[vi].floor, floor)
+            n.sessions[si].serves[vi].floor_pending = false
+        } else if l7_feeder(n, track).is_some() {
+            n.sessions[si].serves[vi].floor_pending = true
+        }
+    }
     let .Ok(v) = try n.sessions[si].serves.remove(vi) else { return }
     let keep: Vec<Item> = []
     for item in v.queue {
@@ -1026,7 +1044,7 @@ priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, no
     }
     v.queue = keep
     let previous = v.newest
-    if node_is_fresh(n, track) { node_offer_cached(n, mut v, now) }
+    if node_is_fresh(n, track) && !l7_awaits_floor(n, v) { node_offer_cached(n, mut v, now) }
     if previous != v.newest { v.latest_fin = .None }
     sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v, now.ns)
     n.sessions[si].serves.push(move v)
@@ -1039,10 +1057,12 @@ priv fn node_prune_queue(mut v: Serve, o: Origin) {
 
 /// Queues a group for everyone who wants it.
 priv fn node_offer(mut n: Node, track: TrackId, id: GroupId, key: u64, now: std.time.Instant) {
+    let awaits_floor = l7_track_awaits_floor(n, track)
     for s in mut n.sessions {
         if s.lost || s.going_away { continue }
         for v in mut s.serves {
             if v.track != track { continue }
+            if awaits_floor && !v.lite07 && v.opts.start.is_none() && v.floor_pending { continue }
             // Local publishers can enqueue many groups between pumps.
             if v.queue.len() >= n.config.origin_limits.max_groups_per_track {
                 node_prune_queue(mut v, n.origin)
@@ -2072,14 +2092,14 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
         return .None
     }
     n.sessions[si].serves[vi].priority_changed = true
-    n.sessions[si].serves[vi].sent.push(item.group)
+    if !n.sessions[si].serves[vi].sent.contains(item.group) { n.sessions[si].serves[vi].sent.push(item.group) }
     if n.sessions[si].serves[vi].lite07 { l7_settle(mut n.sessions[si].serves[vi].named, item.key, item.key.saturating_add(1)) }
     n.sessions[si].serves[vi].writers.push(move w)
     .Some(n.sessions[si].serves[vi].writers.len() - 1)
 }
 
-priv fn node_frame_head(mut w: Writer, span: FrameSpan) fails { CodecError } {
-    if w.clock.is_some() { l7_frame_head(mut w, span)? } else { encode_varint(mut w.head, span.declared_size)? }
+priv fn node_frame_head(mut w: Writer, span: FrameSpan, timestamp: Option<u64>) fails { CodecError } {
+    if w.clock.is_some() { l7_frame_head(mut w, span, timestamp)? } else { encode_varint(mut w.head, span.declared_size)? }
 }
 
 priv fn node_group_head(n: Node, si: u64, vi: u64, mut w: Writer) fails { CodecError } {
@@ -2152,12 +2172,16 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             node_finish_group(mut n, mut l, si, vi, wi)
             return total
         }
-        let span = if n.origin.group(group) is .Some(g) { g.frames[frame] } else { return total }
+        let (span, timestamp) = if n.origin.group(group) is .Some(g) {
+            (g.frames[frame], l7_frame_time(g, frame))
+        } else {
+            return total
+        }
         if !n.sessions[si].serves[vi].writers[wi].sized {
             n.sessions[si].serves[vi].writers[wi].sized = true
             n.sessions[si].serves[vi].writers[wi].head.clear()
             n.sessions[si].serves[vi].writers[wi].head_at = 0
-            if (try node_frame_head(mut n.sessions[si].serves[vi].writers[wi], span)).is_err() {
+            if (try node_frame_head(mut n.sessions[si].serves[vi].writers[wi], span, timestamp)).is_err() {
                 sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Internal)
                 return total
             }
@@ -2190,12 +2214,22 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
 
 /// Keep a reset handle only until the transport acknowledges FIN.
 priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, wi: u64) {
-    let (stream, item) = (n.sessions[si].serves[vi].writers[wi].stream, n.sessions[si].serves[vi].writers[wi].item)
+    let (stream, item, ended, stop, frame) = (
+        n.sessions[si].serves[vi].writers[wi].stream,
+        n.sessions[si].serves[vi].writers[wi].item,
+        n.sessions[si].serves[vi].writers[wi].ended,
+        n.sessions[si].serves[vi].writers[wi].stop,
+        n.sessions[si].serves[vi].writers[wi].frame,
+    )
     sess_unpin(mut n.origin, item.group)
     let removed = try n.sessions[si].serves[vi].writers.swap_remove(wi)
     assert removed.is_ok()
     let conn = n.sessions[si].conn
     if n.sessions[si].serves[vi].lite07 {
+        n.sessions[si].serves[vi].partial.retain { p => p.group != item.group }
+        if !ended && stop.is_some() {
+            n.sessions[si].serves[vi].partial.push(Partial07 { group: item.group, key: item.key, frame })
+        }
         l7_settle(mut n.sessions[si].serves[vi].named, item.key, l7_group_end(n, item.group) ?? item.key)
     }
     l.finish(conn, stream)

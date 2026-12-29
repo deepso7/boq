@@ -98,6 +98,16 @@ priv struct Item {
     key: u64
     /// When a newer group turned up, in clock nanoseconds. Its age counts from then.
     superseded: Option<u64>
+    /// First frame to send on a lite-07 continuation stream.
+    frame: u64 = 0
+}
+
+/// A lite-07 group whose last stream stopped early at a frame bound.
+@derive(Copy)
+priv struct Partial07 {
+    group: GroupId
+    key: u64
+    frame: u64
 }
 
 priv struct Writer {
@@ -142,6 +152,8 @@ priv struct Serve {
     priority_changed: bool = false
     /// Without a start, delivery begins at the latest group there was.
     floor: u64 = 0
+    /// Whether a live lite-04 subscriber still awaits its lite-07 publisher's live floor.
+    floor_pending: bool = false
     ok_sent: bool = false
     /// FIN is queued, and no group will be added.
     finishing: bool = false
@@ -162,7 +174,9 @@ priv struct Serve {
     peer_fin: bool = false
     end_sent: bool = false
     /// Groups that the peer got a stream or a word about, of a lite-07 subscription.
-    named: Vec<W07Span> = []
+    named: Spans07 = Spans07 {}
+    /// Groups whose last lite-07 stream ended early at a frame bound.
+    partial: Vec<Partial07> = []
     /// What a relay's publisher won't send, until every range has its start.
     early: Vec<SubscribeReply07> = []
     /// When a relay stops waiting for more groups of ranges that seem over.
@@ -200,7 +214,7 @@ priv struct Recv {
     /// The key a lite-07 publisher ended the track before.
     last: Option<u64> = .None
     /// The groups of which nothing more is to come: they arrived, or never will.
-    settled: Vec<W07Span> = []
+    settled: Spans07 = Spans07 {}
 }
 
 /// An already decoded length and the remainder of its read.
@@ -506,7 +520,10 @@ priv fn sess_drop_finished(mut s: Session, i: u64, code: StreamCode) {
 }
 
 priv fn sess_evictions(mut s: Session, o: Origin) {
-    for v in mut s.serves { v.sent.retain { group => o.group(group).is_some() } }
+    for v in mut s.serves {
+        v.sent.retain { group => o.group(group).is_some() }
+        v.partial.retain { p => o.group(p.group).is_some() }
+    }
     for f in mut s.finished {
         if o.group(f.item.group).is_some() { continue }
         if f.evicted { continue }

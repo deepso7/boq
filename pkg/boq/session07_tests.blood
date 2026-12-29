@@ -1029,13 +1029,85 @@ test "lite-07 publisher names the gaps before it ends a track" {
 }
 
 test "lite-07 spans of groups merge, and stay few" {
-    let spans: Vec<W07Span> = []
+    let spans = Spans07 {}
     for (a, b) in [(10u64, 12u64), (20, 22), (12, 13), (5, 6), (21, 30), (6, 6)] { l7_settle(mut spans, a, b) }
-    assert [(x.start, x.end) for x in spans] == [(5, 6), (10, 13), (20, 30)]
-    assert [(x.start, x.end) for x in l7_gaps(spans, 4, 32)] == [(4, 5), (6, 10), (13, 20), (30, 32)]
-    assert l7_gaps(spans, 20, 30).is_empty() && l7_gaps(spans, 9, 9).is_empty()
+    assert [(x.start, x.end) for x in spans.spans] == [(5, 6), (10, 13), (20, 30)]
+    assert [(x.start, x.end) for x in l7_gaps(spans.spans, 4, 32)] == [(4, 5), (6, 10), (13, 20), (30, 32)]
+    assert l7_all_settled(spans, 20, 30) && l7_all_settled(spans, 9, 9) && !spans.overflowed
     l7_settle(mut spans, 0, 40)
-    assert [(x.start, x.end) for x in spans] == [(0, 40)]
+    assert [(x.start, x.end) for x in spans.spans] == [(0, 40)]
     for i in 0..3000 { l7_settle(mut spans, 100 + i * 2, 101 + i * 2) }
-    assert spans.len() == MAX_SPANS && spans[0].start == 0
+    assert spans.spans.len() == MAX_SPANS && spans.overflowed && !l7_all_settled(spans, 0, 100)
+}
+
+test "lite-07 span overflow keeps the full drain grace for unknown gaps" {
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, VIDEO, TrackInfo07 { priority: 0 })?
+    let end = (MAX_SPANS + 1) * 2
+    let edge: Edge07 = .Largest { group: end - 1, frame: 0, ended: true }
+    sim_add(mut s, 9, 0, id, wire07_replies([.Start { range_id: 0, start: .Some(0), largest: edge }])?, false)?
+    // 1,025 disjoint settled spans overflow MAX_SPANS without closing the gap at group 1.
+    let batch: Vec<SubscribeReply07> = []
+    for i in 0..=MAX_SPANS {
+        batch.push(.Skip { start: i * 2, end: i * 2 + 1 })
+        if batch.len() == 64 || i == MAX_SPANS {
+            sim_add(mut s, 9, 0, id, wire07_replies(std.mem.take(mut batch))?, false)?
+            sim_run(mut s)?
+        }
+    }
+    // Even after every later gap is settled, the dropped prefix keeps 5 s grace intact.
+    sim_add(mut s, 9, 0, id, wire07_replies([.Skip { start: 3, end }, .End { group: end }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].recvs[0].settled.overflowed
+    sim_wait(mut s, 1000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 0
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 1, ["delayed"], true)?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, 0) == ["1:delayed"]
+    sim_wait(mut s, 4000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 1
+}
+
+test "lite-07 update extends an active writer past its previous frame stop" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "a")?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+    assert s.nodes[0].sessions[0].serves[0].writers[0].stop == .Some(2)
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].stop.is_none()
+    let _ = s.nodes[0].publish_frame(g, "b")?
+    let _ = s.nodes[0].publish_frame(g, "c")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 1
+    assert got[0].1.view_of() == wire07_group(0, 5, ["a", "b", "c"], true)?.view_of()
+}
+
+test "lite-07 update continues a group that already closed at its frame stop" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_group(mut s, 0, track, 5, ["a", "b", "c", "d"])?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    let first = hear07_groups(mut s, 0, 9, 0)?
+    assert first.len() == 1
+    assert first[0].1.view_of() == wire07_group(0, 5, ["a", "b"], false)?.view_of()
+    assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    let more = hear07_groups(mut s, 0, 9, 1)?
+    assert more.len() == 1
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 0, group_key: 5, frame_start: 2 })?
+    for text in ["c", "d"] {
+        encode_frame_header07(mut want, text.len(), .None, .None)?
+        want.push_str(text)
+    }
+    encode_group_end07(mut want, 1)
+    assert more[0].1.view_of() == want.view_of()
 }
