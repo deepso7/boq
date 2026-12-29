@@ -87,10 +87,31 @@ priv fn Slots.erase<T>(mut s: Slots<T>, index: u64) fails { OriginError } {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum GroupOrder { Descending, Ascending }
+
+@derive(Copy, Eq, Show)
+pub struct Position { pub group: u64, pub frame: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct TrackInfo {
+    pub timescale: u64 = 0
+    pub priority: i8 = 0
+    pub order: GroupOrder = .Descending
+}
+
+@derive(Copy, Eq, Show)
+pub struct RouteMeta {
+    pub cost: u64 = 0
+    pub claim_id: Option<u64> = .None
+    pub claim_epoch: u64 = 0
+}
+
 pub struct Broadcast {
     pub path: Path
     pub owner_conn: Option<u64>
     pub hops: Vec<u64>
+    pub meta: RouteMeta = RouteMeta {}
     priv tracks: std.SecureMap<str, TrackId>
 }
 
@@ -106,17 +127,33 @@ pub struct Track {
     pub demand: TrackDemand = .Idle
     pub subscriber_count: u64 = 0
     pub latest_key: Option<u64> = .None
+    pub info: TrackInfo = TrackInfo {}
+    pub largest: Option<Position> = .None
     pub ended: bool = false
     priv app_owned: bool = false
+    /// The highest key that was evicted.
+    priv evicted_key: Option<u64> = .None
     priv charged: u64 = 0
     priv groups: Vec<GroupEntry>
 }
 
 @derive(Copy, Eq, Show)
-pub enum GroupState { Receiving, Complete, Aborted }
+pub enum GroupState {
+    Receiving
+    Complete
+    Aborted
+    /// Its stream closed without saying that the group is whole. Another stream of
+    /// the same group may still bring the rest.
+    Incomplete
+}
 
 @derive(Copy, Eq, Show)
-pub struct FrameSpan { pub start: u64, pub declared_size: u64, pub received: u64 }
+pub struct FrameSpan {
+    pub start: u64
+    pub declared_size: u64
+    pub received: u64
+    pub timestamp: Option<u64> = .None
+}
 
 @derive(Copy, Eq, Show)
 pub struct GroupCursor { pub group: GroupId, pub frame_idx: u64 = 0, pub byte_offset: u64 = 0 }
@@ -194,30 +231,53 @@ pub fn Origin.find_broadcast(o: Origin, path: Path) -> Option<BroadcastId> {
     o.paths.get_cloned_str(path.as_str())
 }
 
-pub fn Origin.announce(mut o: Origin, path: Path, owner_conn: Option<u64>, hops: [u64]) -> BroadcastId fails { OriginError } {
+pub fn Origin.announce_with_meta(
+    mut o: Origin,
+    path: Path,
+    owner_conn: Option<u64>,
+    hops: [u64],
+    meta: RouteMeta,
+) -> BroadcastId fails { OriginError } {
     if o.paths.contains_str(path.as_str()) { fail .DuplicateBroadcast }
     if o.paths.len() >= o.limits.max_broadcasts { fail .TooManyBroadcasts }
     let chain: Vec<u64> = []
     for hop in hops { chain.push(hop) }
     let (slot, gen) = o.broadcasts.add(Broadcast {
-        path: path.clone(), owner_conn, hops: move chain, tracks: std.SecureMap.with_key(o.track_key),
+        path: path.clone(), owner_conn, hops: move chain, meta, tracks: std.SecureMap.with_key(o.track_key),
     })
     let id = BroadcastId { slot, gen }
     o.paths.insert(path.as_str().to_owned(), id)
     id
 }
 
-/// Only active broadcasts have handles. Use broadcast(id).path.strip_prefix for the suffix.
-pub fn Origin.announcements(o: Origin, prefix: Path, exclude_hop: Option<u64>) -> Vec<BroadcastId> {
+pub fn Origin.announce(mut o: Origin, path: Path, owner_conn: Option<u64>, hops: [u64]) -> BroadcastId fails { OriginError } {
+    o.announce_with_meta(path, owner_conn, hops, RouteMeta {})?
+}
+
+/// Only active broadcasts have handles. When `include_hidden` is false, broadcasts
+/// with a `.`-prefixed segment below `prefix` are omitted.
+pub fn Origin.announcements_filtered(
+    o: Origin,
+    prefix: Path,
+    exclude_hop: Option<u64>,
+    include_hidden: bool,
+) -> Vec<BroadcastId> {
     let ids: Vec<BroadcastId> = []
     for id in o.paths.values_view() {
         let .Some(b) = o.broadcast(id) else { continue }
         if exclude_hop is .Some(hop) {
             if b.hops.contains(hop) { continue }
         }
-        if b.path.has_prefix(prefix) { ids.push(id) }
+        if !b.path.has_prefix(prefix) { continue }
+        if !include_hidden && b.path.is_hidden_under(prefix) { continue }
+        ids.push(id)
     }
     ids
+}
+
+/// Only active broadcasts have handles. Use broadcast(id).path.strip_prefix for the suffix.
+pub fn Origin.announcements(o: Origin, prefix: Path, exclude_hop: Option<u64>) -> Vec<BroadcastId> {
+    o.announcements_filtered(prefix, exclude_hop, true)
 }
 
 pub fn Origin.find_track(o: Origin, broadcast: BroadcastId, name: str) -> Option<TrackId> {
@@ -286,6 +346,18 @@ pub fn Origin.end_track(mut o: Origin, id: TrackId) fails { OriginError } {
     o.tracks.data[i].demand = .Ended
 }
 
+/// InvalidCount means that the timescale exceeds MAX_VARINT, so no peer could be told.
+pub fn Origin.set_track_info(mut o: Origin, id: TrackId, info: TrackInfo) fails { OriginError } {
+    let i = o.tracks.resolve(id.slot, id.gen)?
+    if info.timescale > MAX_VARINT { fail .InvalidCount }
+    o.tracks.data[i].info = info
+}
+
+pub fn Origin.track_largest(o: Origin, id: TrackId) -> Option<Position> {
+    let .Some(t) = o.track(id) else { return .None }
+    t.largest
+}
+
 pub fn Origin.latest_group(o: Origin, id: TrackId) -> Option<GroupId> {
     let .Some(t) = o.track(id) else { return .None }
     if t.groups.is_empty() { return .None }
@@ -314,6 +386,8 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
         let count = o.tracks.data[t].groups.len()
         o.tracks.data[t].latest_key = if count == 0 { .None } else { .Some(o.tracks.data[t].groups[count - 1].key) }
     }
+    let gone = o.groups.data[i].key
+    o.tracks.data[t].evicted_key = .Some(std.num.max(gone, o.tracks.data[t].evicted_key ?? 0))
     o.received -= o.groups.data[i].bytes.len()
     o.tracks.data[t].charged -= o.groups.data[i].charged
     o.charged -= o.groups.data[i].charged
@@ -468,7 +542,23 @@ priv fn Group.pending(g: Group) -> bool {
     f.received < f.declared_size
 }
 
-pub fn Origin.begin_frame(mut o: Origin, id: GroupId, declared_size: u64) -> u64 fails { OriginError } {
+priv fn orig07_update_largest(mut track: Track, key: u64, frame: u64) {
+    let pos = Position { group: key, frame }
+    if track.largest is .Some(cur) {
+        if key > cur.group || (key == cur.group && frame > cur.frame) {
+            track.largest = .Some(pos)
+        }
+    } else {
+        track.largest = .Some(pos)
+    }
+}
+
+pub fn Origin.begin_frame_timed(
+    mut o: Origin,
+    id: GroupId,
+    declared_size: u64,
+    timestamp: Option<u64>,
+) -> u64 fails { OriginError } {
     let .Some(g) = o.group(id) else { fail .Stale }
     if g.state != .Receiving { fail .ClosedGroup }
     if g.pending() { fail .IncompleteFrame }
@@ -482,13 +572,19 @@ pub fn Origin.begin_frame(mut o: Origin, id: GroupId, declared_size: u64) -> u64
     o.make_room(id, cost)?
     // Eviction can relocate the dense record.
     let i = o.groups.resolve(id.slot, id.gen)?
-    o.groups.data[i].frames.push(FrameSpan { start, declared_size, received: 0 })
+    let group_key = o.groups.data[i].key
+    o.groups.data[i].frames.push(FrameSpan { start, declared_size, received: 0, timestamp })
     o.groups.data[i].charged += cost
     let track = o.groups.data[i].track
     let t = o.tracks.resolve(track.slot, track.gen)?
     o.tracks.data[t].charged += cost
     o.charged += cost
+    orig07_update_largest(mut o.tracks.data[t], group_key, index)
     index
+}
+
+pub fn Origin.begin_frame(mut o: Origin, id: GroupId, declared_size: u64) -> u64 fails { OriginError } {
+    o.begin_frame_timed(id, declared_size, .None)?
 }
 
 pub fn Origin.append_frame_bytes(mut o: Origin, id: GroupId, chunk: [u8]) fails { OriginError } {
@@ -515,6 +611,19 @@ pub fn Origin.abort_group(mut o: Origin, id: GroupId) fails { OriginError } {
     if o.groups.data[i].state != .Receiving { fail .ClosedGroup }
     origin_release_frame(mut o, id)
     o.groups.data[i].state = .Aborted
+}
+
+/// Ends a group that may lack frames. Only origin_reopen_group takes that back.
+priv fn origin_close_group(mut o: Origin, id: GroupId) fails { OriginError } {
+    o.finish_group(id)?
+    let i = o.groups.resolve(id.slot, id.gen)?
+    o.groups.data[i].state = .Incomplete
+}
+
+/// Lets another stream continue an incomplete group. Others stay as they are.
+priv fn origin_reopen_group(mut o: Origin, id: GroupId) {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return }
+    if o.groups.data[i].state == .Incomplete { o.groups.data[i].state = .Receiving }
 }
 
 // A cancelled stream may replay its prefix later. Keep only the bytes and spans.

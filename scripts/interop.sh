@@ -96,53 +96,45 @@ ticks() {
     now=$(utc_now) first=$(head -1 "$1") last=$(tail -1 "$1")
     [[ ! $first < $started && ! $last > $now ]] || { echo "ticks from $first to $last, but the run was from $started to $now"; return 1; }
 }
-upstream() { # PORT BROADCAST publish|subscribe
-    exec "$clock_bin" --connect "moqt://localhost:$1" --connect-tls-root "$ca" --connect-version moq-lite-04 --broadcast "$2" "$3"
+upstream() { # PORT BROADCAST publish|subscribe VERSION
+    exec "$clock_bin" --connect "moqt://localhost:$1" --connect-tls-root "$ca" --connect-version "moq-lite-$4" --broadcast "$2" "$3"
 }
 
 # --- Cells. Each runs in a shell of its own, and prints why it failed. ---
 
 # Every cell has a broadcast of its own, so that none can pass with another's data.
 
-# await_broadcast NAME PORT BROADCAST: waits until boq sees exactly that broadcast announced.
+# await_broadcast NAME PORT BROADCAST VERSION
 await_broadcast() {
-    "$boq" announced "127.0.0.1:$2" "$3" --ca "$ca" --count 1 >"$logs/$1.ann" 2>"$logs/$1.ann.err" &
+    "$boq" announced "127.0.0.1:$2" "$3" --version "lite-$4" --ca "$ca" --count 1 >"$logs/$1.ann" 2>"$logs/$1.ann.err" &
     finished 15 $! || return 1
     [[ $(cat "$logs/$1.ann") == "+ $3" ]] || { echo "expected '+ $3'"; return 1; }
 }
-cell1() {
-    upstream "$moq_port" clock-c1 publish >"$logs/cell1.pub" 2>&1 &
-    await_broadcast cell1 "$moq_port" clock-c1 || return 1
-    "$boq" subscribe "127.0.0.1:$moq_port" clock-c1 seconds --ca "$ca" --clock --count 3 >"$logs/cell1.out" 2>"$logs/cell1.err" &
-    finished 15 $! && ticks "$logs/cell1.out" 3
-}
-cell2() {
-    upstream "$moq_port" clock-c2 subscribe >"$logs/cell2.out" 2>"$logs/cell2.err" &
-    "$boq" publish "127.0.0.1:$moq_port" clock-c2 seconds --ca "$ca" --clock --count 5 2>"$logs/cell2.pub" &
-    finished 20 $! || return 1
-    until_true 3 has_lines "$logs/cell2.out" 3 || true
-    ticks "$logs/cell2.out" 3
-}
-cell3() {
-    upstream "$boq_port" clock-c3 publish >"$logs/cell3.pub" 2>&1 &
-    upstream "$boq_port" clock-c3 subscribe >"$logs/cell3.out" 2>"$logs/cell3.err" &
-    until_true 15 has_lines "$logs/cell3.out" 3 || true
-    ticks "$logs/cell3.out" 3
-}
-cell4() {
-    "$boq" publish "127.0.0.1:$boq_port" clock-c4 seconds --ca "$ca" --clock --count 5 2>"$logs/cell4.pub" &
+
+run_cell() { # NAME PORT PUBLISHER PUB_VERSION READER READ_VERSION
+    local name=$1 port=$2 pub=$3 pv=$4 reader=$5 rv=$6 broadcast=clock-$1
+    if [[ $pub == upstream ]]; then
+        upstream "$port" "$broadcast" publish "$pv" >"$logs/$name.pub" 2>&1 &
+    else
+        "$boq" publish "127.0.0.1:$port" "$broadcast" seconds --version "lite-$pv" --ca "$ca" --clock --count 5 2>"$logs/$name.pub" &
+    fi
     local publisher=$!
-    await_broadcast cell4 "$boq_port" clock-c4 || return 1
-    "$boq" subscribe "127.0.0.1:$boq_port" clock-c4 seconds --ca "$ca" --clock --count 3 >"$logs/cell4.out" 2>"$logs/cell4.err" &
-    finished 15 $! && finished 15 $publisher && ticks "$logs/cell4.out" 3
+
+    if [[ $reader == upstream ]]; then
+        upstream "$port" "$broadcast" subscribe "$rv" >"$logs/$name.out" 2>"$logs/$name.err" &
+        until_true 15 has_lines "$logs/$name.out" 3 || true
+    else
+        await_broadcast "$name" "$port" "$broadcast" "$rv" || return 1
+        if [[ $reader == announced ]]; then
+            cp "$logs/$name.ann" "$logs/$name.out"
+            return
+        fi
+        "$boq" subscribe "127.0.0.1:$port" "$broadcast" seconds --version "lite-$rv" --ca "$ca" --clock --count 3 >"$logs/$name.out" 2>"$logs/$name.err" &
+        finished 15 $! || return 1
+    fi
+    if [[ $pub == boq ]]; then finished 20 "$publisher" || return 1; fi
+    ticks "$logs/$name.out" 3
 }
-announced() { # NAME PORT
-    upstream "$2" clock-ann publish >"$logs/$1.pub" 2>&1 &
-    await_broadcast "$1" "$2" clock-ann || return 1
-    cp "$logs/$1.ann" "$logs/$1.out"
-}
-cell5a() { announced cell5a "$moq_port"; }
-cell5b() { announced cell5b "$boq_port"; }
 
 # --- Relays ---
 
@@ -153,29 +145,38 @@ boq_listening() { boq_port=$(sed -n 's/^listening 127\.0\.0\.1:\([0-9]*\)$/\1/p'
 "$relay_bin" --listen 127.0.0.1:0 --listen-tls-cert "$ca" --listen-tls-key "$dir/key.pem" --auth-public "" --web-ws=false \
     >"$logs/moq-relay.log" 2>&1 &
 moq_pid=$!
-"$boq" relay --listen 127.0.0.1:0 --cert "$ca" --key "$dir/key.pem" 2>"$logs/boq-relay.log" &
+"$boq" relay --version auto --listen 127.0.0.1:0 --cert "$ca" --key "$dir/key.pem" 2>"$logs/boq-relay.log" &
 boq_pid=$!
 until_true 10 moq_listening || { echo "moq-relay didn't start"; cat "$logs/moq-relay.log"; exit; }
 until_true 10 boq_listening || { echo "boq relay didn't start"; cat "$logs/boq-relay.log"; exit; }
 
-names=(cell1 cell2 cell3 cell4 cell5a cell5b)
-titles=(
-    "upstream publish -> upstream relay -> boq subscribe"
-    "boq publish      -> upstream relay -> upstream subscribe"
-    "upstream publish -> boq relay      -> upstream subscribe"
-    "boq publish      -> boq relay      -> boq subscribe"
-    "upstream publish -> upstream relay -> boq announced"
-    "upstream publish -> boq relay      -> boq announced"
-)
+names=()
+titles=()
 pids=()
-for name in "${names[@]}"; do
+start_cell() { # ID PUBLISHER PUB_VERSION RELAY READER READ_VERSION
+    local name=cell$1 pub=$2 pv=$3 relay=$4 reader=$5 rv=$6 port=$boq_port action="$5 subscribe"
+    if [[ $relay == upstream ]]; then port=$moq_port; fi
+    if [[ $reader == announced ]]; then action="boq announced"; fi
+    names+=("$name")
+    titles+=("$pub publish ($pv) -> $relay relay -> $action ($rv)")
     (
         trap 'code=$?; trap - EXIT; reap 5 2>/dev/null; exit $code' EXIT
         trap 'exit 1' TERM
-        "$name"
+        run_cell "$name" "$port" "$pub" "$pv" "$reader" "$rv"
     ) >"$logs/$name.why" 2>&1 &
     pids+=($!)
+}
+
+for v in 07 04; do
+    start_cell "$v-1"  upstream "$v" upstream boq       "$v"
+    start_cell "$v-2"  boq      "$v" upstream upstream  "$v"
+    start_cell "$v-3"  upstream "$v" boq      upstream  "$v"
+    start_cell "$v-4"  boq      "$v" boq      boq       "$v"
+    start_cell "$v-5a" upstream "$v" upstream announced "$v"
+    start_cell "$v-5b" upstream "$v" boq      announced "$v"
 done
+start_cell 6 upstream 07 boq boq      04
+start_cell 7 boq      04 boq upstream 07
 
 failed=0
 for i in "${!names[@]}"; do

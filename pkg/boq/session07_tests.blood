@@ -1,0 +1,1268 @@
+namespace boq
+
+// Lite-07 between two nodes, and between a node and a peer that the test plays.
+
+/// As sim_pair, over lite-07.
+priv fn sim_pair07() -> Sim {
+    let s = sim_new([NodeConfig {}, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    s
+}
+
+/// Node 0, connected to a peer without a node, which is endpoint 9. The peer's
+/// SETUP is sent already.
+priv fn sim_solo07(config: NodeConfig) -> Sim fails { LinkError, CodecError, NotFound } {
+    let s = sim_new([config.clone()])
+    let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    sim_run(mut s)?
+    s
+}
+
+priv fn wire07_uni<M: Message07>(kind: UniType07, message: M) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_varint07(mut out, kind.to_u64())
+    encode_msg07(mut out, message)?
+    out
+}
+
+priv fn wire07_bidi<M: Message07>(kind: BidiType07, message: M) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_varint07(mut out, kind.to_u64())
+    encode_msg07(mut out, message)?
+    out
+}
+
+/// Announce messages, with or without the type that opens their stream.
+priv fn wire07_announce(open: bool, messages: Vec<Announce07>) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    if open { encode_varint07(mut out, UniType07.Announce.to_u64()) }
+    for m in messages { m.encode(mut out)? }
+    out
+}
+
+priv fn wire07_replies(replies: Vec<SubscribeReply07>) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    for r in replies { r.encode(mut out)? }
+    out
+}
+
+/// An untimed group, whole or not.
+priv fn wire07_group(sub: u64, key: u64, frames: Vec<str>, whole: bool) -> std.bytes.Bytes fails { CodecError } {
+    let out = wire07_uni(.Group, GroupHeader07 { subscribe_id: sub, group_key: key, frame_start: 0 })?
+    for text in frames {
+        encode_frame_header07(mut out, text.len(), .None, .None)?
+        out.push_str(text)
+    }
+    if whole { encode_group_end07(mut out, 1) }
+    out
+}
+
+priv fn wire07_subscribe(id: u64, path: str, ranges: Vec<SubRange07>) -> std.bytes.Bytes fails { PathError, CodecError } {
+    wire07_bidi(.Subscribe, Subscribe07 { id, target: Target07.any(Path.parse(path)?), track: "video", ranges: ranges.clone() })?
+}
+
+/// A claim that a publisher makes of its own broadcast.
+priv fn claim07(chain: Vec<u64>) -> Claim07 { Claim07 { epoch: 0, cost: 0, above: 0, priority: 127, chain: chain.clone() } }
+
+priv fn claim_start07(path: str, name: str, chain: Vec<u64>) -> Announce07 fails { PathError } {
+    .Start { start: AnnounceStart07 {
+        suffix: PathRef07 { rest: Path.parse(path)? },
+        identity: Identity07 { text: name.clone() },
+        claim: claim07(chain),
+    } }
+}
+
+/// All announce messages in some bytes that follow the stream's type.
+priv fn read07_announces(data: [u8]) -> Vec<Announce07> fails { CodecError } {
+    let out: Vec<Announce07> = []
+    let c = Cursor.new(data)
+    while c.pos() < data.len() { out.push(Announce07.decode(mut c)?) }
+    out
+}
+
+priv fn read07_replies(data: [u8]) -> Vec<SubscribeReply07> fails { CodecError } {
+    let out: Vec<SubscribeReply07> = []
+    let c = Cursor.new(data)
+    while c.pos() < data.len() { out.push(SubscribeReply07.decode(mut c)?) }
+    out
+}
+
+/// The type and body of the control streams that node 0 opened: SETUP, Announce.
+priv fn hear07_control(mut s: Sim) -> (Setup07, Vec<Announce07>) fails { LinkError, CodecError } {
+    let ids = sim_streams(s, 0, 0, .Uni)
+    assert ids.len() >= 2
+    let (first, fin) = sim_hear(mut s, 9, 0, ids[0])?
+    assert fin && first.view_of()[0] == 1
+    let c = Cursor.new(first.view_of()[1..])
+    let setup = decode_msg07<Setup07>(mut c)?
+    let (second, fin) = sim_hear(mut s, 9, 0, ids[1])?
+    assert !fin && second.view_of()[0] == 3
+    (move setup, read07_announces(second.view_of()[1..])?)
+}
+
+/// What node 0 said on its announce stream since.
+priv fn hear07_more(mut s: Sim) -> Vec<Announce07> fails { LinkError, CodecError, NotFound } {
+    sim_run(mut s)?
+    let (data, _) = sim_hear(mut s, 9, 0, sim_streams(s, 0, 0, .Uni)[1])?
+    read07_announces(data.view_of())?
+}
+
+priv fn expect_refused(mut s: Sim) fails { NotFound } {
+    sim_run(mut s)?
+    assert s.link.conns[0].code == .Some(.ProtocolViolation)
+}
+
+priv fn started07(s: Sim, i: u64, m: Vec<Announce07>) -> AnnounceStart07 fails { NotFound } {
+    assert !s.link.conns[0].closed
+    if m[i] is .Start { start } { return start.clone() }
+    fail NotFound {}
+}
+
+// SETUP
+
+test "lite-07 client says its path and token in SETUP, and a relay says neither" {
+    let s = sim_new([NodeConfig {}, RELAY])
+    s.nodes[0].set_setup(0, Path.parse("room/a b")?, .Some("secret"))
+    let conn = sim_connect_as(mut s, 0, 1, .Lite07)
+    s.nodes[1].set_setup(conn, Path.parse("ignored")?, .Some("ignored"))
+    assert s.nodes[1].peer_setup(conn).is_none()
+    sim_run(mut s)?
+    let .Some(client) = s.nodes[1].peer_setup(conn) else { fail NotFound {} }
+    assert client.path == .Some("/room/a%20b") && client.token == .Some(std.bytes.of_str("secret"))
+    assert client.implementation == .Some("boq") && client.node.is_none()
+    let .Some(relay) = s.nodes[0].peer_setup(conn) else { fail NotFound {} }
+    assert relay.path.is_none() && relay.token.is_none() && relay.implementation == .Some("boq")
+    assert !s.link.conns[conn].closed
+}
+
+test "lite-07 setup can still change between connecting and the first pump" {
+    let s = sim_new([NodeConfig {}, RELAY])
+    let conn = sim_connect_as(mut s, 0, 1, .Lite07)
+    s.nodes[0].set_setup(conn, Path.parse("room")?, .None)
+    sim_run(mut s)?
+    let .Some(client) = s.nodes[1].peer_setup(conn) else { fail NotFound {} }
+    assert client.path == .Some("/room") && client.token.is_none()
+}
+
+test "lite-07 refuses a server that sends client parameters" {
+    for i in 0..3 {
+        let s = sim_new([NodeConfig {}])
+        let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+        let setup = match i {
+            0 => Setup07 { path: .Some("/a") },
+            1 => Setup07 { token: .Some([1]) },
+            _ => Setup07 { role: .Some(.Publisher) },
+        }
+        let _ = sim_say(mut s, 9, conn, .Uni, wire07_uni(.Setup, setup)?, true)?
+        expect_refused(mut s)?
+    }
+}
+
+test "lite-07 allows one SETUP and one announce stream" {
+    for again in [wire07_uni(.Setup, Setup07 {})?, wire07_announce(true, [])?] {
+        let s = sim_solo07(NodeConfig {})?
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [])?, false)?
+        sim_run(mut s)?
+        assert !s.link.conns[0].closed
+        let _ = sim_say(mut s, 9, 0, .Uni, again, false)?
+        expect_refused(mut s)?
+    }
+}
+
+test "lite-07 refuses a SETUP that is empty, cut short or repeated on its stream" {
+    let twice = wire07_uni(.Setup, Setup07 {})?
+    encode_msg07(mut twice, Setup07 {})?
+    for bytes in [hex("01")?, hex("0105")?, twice] {
+        let s = sim_new([NodeConfig {}])
+        let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+        let _ = sim_say(mut s, 9, conn, .Uni, bytes, true)?
+        expect_refused(mut s)?
+    }
+}
+
+// Announcements
+
+test "lite-07 relay asks for everything as soon as it connects" {
+    let s = sim_solo07(RELAY)?
+    let (setup, said) = hear07_control(mut s)?
+    assert setup == Setup07 { implementation: .Some("boq") }
+    assert said == [.Request { request: AnnounceRequest07 { remove: [], add: [PrefixAdd07 { prefix: Path.empty(), hidden: true }] } }]
+}
+
+test "lite-07 answers a request with what is there, and then what changes" {
+    let s = sim_solo07(NodeConfig {})?
+    for path in ["live/a", "live/.secret", "other/b"] { let _ = s.nodes[0].publish_broadcast(Path.parse(path)?)? }
+    sim_run(mut s)?
+    let (_, before) = hear07_control(mut s)?
+    assert before.is_empty()
+    let live = AnnounceRequest07 { remove: [], add: [PrefixAdd07 { prefix: Path.parse("live")?, hidden: false }] }
+    let up = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [.Request { request: live }])?, false)?
+    let said = hear07_more(mut s)?
+    assert said.len() == 3
+    assert said[0] == .Ok && said[2] == .Synced { prefix_id: 0 }
+    let first = started07(s, 1, said)?
+    assert first.suffix == PathRef07 { rest: Path.parse("live/a")? }
+    assert first.identity.minted && first.claim == claim07([])
+    // A second prefix may see what is hidden, and the first goes.
+    let edit = AnnounceRequest07 { remove: [0], add: [PrefixAdd07 { prefix: Path.empty(), hidden: true }] }
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Request { request: edit }])?, false)?
+    let said = hear07_more(mut s)?
+    assert said.len() == 5
+    assert said[0] == .Ok && said[4] == .Synced { prefix_id: 1 }
+    // Nothing is said of the end of what the edit took away.
+    let paths: Vec<str> = []
+    for i in 1..4 { paths.push(started07(s, i, said)?.suffix.rest.as_str().to_owned()) }
+    paths.sort()
+    assert paths == ["live/.secret", "live/a", "other/b"]
+    let id = s.nodes[0].publish_broadcast(Path.parse("new")?)?
+    assert hear07_more(mut s)?.len() == 1
+    s.nodes[0].unpublish_broadcast(id)?
+    // IDs count every Start: one before the edit, three with it.
+    assert hear07_more(mut s)? == [.End { id: 4, lost: false }]
+}
+
+test "lite-07 takes a request in parts, and nothing else between them" {
+    let s = sim_solo07(NodeConfig {})?
+    let part = AnnounceRequest07 { remove: [], add: [PrefixAdd07 { prefix: Path.parse("a")?, hidden: false }], more: true }
+    let rest = AnnounceRequest07 { remove: [], add: [PrefixAdd07 { prefix: Path.parse("b")?, hidden: false }] }
+    let up = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [.Request { request: part.clone() }])?, false)?
+    sim_run(mut s)?
+    let (_, said) = hear07_control(mut s)?
+    assert said.is_empty()
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Request { request: rest }])?, false)?
+    assert hear07_more(mut s)? == [.Ok, .Synced { prefix_id: 0 }, .Synced { prefix_id: 1 }]
+    let more = AnnounceRequest07 { remove: [], add: [PrefixAdd07 { prefix: Path.parse("c")?, hidden: false }], more: true }
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Request { request: more }, .Synced { prefix_id: 0 }])?, false)?
+    expect_refused(mut s)?
+}
+
+test "lite-07 refuses requests that name no prefix or nest them" {
+    let a = PrefixAdd07 { prefix: Path.parse("a")?, hidden: false }
+    let below = PrefixAdd07 { prefix: Path.parse("a/b")?, hidden: false }
+    for bad in [
+        AnnounceRequest07 { remove: [0], add: [] },
+        AnnounceRequest07 { remove: [], add: [a.clone(), a.clone()] },
+        AnnounceRequest07 { remove: [], add: [a.clone(), below.clone()] },
+    ] {
+        let s = sim_solo07(NodeConfig {})?
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [.Request { request: bad.clone() }])?, false)?
+        expect_refused(mut s)?
+    }
+}
+
+test "lite-07 watch hears starts, relative paths, updates and ends" {
+    let s = sim_solo07(NodeConfig {})?
+    let _ = s.nodes[0].watch_announcements(0, Path.parse("live")?)?
+    sim_run(mut s)?
+    let (_, said) = hear07_control(mut s)?
+    assert said == [.Request { request: AnnounceRequest07 { remove: [], add: [PrefixAdd07 { prefix: Path.parse("live")?, hidden: false }] } }]
+    let near = AnnounceStart07 {
+        // The first segment of the one before.
+        suffix: PathRef07 { base: 1, keep: 1, rest: Path.parse("b")? },
+        identity: Identity07 { text: "two" },
+        claim: claim07([5]),
+    }
+    let up = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [.Ok, claim_start07("live/a", "one", [])?, .Start { start: near }, .Synced { prefix_id: 0 }])?, false)?
+    sim_run(mut s)?
+    let (a, b) = (Path.parse("live/a")?, Path.parse("live/b")?)
+    assert s.logs[0] == [
+        .Announced { conn: 0, path: a.clone(), active: true, hops: [] },
+        .Announced { conn: 0, path: b.clone(), active: true, hops: [5] },
+    ]
+    s.logs[0].clear()
+    // The way there may change, or be lost for a while.
+    let claim = claim07([6, 7])
+    let gone = Claim07 { unavailable: true, ..claim07([6, 7]) }
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Update { id: 1, claim: claim.clone() }])?, false)?
+    sim_run(mut s)?
+    assert s.logs[0].is_empty()
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Update { id: 1, claim: gone }, .Update { id: 1, claim: claim.clone() }, .End { id: 0, lost: false }])?, false)?
+    sim_run(mut s)?
+    assert s.logs[0] == [
+        .Announced { conn: 0, path: b.clone(), active: false, hops: [] },
+        .Announced { conn: 0, path: b.clone(), active: true, hops: [6, 7] },
+        .Announced { conn: 0, path: a.clone(), active: false, hops: [] },
+    ]
+    s.logs[0].clear()
+    // The end of the stream takes the rest back.
+    s.link.at = 9
+    s.link.finish(0, up)
+    sim_run(mut s)?
+    assert s.logs[0] == [.Announced { conn: 0, path: b.clone(), active: false, hops: [] }]
+    assert !s.link.conns[0].closed
+}
+
+test "lite-07 refuses announcements that don't add up" {
+    let bad: Vec<Vec<Announce07>> = [
+        [claim_start07("a", "x", [])?],
+        [.Ok, .Ok],
+        [.Ok, .End { id: 0, lost: false }],
+        [.Ok, .Update { id: 0, claim: claim07([]) }],
+        [.Ok, .Synced { prefix_id: 1 }],
+        [.Ok, .Synced { prefix_id: 0 }, .Synced { prefix_id: 0 }],
+        [.Ok, claim_start07("a", "x", [])?, claim_start07("a", "x", [])?],
+        [.Ok, .Start { start: AnnounceStart07 { suffix: PathRef07 { base: 1, keep: 0, rest: Path.parse("a")? }, identity: Identity07 { text: "x" }, claim: claim07([]) } }],
+        [.Ok, .Floor { route_id: 0, revision: 1 }],
+    ]
+    for messages in bad {
+        let s = sim_solo07(NodeConfig {})?
+        let _ = s.nodes[0].watch_announcements(0, Path.empty())?
+        sim_run(mut s)?
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, messages)?, false)?
+        expect_refused(mut s)?
+    }
+}
+
+/// How often node 1 was told that a path started or ended.
+priv fn heard07(s: Sim, text: str, state: bool) -> u64 {
+    sim_count(s, 1, { e => e is .Announced { path, active, .. } && path.as_str() == text && active == state })
+}
+
+test "lite-07 watches share one stream, whatever they cover" {
+    let s = sim_new([NodeConfig {}, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    for path in ["live/a", "live/.x/b", "other"] { let _ = s.nodes[0].publish_broadcast(Path.parse(path)?)? }
+    let _ = s.nodes[1].watch_announcements(0, Path.parse("live")?)?
+    sim_run(mut s)?
+    assert heard07(s, "live/a", true) == 1 && s.logs[1].len() == 1
+    // Below what is hidden, so it takes a wider request.
+    let _ = s.nodes[1].watch_announcements(0, Path.parse("live/.x")?)?
+    sim_run(mut s)?
+    assert heard07(s, "live/.x/b", true) == 1 && s.logs[1].len() == 2
+    // Wider again. What was active stays so without a word, but for this watch.
+    let _ = s.nodes[1].watch_announcements(0, Path.empty())?
+    sim_run(mut s)?
+    assert heard07(s, "live/a", true) == 2 && heard07(s, "other", true) == 1
+    assert sim_count(s, 1, { e => e is .Announced { active: false, .. } }) == 0
+    let .Some(id) = s.nodes[0].origin().find_broadcast(Path.parse("live/a")?) else { fail NotFound {} }
+    s.nodes[0].unpublish_broadcast(id)?
+    sim_run(mut s)?
+    assert heard07(s, "live/a", false) == 2
+    assert !s.link.conns[0].closed
+}
+
+test "lite-07 relay takes no claim that came through itself" {
+    let s = sim_solo07(RELAY)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [.Ok, claim_start07("loop", "x", [5, 77])?, claim_start07("fine", "y", [5])?])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().find_broadcast(Path.parse("loop")?).is_none()
+    assert s.nodes[0].origin().find_broadcast(Path.parse("fine")?).is_some()
+}
+
+// Tracks
+
+test "lite-07 says what a track is, and refuses unknown broadcasts" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 90_000, priority: -3 })?
+    let ask = wire07_bidi(.Track, Track07 { target: Target07.any(Path.parse("a")?), track: "video" })?
+    let id = sim_say(mut s, 9, 0, .Bidi, ask, false)?
+    let other = wire07_bidi(.Track, Track07 { target: Target07.any(Path.parse("b")?), track: "video" })?
+    let lost = sim_say(mut s, 9, 0, .Bidi, other, false)?
+    sim_run(mut s)?
+    let (data, fin) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of())
+    let info = decode_msg07<TrackInfo07>(mut c)?
+    assert fin && info.timescale == .Some(90_000) && info.priority == -3
+    assert (try sim_hear(mut s, 9, 0, lost)).err() == .Some(.StreamReset(0x36))
+}
+
+// Subscriptions
+
+/// Publishes "a", and has the peer subscribe to it. Returns the track and stream.
+priv fn sim_serve07(mut s: Sim, ranges: Vec<SubRange07>) -> (TrackId, u64) fails { PathError, OriginError, CodecError, LinkError, NotFound } {
+    let track = sim_publish(mut s, 0, "a")?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(4, "a", ranges)?, false)?
+    sim_run(mut s)?
+    (track, id)
+}
+
+priv fn hear07_replies(mut s: Sim, id: u64) -> (Vec<SubscribeReply07>, bool) fails { LinkError, CodecError } {
+    let (data, fin) = sim_hear(mut s, 9, 0, id)?
+    (read07_replies(data.view_of())?, fin)
+}
+
+priv const LIVE07: Anchor07 = Anchor07.Live { latest: true, max_age_ms: .None }
+
+test "lite-07 starts a live range at its first group, and ends the track" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: .Some(LIVE07) }])?
+    // Nothing can be said before there is a group.
+    let (said, _) = hear07_replies(mut s, id)?
+    assert said.is_empty()
+    let _ = sim_group(mut s, 0, track, 5, ["hello", ""])?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies(mut s, id)?
+    assert said == [.Start { range_id: 0, start: .Some(5), largest: .Largest { group: 5, frame: 1, ended: true } }]
+    let ids = sim_streams(s, 0, 0, .Uni)
+    assert ids.len() == 3
+    let (data, fin) = sim_hear(mut s, 9, 0, ids[2])?
+    assert fin && data.view_of() == wire07_group(4, 5, ["hello", ""], true)?.view_of()
+    s.nodes[0].end_track(track)?
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies(mut s, id)?
+    // The stream is the subscriber's to close.
+    assert said == [.End { group: 6 }] && !fin
+    s.link.at = 9
+    s.link.finish(0, id)
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies(mut s, id)?
+    assert said.is_empty() && fin
+    assert s.nodes[0].sessions[0].serves.is_empty() && s.nodes[0].is_drained()
+}
+
+test "lite-07 serves bounded ranges and closes once the peer has" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    for key in 1..=6 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    let ranges: Vec<SubRange07> = [
+        SubRange07 { start: .Some(.Position { group: 2, frame: 0 }), end: .Some(.Position { group: 4, frame: 0 }) },
+        SubRange07 { start: .Some(.Position { group: 3, frame: 0 }), end: .Some(.Position { group: 3, frame: 0 }) },
+    ]
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", ranges)?, true)?
+    sim_run(mut s)?
+    let edge: Edge07 = .Largest { group: 6, frame: 0, ended: true }
+    assert sim_streams(s, 0, 0, .Uni).len() == 4
+    for group in sim_streams(s, 0, 0, .Uni)[2..] { let _ = sim_hear(mut s, 9, 0, group)? }
+    sim_wait(mut s, 5)?
+    let (said, fin) = hear07_replies(mut s, id)?
+    assert said == [
+        .Start { range_id: 0, start: .Some(2), largest: edge },
+        .Start { range_id: 1, start: .None, largest: edge },
+    ]
+    assert fin && s.nodes[0].sessions[0].serves.is_empty()
+}
+
+test "lite-07 updates add, retune and remove ranges" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: .Some(LIVE07), priority: 1 }])?
+    for key in 1..=3 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    let _ = hear07_replies(mut s, id)?
+    let tune = SubscribeUpdate07 { remove: [], add: [], retune: [Retune07 { range_id: 0, priority: 9, max_age_ms: .Some(70) }] }
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, tune)?
+    sim_add(mut s, 9, 0, id, out, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].opts.priority == 9 && s.nodes[0].sessions[0].serves[0].opts.max_age_ms == 70
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, SubscribeUpdate07 { remove: [0], add: [SubRange07 { start: .Some(.Position { group: 8, frame: 0 }) }], retune: [] })?
+    sim_add(mut s, 9, 0, id, out, false)?
+    sim_run(mut s)?
+    for key in [7u64, 8] { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    let (said, _) = hear07_replies(mut s, id)?
+    assert said.len() == 1 && said[0] is .Start { range_id: 1, start: .Some(8), .. }
+    // Group 7 is in neither range. Three came before.
+    assert sim_streams(s, 0, 0, .Uni).len() == 2 + 3 + 1
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, SubscribeUpdate07 { remove: [0], add: [], retune: [] })?
+    sim_add(mut s, 9, 0, id, out, false)?
+    expect_refused(mut s)?
+}
+
+test "lite-07 names groups that got too old before they had a stream" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: .Some(.Live { latest: true, max_age_ms: .Some(50) }) }])?
+    let _ = sim_group(mut s, 0, track, 1, ["x"])?
+    sim_run(mut s)?
+    let _ = hear07_replies(mut s, id)?
+    s.link.conns[0].max_uni = 0
+    for key in [2u64, 3] { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    sim_wait(mut s, 60)?
+    let (said, _) = hear07_replies(mut s, id)?
+    assert said == [.Drop { start: 2, end: 3 }]
+}
+
+test "lite-07 refuses unknown broadcasts and other identities of known ones" {
+    let s = sim_solo07(NodeConfig {})?
+    let _ = sim_publish(mut s, 0, "a")?
+    let lost = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "b", [SubRange07 {}])?, false)?
+    let target = Target07 { broadcast: Path.parse("a")?, identity: .Some(Identity07 { text: "another" }), ..Target07.any(Path.empty()) }
+    let pinned = sim_say(mut s, 9, 0, .Bidi, wire07_bidi(.Subscribe, Subscribe07 { id: 1, target: move target, track: "video", ranges: [SubRange07 {}] })?, false)?
+    sim_run(mut s)?
+    for id in [lost, pinned] { assert (try sim_hear(mut s, 9, 0, id)).err() == .Some(.StreamReset(0x36)) }
+    assert !s.link.conns[0].closed
+}
+
+/// Node 0 subscribes to "a" of the peer's, which describes the track. Returns the
+/// streams of both requests.
+priv fn sim_ask07(mut s: Sim, opts: SubscribeUpdate, info: TrackInfo07) -> (u64, u64) fails { PathError, NodeError, CodecError, LinkError, NotFound } {
+    let _ = sim_subscribe(mut s, 0, 0, "a", opts)?
+    sim_run(mut s)?
+    let ids = sim_streams(s, 0, 0, .Bidi)
+    assert ids.len() == 2
+    let (asks, subs) = if s.nodes[0].sessions[0].bidis[1].kind == .AskTrack { (ids[0], ids[1]) } else { (ids[1], ids[0]) }
+    let (data, _) = sim_hear(mut s, 9, 0, asks)?
+    let c = Cursor.new(data.view_of()[1..])
+    assert data.view_of()[0] == 6
+    let ask = decode_msg07<Track07>(mut c)?
+    assert ask.target.broadcast.as_str() == "a" && ask.track == "video"
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, info)?
+    sim_add(mut s, 9, 0, asks, out, true)?
+    sim_run(mut s)?
+    (asks, subs)
+}
+
+test "lite-07 subscribes with a live range, and reports what the publisher says" {
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, SubscribeUpdate { max_age_ms: 40, ..VIDEO }, TrackInfo07 { priority: 0 })?
+    let (data, fin) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of()[1..])
+    let ask = decode_msg07<Subscribe07>(mut c)?
+    assert !fin && ask.ranges == [SubRange07 { start: .Some(.Live { latest: true, max_age_ms: .Some(40) }) }]
+    sim_add(mut s, 9, 0, id, wire07_replies([
+        .Start { range_id: 0, start: .Some(3), largest: .Largest { group: 3, frame: 0, ended: false } },
+        .Drop { start: 4, end: 6 },
+        .Old { start: 7, end: 8, max_age_ms: 40 },
+        // No loss, as there never was such a group.
+        .Skip { start: 6, end: 7 },
+    ])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 3, ["x"], true)?, true)?
+    sim_run(mut s)?
+    assert sim_count(s, 0, { e => e is .SubscribeOk { start: .Some(3), max_age_ms: 40, .. } }) == 1
+    assert sim_count(s, 0, { e => e is .SubscribeDrop { start: 4, end: 5, code: 0x33, .. } }) == 1
+    assert sim_count(s, 0, { e => e is .SubscribeDrop { start: 7, end: 7, code: 0x34, .. } }) == 1
+    s.nodes[0].update_subscription(0, 0, SubscribeUpdate { max_age_ms: 90, priority: 2, ..VIDEO })?
+    sim_run(mut s)?
+    let (data, _) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of())
+    let edit = decode_msg07<SubscribeUpdate07>(mut c)?
+    assert edit.remove.is_empty() && edit.add.is_empty() && edit.retune == [Retune07 { range_id: 0, priority: 2, max_age_ms: .Some(90) }]
+    assert sim_count(s, 0, { e => e is .SubscribeDrop { .. } }) == 2
+    // The end waits for a group that is still to come, but not once all are there.
+    sim_add(mut s, 9, 0, id, wire07_replies([.Skip { start: 8, end: 9 }, .End { group: 10 }])?, false)?
+    sim_run(mut s)?
+    sim_wait(mut s, 1000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 0
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 9, ["y"], true)?, true)?
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    assert sim_frames(s, 0, 0) == ["3:x", "9:y"]
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 1
+    let (_, fin) = sim_hear(mut s, 9, 0, id)?
+    assert fin
+}
+
+test "lite-07 asks for exact groups, and closes a request with an end at once" {
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, SubscribeUpdate { start: .Some(2), end: .Some(4), ..VIDEO }, TrackInfo07 { priority: 0 })?
+    let (data, fin) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of()[1..])
+    let ask = decode_msg07<Subscribe07>(mut c)?
+    assert fin && ask.ranges == [SubRange07 { start: .Some(.Position { group: 2, frame: 0 }), end: .Some(.Position { group: 5, frame: 0 }) }]
+    assert (try s.nodes[0].update_subscription(0, 0, VIDEO)) == .Err(.Codec(.InvalidRange))
+}
+
+test "lite-07 subscription fails with its track" {
+    let s = sim_solo07(NodeConfig {})?
+    let _ = sim_subscribe(mut s, 0, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.at = 9
+    for id in sim_streams(s, 0, 0, .Bidi) { s.link.abandon(0, id, .Unroutable) }
+    sim_run(mut s)?
+    assert s.logs[0] == [.SubCancelled { conn: 0, sub_id: 0, code: 0x36 }]
+    assert !s.link.conns[0].closed && s.nodes[0].sessions[0].bidis.len() == 1
+}
+
+// Groups
+
+test "lite-07 delivers announcements, sparse groups and the end of a track" {
+    let s = sim_pair07()
+    let _ = s.nodes[1].watch_announcements(0, Path.parse("live")?)?
+    check_media07(mut s)?
+}
+
+test "lite-07 makes progress however little a write takes" {
+    for size in [1u64, 7] {
+        let s = sim_pair07()
+        let _ = s.nodes[1].watch_announcements(0, Path.parse("live")?)?
+        s.link.max_write = size
+        s.link.conns[0].window = 16
+        check_media07(mut s)?
+    }
+}
+
+priv fn check_media07(mut s: Sim) fails { PathError, NodeError, OriginError, NotFound } {
+    let track = sim_publish(mut s, 0, "live/a")?
+    sim_run(mut s)?
+    assert s.logs[1] == [.Announced { conn: 0, path: Path.parse("live/a")?, active: true, hops: [] }]
+    let sub = sim_subscribe(mut s, 1, 0, "live/a", VIDEO)?
+    sim_run(mut s)?
+    for key in [1000u64, 5000, 9000] {
+        let _ = sim_group(mut s, 0, track, key, ["one", "", "a longer frame of $key"])?
+        sim_run(mut s)?
+    }
+    assert sim_count(s, 1, { e => e is .SubscribeOk { start: .Some(1000), .. } }) == 1
+    s.nodes[0].end_track(track)?
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .TrackEnded { .. } }) == 0
+    sim_wait(mut s, 250)?
+    assert sim_frames(s, 1, sub) == [
+        "1000:one", "1000:", "1000:a longer frame of 1000",
+        "5000:one", "5000:", "5000:a longer frame of 5000",
+        "9000:one", "9000:", "9000:a longer frame of 9000",
+    ]
+    assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 3
+    assert sim_count(s, 1, { e => e is .TrackEnded { .. } }) == 1
+    assert s.link.resets.is_empty() && s.link.stops.is_empty()
+    assert s.nodes[0].is_drained() && s.nodes[1].is_drained()
+    // Only the announce streams are left, at both ends.
+    assert fl_known(s.link, 0, 0) == 2 && fl_known(s.link, 0, 1) == 2
+}
+
+test "lite-07 frames carry their times" {
+    let s = sim_pair07()
+    let track = sim_publish(mut s, 0, "a")?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let g = s.nodes[0].begin_group(track, 500, sim_time(s))?
+    assert (try s.nodes[0].publish_frame_at(g, "x", 501)) == .Err(.InvalidCount)
+    for at in [500u64, 533, 566] { let _ = s.nodes[0].publish_frame_at(g, "x", at)? }
+    assert (try s.nodes[0].publish_frame_at(g, "x", 565)) == .Err(.InvalidCount)
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let .GroupEnded { group_id: got, .. } = s.logs[1][sim_when(s, 1, { e => e is .GroupEnded { .. } })?] else { fail NotFound {} }
+    let .Some(copy) = s.nodes[1].origin().group(got) else { fail NotFound {} }
+    assert [f.timestamp for f in copy.frames] == [.Some(500), .Some(533), .Some(566)]
+    assert copy.state == .Complete
+    let .Some(t) = s.nodes[1].origin().track(copy.track) else { fail NotFound {} }
+    assert t.info.timescale == 1000
+}
+
+test "lite-07 group on the wire has time deltas and an end" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, _) = sim_serve07(mut s, [SubRange07 { start: .Some(LIVE07) }])?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let g = s.nodes[0].begin_group(track, 500, sim_time(s))?
+    let _ = s.nodes[0].publish_frame_at(g, "a", 500)?
+    let _ = s.nodes[0].publish_frame_at(g, "b", 533)?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let (data, fin) = sim_hear(mut s, 9, 0, sim_streams(s, 0, 0, .Uni)[2])?
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 500, frame_start: 0 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("a")
+    encode_frame_header07(mut want, 1, .Some(33), .None)?
+    want.push_str("b")
+    encode_group_end07(mut want, 0)
+    assert fin && data.view_of() == want.view_of()
+}
+
+test "lite-07 holds groups until it knows how to read them" {
+    let s = sim_solo07(NodeConfig {})?
+    let _ = sim_subscribe(mut s, 0, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    let group = wire07_uni(.Group, GroupHeader07 { subscribe_id: 0, group_key: 10, frame_start: 0 })?
+    encode_frame_header07(mut group, 1, .None, .None)?
+    group.push_str("a")
+    encode_frame_header07(mut group, 1, .Some(5), .None)?
+    group.push_str("b")
+    encode_group_end07(mut group, 1)
+    let _ = sim_say(mut s, 9, 0, .Uni, group, true)?
+    sim_run(mut s)?
+    assert s.logs[0].is_empty() && !s.nodes[0].has_held_group()
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, TrackInfo07 { priority: 0, timescale: .Some(1000) })?
+    let asks = [b.stream ?? 0 for b in s.nodes[0].sessions[0].bidis if b.kind == .AskTrack]
+    sim_add(mut s, 9, 0, asks[0], out, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, 0) == ["10:a", "10:b"]
+}
+
+// Everything else
+
+test "lite-07 reports goaway, once and only from a server with an address" {
+    let away = wire07_bidi(.Goaway, Goaway07 { uri: "https://b.example" })?
+    let s = sim_solo07(NodeConfig {})?
+    let _ = sim_say(mut s, 9, 0, .Bidi, away, true)?
+    sim_run(mut s)?
+    assert s.logs[0] == [.Goaway { conn: 0, uri: "https://b.example" }]
+    assert (try s.nodes[0].watch_announcements(0, Path.empty())) == .Err(.GoingAway)
+    assert !s.link.conns[0].closed
+    let _ = sim_say(mut s, 9, 0, .Bidi, away, true)?
+    expect_refused(mut s)?
+    let s = sim_solo07(RELAY)?
+    let _ = sim_say(mut s, 9, 0, .Bidi, away, true)?
+    expect_refused(mut s)?
+}
+
+test "lite-07 refuses streams it doesn't know and lives on" {
+    let s = sim_solo07(NodeConfig {})?
+    for kind in ["00", "01", "03", "04", "08", "09", "3f"] {
+        let id = sim_say(mut s, 9, 0, .Bidi, hex(kind)?, false)?
+        sim_run(mut s)?
+        assert (try sim_hear(mut s, 9, 0, id)).err() == .Some(.StreamReset(0x30))
+    }
+    let _ = sim_say(mut s, 9, 0, .Uni, "\x07", false)?
+    sim_run(mut s)?
+    assert s.link.stops[s.link.stops.len() - 1].code == 0x30
+    assert !s.link.conns[0].closed
+}
+
+test "lite-07 grants an empty token what the connection may do, and no other" {
+    let s = sim_solo07(RELAY)?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_bidi(.Auth, Auth07 { token: [] })?, false)?
+    let bad = sim_say(mut s, 9, 0, .Bidi, wire07_bidi(.Auth, Auth07 { token: [1, 2] })?, false)?
+    sim_run(mut s)?
+    let (data, fin) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of())
+    assert !fin && AuthReply07.decode(mut c)? == .Ok { publish: [Path.empty()], subscribe: [Path.empty()], expires_ms: .None }
+    let (data, fin) = sim_hear(mut s, 9, 0, bad)?
+    let c = Cursor.new(data.view_of())
+    assert fin && AuthReply07.decode(mut c)? is .Error { code: 0x30, .. }
+}
+
+test "lite-07 session survives whatever a peer sends" (seed: u64) {
+    let state = (seed + 1) * 0x9e37_79b9
+    let add = PrefixAdd07 { prefix: Path.empty(), hidden: true }
+    let golden: Vec<(Dir, std.bytes.Bytes)> = [
+        (.Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(LIVE07) }])?),
+        (.Bidi, wire07_subscribe(1, "a", [SubRange07 {}, SubRange07 { start: .Some(.Time { time: 2 }), end: .Some(.Position { group: 3, frame: 1 }) }])?),
+        (.Bidi, wire07_bidi(.Track, Track07 { target: Target07.any(Path.parse("a")?), track: "video" })?),
+        (.Bidi, wire07_bidi(.Goaway, Goaway07 { uri: "a" })?),
+        (.Bidi, wire07_bidi(.Auth, Auth07 { token: [] })?),
+        (.Uni, wire07_group(0, 1, ["one", "two"], true)?),
+        (.Uni, wire07_group(0, 2, ["", "three"], false)?),
+        (.Uni, wire07_uni(.Setup, Setup07 { implementation: .Some("x") })?),
+        (.Uni, wire07_announce(true, [.Request { request: AnnounceRequest07 { remove: [], add: [add] } }, .Ok, claim_start07("b", "x", [5])?, .Synced { prefix_id: 0 }, .End { id: 0, lost: false }])?),
+    ]
+    for role in [NodeRole.Client, NodeRole.Relay] {
+        for _ in 0..12 {
+            let s = sim_new([NodeConfig { role, hop_id: 3 }])
+            let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+            let track = sim_publish(mut s, 0, "a")?
+            if role == .Client {
+                let _ = sim_subscribe(mut s, 0, conn, "b", VIDEO)?
+                let _ = s.nodes[0].watch_announcements(conn, Path.empty())?
+            }
+            sim_run(mut s)?
+            for step in 0..30 {
+                let pick = next_random(mut state) % golden.len()
+                let data: Vec<u8> = []
+                for b in golden[pick].1.view_of() {
+                    let raw = next_random(mut state)
+                    data.push(if raw & 0x1f00 == 0 { (raw & 255).to_u8() } else { b })
+                }
+                let fin = next_random(mut state) % 3 == 0
+                // The connection may be over by now.
+                let _ = try sim_say(mut s, 9, conn, golden[pick].0, data, fin)
+                if next_random(mut state) % 3 == 0 { let _ = try sim_group(mut s, 0, track, step, ["x", "y"]) }
+                sim_wait(mut s, next_random(mut state) % 200)?
+            }
+            s.link.disconnect(conn, .None, "")
+            sim_run(mut s)?
+            assert sim_count(s, 0, { e => e is .SessionClosed(_) }) == 1
+            let .Some(t) = s.nodes[0].origin().track(track) else { fail NotFound {} }
+            assert t.subscriber_count == 0
+            assert s.nodes[0].origin().announcements(Path.empty(), .None).len() == 1
+        }
+    }
+}
+
+// Findings of review
+
+/// What the peer hears of a request: the group and frame keys of each stream since.
+priv fn hear07_groups(mut s: Sim, conn: u64, at: u64, skip: u64) -> Vec<(u64, std.bytes.Bytes)> fails { LinkError, CodecError } {
+    let out: Vec<(u64, std.bytes.Bytes)> = []
+    for id in sim_streams(s, conn, 0, .Uni)[2 + skip..] {
+        let (data, _) = sim_hear(mut s, at, conn, id)?
+        let c = Cursor.new(data.view_of()[1..])
+        let header = decode_msg07<GroupHeader07>(mut c)?
+        out.push((header.group_key, move data))
+    }
+    out
+}
+
+priv fn wire07_update(remove: Vec<u64>, add: Vec<SubRange07>) -> std.bytes.Bytes fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, SubscribeUpdate07 { remove: remove.clone(), add: add.clone(), retune: [] })?
+    out
+}
+
+priv fn position07(group: u64, frame: u64) -> Option<Anchor07> { .Some(.Position { group, frame }) }
+
+priv fn prefix07(text: str) -> PrefixAdd07 fails { PathError } { PrefixAdd07 { prefix: Path.parse(text)?, hidden: false } }
+
+test "lite-07 limits all prefixes that a peer watches, not those of one edit" {
+    let s = sim_solo07(NodeConfig { limits: ResourceLimits { max_announcements: 2 } })?
+    let up = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [
+        .Request { request: AnnounceRequest07 { remove: [], add: [prefix07("a")?, prefix07("b")?] } },
+        // What goes makes room in the same edit.
+        .Request { request: AnnounceRequest07 { remove: [0], add: [prefix07("c")?] } },
+    ])?, false)?
+    sim_run(mut s)?
+    assert !s.link.conns[0].closed && s.nodes[0].sessions[0].ann.asks.len() == 2
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Request { request: AnnounceRequest07 { remove: [], add: [prefix07("d")?] } }])?, false)?
+    expect_refused(mut s)?
+}
+
+test "lite-07 splits an edit that is too long for one message" {
+    let long = ""
+    for _ in 0..4000 { long.push("x") }
+    let s = sim_solo07(NodeConfig {})?
+    s.link.conns[0].window = 1_000_000
+    let _ = s.nodes[0].watch_announcements(0, Path.parse("first")?)?
+    sim_run(mut s)?
+    let _ = hear07_control(mut s)?
+    for i in 0..40 { let _ = s.nodes[0].watch_announcements(0, Path.parse("$i$long")?)? }
+    let up = sim_say(mut s, 9, 0, .Uni, wire07_announce(true, [.Ok, .Synced { prefix_id: 0 }])?, false)?
+    let said = hear07_more(mut s)?
+    assert !s.link.conns[0].closed && said.len() == 3
+    let count: u64 = 0
+    for i in 0..said.len() {
+        let .Request { request } = said[i] else { fail NotFound {} }
+        assert request.more == (i + 1 < said.len())
+        for a in request.add {
+            assert a.prefix.as_str() == "$count$long"
+            count += 1
+        }
+    }
+    assert count == 40
+    // One answer is for all of it.
+    sim_add(mut s, 9, 0, up, wire07_announce(false, [.Ok, .Synced { prefix_id: 40 }])?, false)?
+    sim_run(mut s)?
+    assert !s.link.conns[0].closed && s.nodes[0].sessions[0].ann.editing.is_none()
+    // A node takes such an edit too.
+    let s = sim_pair07()
+    let _ = s.nodes[1].watch_announcements(0, Path.parse("first")?)?
+    for i in 0..40 { let _ = s.nodes[1].watch_announcements(0, Path.parse("$i$long")?)? }
+    let _ = s.nodes[0].publish_broadcast(Path.parse("39$long/a")?)?
+    sim_run(mut s)?
+    assert !s.link.conns[0].closed && heard07(s, "39$long/a", true) == 1
+}
+
+test "lite-07 connection ends with its announce stream" {
+    let s = sim_solo07(NodeConfig {})?
+    s.link.at = 9
+    s.link.stop(0, sim_streams(s, 0, 0, .Uni)[1], .Cancelled)
+    expect_refused(mut s)?
+    assert (try s.nodes[0].watch_announcements(0, Path.empty())).is_err()
+}
+
+test "lite-07 opens its announce stream even after a goaway" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+    s.link.conns[conn].max_uni = 1
+    let _ = sim_say(mut s, 9, conn, .Bidi, wire07_bidi(.Goaway, Goaway07 { uri: "" })?, true)?
+    sim_run(mut s)?
+    assert !s.link.conns[conn].closed && sim_streams(s, conn, 0, .Uni).len() == 1
+    let _ = sim_hear(mut s, 9, conn, sim_streams(s, conn, 0, .Uni)[0])?
+    sim_run(mut s)?
+    assert !s.link.conns[conn].closed && sim_streams(s, conn, 0, .Uni).len() == 2
+}
+
+test "lite-07 ends a group at the time that its last frame inherits" {
+    let s = sim_pair07()
+    let track = sim_publish(mut s, 0, "a")?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let g = s.nodes[0].begin_group(track, 500, sim_time(s))?
+    for at in [500u64, 533] { let _ = s.nodes[0].publish_frame_at(g, "x", at)? }
+    let _ = s.nodes[0].publish_frame(g, "y")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    assert s.link.resets.is_empty()
+    let .GroupEnded { group_id, .. } = s.logs[1][sim_when(s, 1, { e => e is .GroupEnded { .. } })?] else { fail NotFound {} }
+    let .Some(copy) = s.nodes[1].origin().group(group_id) else { fail NotFound {} }
+    assert copy.state == .Complete && [f.timestamp for f in copy.frames] == [.Some(500), .Some(533), .Some(533)]
+    assert s.nodes[1].ends.get_cloned(group_id) == .Some(533)
+}
+
+test "lite-07 sends an ascending range oldest first, and others newest first" {
+    for order in [GroupOrder07.Ascending, .Descending] {
+        let s = sim_solo07(NodeConfig {})?
+        let track = sim_publish(mut s, 0, "a")?
+        for key in 1..=4 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+        let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { order, start: position07(1, 0) }])?, false)?
+        sim_run(mut s)?
+        let ids = sim_streams(s, 0, 0, .Uni)[2..].to_vec()
+        let ranks: Vec<i64> = []
+        for x in s.link.conns[0].streams { if ids.contains(x.id) { ranks.push(x.halves[0].priority) } }
+        // Whichever goes first is the most urgent to the transport too.
+        assert ranks == [0, -1, -2, -3]
+        let keys = [g.0 for g in hear07_groups(mut s, 0, 9, 0)?]
+        assert keys == (if order is .Ascending { [1u64, 2, 3, 4] } else { [4u64, 3, 2, 1] })
+    }
+}
+
+test "lite-07 retune changes the order of what is still to be sent" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    for key in 1..=3 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    s.link.conns[0].max_uni = 2
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0) }])?, false)?
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, SubscribeUpdate07 { remove: [], add: [], retune: [Retune07 { range_id: 0, order: .Ascending }] })?
+    sim_add(mut s, 9, 0, id, out, false)?
+    sim_run(mut s)?
+    s.link.conns[0].max_uni = 100
+    s.link.conns[0].refused.push((0, .Uni))
+    sim_run(mut s)?
+    assert [g.0 for g in hear07_groups(mut s, 0, 9, 0)?] == [1, 2, 3]
+}
+
+test "lite-07 stops at the frame a range ends before, and calls no slice whole" {
+    for whole in [true, false] {
+        let s = sim_solo07(NodeConfig {})?
+        let track = sim_publish(mut s, 0, "a")?
+        let _ = sim_group(mut s, 0, track, 4, ["p", "q"])?
+        let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+        for text in ["a", "b", "c"] { let _ = s.nodes[0].publish_frame(g, std.bytes.of_str(text))? }
+        // A slice needs no more of its group than its own frames.
+        if whole { s.nodes[0].finish_group(g)? }
+        let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(4, 0), end: position07(5, 2) }])?, true)?
+        sim_run(mut s)?
+        let got = hear07_groups(mut s, 0, 9, 0)?
+        assert got.len() == 2
+        assert got[0].1.view_of() == wire07_group(0, 5, ["a", "b"], false)?.view_of()
+        assert got[1].1.view_of() == wire07_group(0, 4, ["p", "q"], true)?.view_of()
+        sim_wait(mut s, 5)?
+        let (said, fin) = hear07_replies(mut s, id)?
+        assert fin && said.len() == 1 && s.nodes[0].sessions[0].serves.is_empty()
+        for r in s.link.resets { assert r.by != 0 }
+    }
+}
+
+test "lite-07 sends a group whole if another range goes on past the slice" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_group(mut s, 0, track, 5, ["a", "b", "c"])?
+    let ranges: Vec<SubRange07> = [SubRange07 { end: position07(5, 2) }, SubRange07 { start: position07(5, 0) }, SubRange07 { start: position07(5, 2), end: position07(5, 2) }]
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
+    sim_run(mut s)?
+    assert hear07_groups(mut s, 0, 9, 0)?[0].1.view_of() == wire07_group(0, 5, ["a", "b", "c"], true)?.view_of()
+    let (said, _) = hear07_replies(mut s, id)?
+    assert said.len() == 3 && said[2] is .Start { range_id: 2, start: .None, .. }
+}
+
+test "lite-07 finishes a live range whose end the track jumped over" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(LIVE07), end: position07(5, 0) }])?, true)?
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies(mut s, id)?
+    assert said.is_empty() && !fin
+    let _ = sim_group(mut s, 0, track, 10, ["x"])?
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies(mut s, id)?
+    assert said == [.Start { range_id: 0, start: .None, largest: .Largest { group: 10, frame: 0, ended: true } }] && fin
+    assert s.nodes[0].sessions[0].serves.is_empty() && sim_streams(s, 0, 0, .Uni).len() == 2
+}
+
+test "lite-07 keeps history that no age limit covers beside a live range with one" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    for key in 1..=5 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    s.link.conns[0].max_uni = 2
+    let now: Option<Anchor07> = .Some(.Live { latest: true, max_age_ms: .Some(0) })
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0), end: position07(6, 0) }, SubRange07 { start: now }])?, false)?
+    sim_run(mut s)?
+    for key in 6..=7 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    sim_run(mut s)?
+    sim_wait(mut s, 100)?
+    // Both cover 5. Only what the live range alone does got too old.
+    let (said, _) = hear07_replies(mut s, id)?
+    assert [r for r in said if r is .Drop { .. }] == [.Drop { start: 6, end: 7 }]
+    s.link.conns[0].max_uni = 100
+    s.link.conns[0].refused.push((0, .Uni))
+    sim_run(mut s)?
+    assert [g.0 for g in hear07_groups(mut s, 0, 9, 0)?] == [7, 5, 4, 3, 2, 1]
+}
+
+test "lite-07 asks for exact groups with an age limit" {
+    let opts = SubscribeUpdate { start: .Some(2), end: .Some(4), max_age_ms: 70, ..VIDEO }
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, opts, TrackInfo07 { priority: 0 })?
+    let (data, fin) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of()[1..])
+    let ask = decode_msg07<Subscribe07>(mut c)?
+    assert fin && ask.ranges == [SubRange07 { start: .Some(.Joined { group: 2, frame: 0, max_age_ms: .Some(70) }), end: position07(5, 0) }]
+    // The publisher holds itself to both.
+    let s = sim_pair07()
+    let track = sim_publish(mut s, 0, "a")?
+    for key in 1..=6 { let _ = sim_group(mut s, 0, track, key, ["x"])? }
+    let _ = sim_subscribe(mut s, 1, 0, "a", opts)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves.is_empty() || s.nodes[0].sessions[0].serves[0].opts.max_age_ms == 70
+    assert sim_count(s, 1, { e => e is .SubscribeOk { start: .Some(2), end: .Some(4), max_age_ms: 70, .. } }) == 1
+    let got = sim_frames(s, 1, 0)
+    got.sort()
+    assert got == ["2:x", "3:x", "4:x"]
+}
+
+test "lite-07 waits for groups before the end that nobody accounted for" {
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, VIDEO, TrackInfo07 { priority: 0 })?
+    let edge: Edge07 = .Largest { group: 8, frame: 0, ended: true }
+    sim_add(mut s, 9, 0, id, wire07_replies([.Start { range_id: 0, start: .Some(8), largest: edge }, .End { group: 11 }])?, false)?
+    for key in [8u64, 10] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    sim_wait(mut s, 2000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 0
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 9, ["late"], true)?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, 0) == ["8:x", "10:x", "9:late"]
+    sim_wait(mut s, 250)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 1
+}
+
+test "lite-07 publisher names the gaps before it ends a track" {
+    let s = sim_solo07(NodeConfig { origin_limits: OriginLimits { max_groups_per_track: 2 } })?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: .Some(LIVE07) }])?
+    for key in [5u64, 9, 12, 20] {
+        let _ = sim_group(mut s, 0, track, key, ["x"])?
+        sim_run(mut s)?
+        let _ = hear07_groups(mut s, 0, 9, sim_streams(s, 0, 0, .Uni).len() - 3)?
+    }
+    let _ = hear07_replies(mut s, id)?
+    s.nodes[0].end_track(track)?
+    sim_run(mut s)?
+    sim_wait(mut s, 5)?
+    let (said, _) = hear07_replies(mut s, id)?
+    // Only of what it never had to drop it knows that there never was more.
+    assert said == [.Drop { start: 6, end: 9 }, .Skip { start: 10, end: 12 }, .Skip { start: 13, end: 20 }, .End { group: 21 }]
+}
+
+test "lite-07 spans of groups merge, and stay few" {
+    let spans = Spans07 {}
+    for (a, b) in [(10u64, 12u64), (20, 22), (12, 13), (5, 6), (21, 30), (6, 6)] { l7_settle(mut spans, a, b) }
+    assert [(x.start, x.end) for x in spans.spans] == [(5, 6), (10, 13), (20, 30)]
+    assert [(x.start, x.end) for x in l7_gaps(spans.spans, 4, 32)] == [(4, 5), (6, 10), (13, 20), (30, 32)]
+    assert l7_all_settled(spans, 20, 30) && l7_all_settled(spans, 9, 9) && !spans.overflowed
+    l7_settle(mut spans, 0, 40)
+    assert [(x.start, x.end) for x in spans.spans] == [(0, 40)]
+    for i in 0..3000 { l7_settle(mut spans, 100 + i * 2, 101 + i * 2) }
+    assert spans.spans.len() == MAX_SPANS && spans.overflowed && !l7_all_settled(spans, 0, 100)
+}
+
+test "lite-07 span overflow keeps the full drain grace for unknown gaps" {
+    let s = sim_solo07(NodeConfig {})?
+    let (_, id) = sim_ask07(mut s, VIDEO, TrackInfo07 { priority: 0 })?
+    let end = (MAX_SPANS + 1) * 2
+    let edge: Edge07 = .Largest { group: end - 1, frame: 0, ended: true }
+    sim_add(mut s, 9, 0, id, wire07_replies([.Start { range_id: 0, start: .Some(0), largest: edge }])?, false)?
+    // 1,025 disjoint settled spans overflow MAX_SPANS without closing the gap at group 1.
+    let batch: Vec<SubscribeReply07> = []
+    for i in 0..=MAX_SPANS {
+        batch.push(.Skip { start: i * 2, end: i * 2 + 1 })
+        if batch.len() == 64 || i == MAX_SPANS {
+            sim_add(mut s, 9, 0, id, wire07_replies(std.mem.take(mut batch))?, false)?
+            sim_run(mut s)?
+        }
+    }
+    // Even after every later gap is settled, the dropped prefix keeps 5 s grace intact.
+    sim_add(mut s, 9, 0, id, wire07_replies([.Skip { start: 3, end }, .End { group: end }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].recvs[0].settled.overflowed
+    sim_wait(mut s, 1000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 0
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 1, ["delayed"], true)?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, 0) == ["1:delayed"]
+    sim_wait(mut s, 4000)?
+    assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == 1
+}
+
+test "lite-07 update extends an active writer past its previous frame stop" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "a")?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+    assert s.nodes[0].sessions[0].serves[0].writers[0].stop == .Some(2)
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].stop.is_none()
+    let _ = s.nodes[0].publish_frame(g, "b")?
+    let _ = s.nodes[0].publish_frame(g, "c")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 1
+    assert got[0].1.view_of() == wire07_group(0, 5, ["a", "b", "c"], true)?.view_of()
+}
+
+test "lite-07 update continues a group that already closed at its frame stop" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_group(mut s, 0, track, 5, ["a", "b", "c", "d"])?
+    let id = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    let first = hear07_groups(mut s, 0, 9, 0)?
+    assert first.len() == 1
+    assert first[0].1.view_of() == wire07_group(0, 5, ["a", "b"], false)?.view_of()
+    assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    let more = hear07_groups(mut s, 0, 9, 1)?
+    assert more.len() == 1
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 0, group_key: 5, frame_start: 2 })?
+    for text in ["c", "d"] {
+        encode_frame_header07(mut want, text.len(), .None, .None)?
+        want.push_str(text)
+    }
+    encode_group_end07(mut want, 1)
+    assert more[0].1.view_of() == want.view_of()
+}
+
+test "lite-07 timed slice inherits a skipped timestamp and then uses zero deltas" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, _) = sim_serve07(mut s, [SubRange07 { start: position07(500, 3) }])?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let g = s.nodes[0].begin_group(track, 500, sim_time(s))?
+    for at in [500u64, 533] { let _ = s.nodes[0].publish_frame_at(g, "x", at)? }
+    for text in ["y", "a", "b"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 500, frame_start: 3 })?
+    encode_frame_header07(mut want, 1, .Some(33), .None)?
+    want.push_str("a")
+    encode_frame_header07(mut want, 1, .Some(0), .None)?
+    want.push_str("b")
+    encode_group_end07(mut want, 0)
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 1 && got[0].1.view_of() == want.view_of()
+}
+
+test "lite-04 and lite-07 deliver long untimed groups" {
+    for version in [Version.Lite04, Version.Lite07] {
+        let s = sim_new([NodeConfig {}, NodeConfig {}])
+        let _ = sim_connect_as(mut s, 0, 1, version)
+        let track = sim_publish(mut s, 0, "a")?
+        let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+        let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+        for _ in 0..4096 { let _ = s.nodes[0].publish_frame(g, "x")? }
+        s.nodes[0].finish_group(g)?
+        sim_run(mut s)?
+        assert sim_frames(s, 1, 0).len() == 4096 && s.link.resets.is_empty()
+    }
+}
+
+test "lite-07 repositions a queued continuation before stream credit returns" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?
+    let _ = sim_group(mut s, 0, track, 5, ["a", "b", "c", "d"])?
+    sim_run(mut s)?
+    let _ = hear07_groups(mut s, 0, 9, 0)?
+    s.link.conns[0].max_uni = 0
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].queue[0].frame == 2
+    sim_add(mut s, 9, 0, id, wire07_update([1], [SubRange07 { start: position07(5, 3) }])?, false)?
+    sim_run(mut s)?
+    s.link.conns[0].max_uni = 100
+    s.link.conns[0].refused.push((0, .Uni))
+    sim_run(mut s)?
+    let more = hear07_groups(mut s, 0, 9, 1)?
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 3 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("d")
+    encode_group_end07(mut want, 1)
+    assert more.len() == 1 && more[0].1.view_of() == want.view_of()
+}
+
+test "lite-07 active writer stops before a gap and resumes on a separate stream" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "a")?
+    sim_run(mut s)?
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 4) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].stop == .Some(2)
+    for text in ["b", "c", "d", "e"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 2
+    assert got[0].1.view_of() == wire07_group(4, 5, ["a", "b"], false)?.view_of()
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 4 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("e")
+    encode_group_end07(mut want, 1)
+    assert got[1].1.view_of() == want.view_of()
+}
+
+/// Group 5 so far has frames "a" and "b", and a peer that wants [0, 2) and [4, ...).
+/// Its second stream waits for frame 4 while nothing more fits in the transport.
+priv fn sim_waiting07() -> (Sim, GroupId) fails { PathError, OriginError, CodecError, LinkError, NotFound } {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, _) = sim_serve07(mut s, [
+        SubRange07 { start: position07(5, 0), end: position07(5, 2) },
+        SubRange07 { start: position07(5, 4) },
+    ])?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    for text in ["a", "b"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+    s.nodes[0].config.media_send_cap = 1
+    s.link.at = 0
+    assert s.link.conn_send_buffered(0) >= 1
+    sim_run(mut s)?
+    (move s, g)
+}
+
+test "lite-07 continuation keeps its first frame while the media budget is full" {
+    let (s, g) = sim_waiting07()?
+    // Frames of the gap arrive both while the budget is full and after.
+    let _ = s.nodes[0].publish_frame(g, "c")?
+    sim_run(mut s)?
+    s.nodes[0].config.media_send_cap = std.u64.MAX
+    let _ = s.nodes[0].publish_frame(g, "d")?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 2
+    assert got[0].1.view_of() == wire07_group(4, 5, ["a", "b"], false)?.view_of()
+    let head = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 4 })?
+    assert got[1].1.view_of() == head.view_of()
+    let _ = s.nodes[0].publish_frame(g, "e")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let ids = sim_streams(s, 0, 0, .Uni)
+    assert ids.len() == 4
+    let (rest, fin) = sim_hear(mut s, 9, 0, ids[3])?
+    let want = std.bytes.Bytes.new()
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("e")
+    encode_group_end07(mut want, 1)
+    assert fin && rest.view_of() == want.view_of()
+}
+
+test "lite-07 continuation ends with a group that never gets to its first frame" {
+    let (s, g) = sim_waiting07()?
+    let _ = s.nodes[0].publish_frame(g, "c")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 2
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 4 })?
+    encode_group_end07(mut want, 1)
+    assert got[1].1.view_of() == want.view_of()
+}
+
+test "lite-07 range from a frame still to come keeps it while the media budget is full" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, _) = sim_serve07(mut s, [SubRange07 { start: position07(5, 2) }])?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    sim_run(mut s)?
+    s.nodes[0].config.media_send_cap = 1
+    sim_run(mut s)?
+    s.nodes[0].config.media_send_cap = std.u64.MAX
+    for text in ["a", "b", "c"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 2 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("c")
+    encode_group_end07(mut want, 1)
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 1 && got[0].1.view_of() == want.view_of()
+}

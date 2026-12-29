@@ -1,9 +1,20 @@
-# boq MVP
+# boq
 
-Build an experimental native QUIC client and server for moq-lite-04 on
-Blood 0.0.26. Offer only `moq-lite-04` via ALPN. Leave WebTransport, other
-drafts, and legacy `moql` negotiation for later. The underlying TLS and QUIC
-implementations are unaudited.
+The original MVP targeted `moq-lite-04` over native QUIC on Blood 0.0.26.
+The underlying TLS and QUIC implementations are unaudited.
+
+## moq-lite-07 support
+
+- ALPN now prefers `moq-lite-07` with automatic fallback to `moq-lite-04`.
+  The CLI can also pin either version.
+- `varint07`, `wire07` and `decoder07` implement the integer format, message
+  codecs and incremental decoding. Tests cover 45/45 upstream Lite-07
+  golden fixtures, including expected rejections.
+- `lite07` handles session state. The relay bridges 07 ↔ 04 through the
+  shared origin without copying frame payloads. `scripts/interop.sh`
+  exercises both versions and both bridge directions against moq-dev/moq.
+- WebTransport over HTTP/3, cluster routing and legacy `moql` negotiation
+  remain future work.
 
 ## Boundaries
 
@@ -20,7 +31,7 @@ implementations are unaudited.
 - `boq_cli` supplies host services and bquic.io.Native. It will exercise the
   same public client and server APIs as library users.
 
-## Delivery and acceptance
+## Original MVP delivery and acceptance
 
 1. Pin the bquic libraries, lock dependencies, and test core
    interfaces and path semantics. The I/O module and CLI start as stubs.

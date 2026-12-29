@@ -58,6 +58,8 @@ pub enum NodeEvent {
     SubscribeDrop { conn: u64, sub_id: u64, start: u64, end: u64, code: u64 }
     GroupStarted { conn: u64, sub_id: u64, group_id: GroupId, key: u64 }
     FrameReceived { conn: u64, sub_id: u64, group_id: GroupId, frame_idx: u64, size: u64 }
+    /// Its stream is over. A lite-07 publisher may leave the group .Incomplete, as its
+    /// state in the origin says.
     GroupEnded { conn: u64, sub_id: u64, group_id: GroupId }
     /// The publisher finished, and nothing more will arrive.
     TrackEnded { conn: u64, sub_id: u64 }
@@ -81,6 +83,12 @@ pub struct Node {
     priv detached: Vec<GroupId>
     priv next_key: u64 = 0
     priv turn: u64 = 0
+    /// Where lite-07 publishers said that whole groups end.
+    priv ends: Map<GroupId, u64>
+    /// What set_setup was told, by connection.
+    priv setups: Map<u64, Given07>
+    /// Tells our broadcasts from those of the same name that others publish.
+    priv mint: u64
     /// Read buffer, kept for its capacity.
     priv scratch: std.bytes.Bytes
 }
@@ -89,6 +97,7 @@ pub struct Node {
 pub fn Node.new(config: NodeConfig, seed: [u8; 32]) -> Node {
     let mixed: [u8; 16] = [0; 16]
     for i in 0..16 { mixed[i] = seed[i] ^ seed[i + 16] ^ 0x5a }
+    let heard_key = std.crypto.SipKey.from_bytes(mixed)
     let c = config.clone()
     c.hop_id = c.hop_id & MAX_VARINT
     c.max_active_writers = std.num.max<u64>(c.max_active_writers, 1)
@@ -98,11 +107,14 @@ pub fn Node.new(config: NodeConfig, seed: [u8; 32]) -> Node {
     Node {
         config: c,
         origin: Origin.new(config.origin_limits, seed),
-        heard_key: std.crypto.SipKey.from_bytes(mixed),
+        heard_key,
         sessions: [],
         index: Map.new(),
         events: [],
         detached: [],
+        ends: Map.new(),
+        setups: Map.new(),
+        mint: heard_key.hash13(std.bytes.of_str("identity")),
         scratch: std.bytes.Bytes.new(),
     }
 }
@@ -119,7 +131,7 @@ pub fn Node.take_events(mut n: Node) -> Vec<NodeEvent> { std.mem.take(mut n.even
 pub fn Node.has_held_group(n: Node) -> bool {
     for s in n.sessions {
         if s.lost { continue }
-        for r in s.rxs { if r.held.is_some() { return true } }
+        for r in s.rxs { if r.held is .Some(h) && !h.needs_info { return true } }
     }
     false
 }
@@ -145,11 +157,28 @@ pub fn Node.is_drained(n: Node) -> bool {
 pub fn Node.on_connected(mut n: Node, conn: u64, version: Version, _now: std.time.Instant) {
     if n.index.contains(conn) { return }
     n.index.insert(conn, n.sessions.len())
-    n.sessions.push(Session { conn, version })
+    n.sessions.push(Session { conn, version, ann: l7_new_ann(n.heard_key) })
+    if version == .Lite07 { l7_connected(mut n, n.sessions.len() - 1) }
     if n.config.role == .Relay {
         let si = n.sessions.len() - 1
         if (try node_watch(mut n, si, Path.empty(), true)).is_err() { sess_refuse(mut n.sessions[si], .Internal) }
     }
+}
+
+/// What a client asks of a lite-07 server when it connects: the path it wants to be
+/// at, if the transport's URL doesn't say, and its token. Call it before
+/// on_connected, or at least before the next pump. A relay, and other versions, have
+/// no use for it.
+pub fn Node.set_setup(mut n: Node, conn: u64, path: Path, token: Option<str>) {
+    n.setups.insert(conn, Given07 { path: path.clone(), token: token.clone() })
+    if n.index.get_cloned(conn) is .Some(si) && n.sessions[si].version == .Lite07 { l7_write_setup(mut n, si) }
+}
+
+/// What a lite-07 peer said when it connected, once that arrived.
+pub fn Node.peer_setup(n: Node, conn: u64) -> Option<view Setup07> {
+    let si = n.index.get_cloned(conn)?
+    let .Some(setup) = n.sessions[si].setup else { return .None }
+    .Some(setup)
 }
 
 pub fn Node.at_stream_limit(n: Node, conn: u64) -> bool {
@@ -174,7 +203,7 @@ pub fn Node.on_opened(mut n: Node, conn: u64, stream: u64, dir: Dir, _now: std.t
         .Uni => {
             if sess_rx(n.sessions[si], stream).is_some() { return }
             let dec = GroupStreamDecoder.new(n.sessions[si].version, n.config.limits.max_frame_bytes)
-            n.sessions[si].rxs.push(Rx { stream, typ: StreamTypeDecoder.new(), dec })
+            n.sessions[si].rxs.push(Rx { stream, typ: StreamTypeDecoder.new(), dec, l7: l7_new_rx(n) })
         },
         .Bidi => {
             if sess_bidi_of_stream(n.sessions[si], stream).is_some() { return }
@@ -219,6 +248,7 @@ pub fn Node.on_streams_available(mut n: Node, conn: u64, dir: Dir, _now: std.tim
 /// that its peer announced, with every byte of it. An application that wants the
 /// last frames pumps and looks at its events first.
 pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now: std.time.Instant) {
+    let _ = n.setups.remove(conn)
     let .Some(si) = n.index.get_cloned(conn) else { return }
     if !n.sessions[si].refused {
         for b in mut n.sessions[si].bidis { b.readable = b.stream.is_some() && !b.rx_done }
@@ -281,6 +311,7 @@ priv fn node_evictions(mut n: Node) {
     let ids = n.origin.take_evicted()
     if ids.is_empty() { return }
     n.detached.retain { id => !ids.contains(id) }
+    for id in ids { let _ = n.ends.remove(id) }
     for si in 0..n.sessions.len() { sess_evictions(mut n.sessions[si], n.origin) }
 }
 
@@ -290,13 +321,13 @@ priv fn node_has_work(n: Node, s: Session) -> bool {
     if !s.checks.is_empty() { return true }
     for b in s.bidis {
         if b.readable || sess_can_flush(b) { return true }
-        if b.stream.is_none() && !s.bidi_blocked { return true }
+        if b.stream.is_none() && !(if sess_is_uni(b) { s.uni_blocked } else { s.bidi_blocked }) { return true }
     }
     for r in s.rxs {
         if node_rx_ready(n, r) { return true }
     }
     for v in s.serves {
-        if (s.ack_retry == std.u64.MAX && node_finish_pending(n, v)) || node_is_served(s, v) { return true }
+        if (s.ack_retry == std.u64.MAX && v.quiet.is_none() && node_finish_pending(n, v)) || node_is_served(s, v) { return true }
     }
     !s.media_blocked && sess_pick(s, n.origin, n.config.max_active_writers).is_some()
 }
@@ -308,9 +339,9 @@ pub fn Node.next_deadline(n: Node, now: std.time.Instant) -> Option<std.time.Ins
     for s in n.sessions {
         if s.lost { continue }
         for v in s.serves {
-            let limit = sess_age_limit(v)
-            for item in v.queue { best = std.num.min(best, sess_expiry(item, limit) ?? std.u64.MAX) }
-            for w in v.writers { best = std.num.min(best, sess_expiry(w.item, limit) ?? std.u64.MAX) }
+            for item in v.queue { best = std.num.min(best, sess_expiry(item, sess_age_limit(v, item.key)) ?? std.u64.MAX) }
+            for w in v.writers { best = std.num.min(best, sess_expiry(w.item, sess_age_limit(v, w.item.key)) ?? std.u64.MAX) }
+            if v.quiet is .Some(until) && node_finish_pending(n, v) { best = std.num.min(best, until) }
         }
         best = std.num.min(best, s.ack_retry)
         best = std.num.min(best, s.finished_deadline)
@@ -359,6 +390,27 @@ pub fn Node.publish_frame(mut n: Node, group: GroupId, payload: [u8]) -> u64 fai
     node_evictions(mut n)
     n.origin.append_frame_bytes(group, payload)?
     index
+}
+
+/// Adds a whole frame with its time, in units of the track's timescale: see
+/// set_track_info. The first frame's time is the group's key, and time never runs
+/// backwards in a group, or that is InvalidCount.
+pub fn Node.publish_frame_at(mut n: Node, group: GroupId, payload: [u8], timestamp: u64) -> u64 fails { OriginError } {
+    let .Some(g) = n.origin.group(group) else { fail .Stale }
+    let last = g.key
+    for f in g.frames { last = f.timestamp ?? last }
+    if timestamp > MAX_TIMESTAMP07 || timestamp < last || (g.frames.is_empty() && timestamp != g.key) { fail .InvalidCount }
+    let index = n.origin.begin_frame_timed(group, payload.len(), .Some(timestamp))?
+    node_evictions(mut n)
+    n.origin.append_frame_bytes(group, payload)?
+    index
+}
+
+/// Describes a track of ours. Subscribers learn it once, so do this right after
+/// ensure_track. With a timescale, frames have times. InvalidCount means that it
+/// exceeds MAX_VARINT.
+pub fn Node.set_track_info(mut n: Node, track: TrackId, info: TrackInfo) fails { OriginError } {
+    n.origin.set_track_info(track, info)?
 }
 
 pub fn Node.finish_group(mut n: Node, group: GroupId) fails { OriginError } { n.origin.finish_group(group)? }
@@ -454,6 +506,9 @@ pub fn Node.update_subscription(mut n: Node, conn: u64, sub_id: u64, options: Su
     let .Some(ri) = sess_recv(n.sessions[si], sub_id) else { fail .UnknownSubscription }
     if !n.sessions[si].recvs[ri].app || n.sessions[si].recvs[ri].state != .Active { fail .UnknownSubscription }
     node_check_options(options)?
+    // A lite-07 subscription with an end is final once sent.
+    let bi = sess_bidi_of_recv(n.sessions[si], sub_id)
+    if n.sessions[si].version == .Lite07 && bi is .Some(i) && n.sessions[si].bidis[i].fin { fail .Codec(.InvalidRange) }
     node_update(mut n, si, ri, options)
 }
 
@@ -514,6 +569,8 @@ priv fn node_bidi(mut n: Node, kind: BidiKind) -> Bidi {
         kind,
         typ: StreamTypeDecoder.new(),
         msgs: if kind == .RecvSub { FrameMsgDecoder.new_typed(max) } else { FrameMsgDecoder.new(max) },
+        typ07: StreamTypeDecoder07.new(),
+        msgs07: if kind == .RecvSub { MsgDecoder07.new_typed(max) } else { MsgDecoder07.new(max) },
         out: std.bytes.Bytes.new(),
         prefix: Path.empty(),
         told: Set.new(),
@@ -522,6 +579,12 @@ priv fn node_bidi(mut n: Node, kind: BidiKind) -> Bidi {
 }
 
 priv fn node_watch(mut n: Node, si: u64, prefix: Path, relays: bool) -> u64 fails { CodecError } {
+    if n.sessions[si].version == .Lite07 {
+        let key = n.next_key
+        n.next_key += 1
+        l7_watch(mut n, si, if relays { .None } else { .Some(key) }, prefix)
+        return key
+    }
     let b = node_bidi(mut n, .Watch)
     b.relays = relays
     b.prefix = prefix.clone()
@@ -567,6 +630,7 @@ priv fn node_serves_announcements(n: Node, si: u64, bi: u64) -> bool {
 
 priv fn node_tell_active(mut n: Node, id: BroadcastId) {
     for si in 0..n.sessions.len() {
+        if !n.sessions[si].lost { l7_tell(mut n, si, id) }
         for bi in 0..n.sessions[si].bidis.len() {
             if !n.sessions[si].lost && node_serves_announcements(n, si, bi) { node_announce_to(mut n, si, bi, id) }
         }
@@ -575,6 +639,7 @@ priv fn node_tell_active(mut n: Node, id: BroadcastId) {
 
 priv fn node_tell_ended(mut n: Node, gone: RemovedBroadcast) {
     for si in 0..n.sessions.len() {
+        if !n.sessions[si].lost { l7_tell_ended(mut n, si, gone.id) }
         for bi in 0..n.sessions[si].bidis.len() {
             if !n.sessions[si].bidis[bi].told.remove(gone.id) { continue }
             if n.sessions[si].lost || !node_serves_announcements(n, si, bi) { continue }
@@ -595,20 +660,23 @@ priv fn node_unannounce(mut n: Node, id: BroadcastId) {
 /// Without a hop ID that could be our own echo, so then the broadcast is over.
 priv fn node_promote(mut n: Node, path: Path) {
     if n.config.role == .Client || n.config.hop_id == 0 { return }
-    let best: Option<(u64, u64)> = .None
+    let best: Option<(u64, Vec<u64>)> = .None
     let shortest = std.u64.MAX
     for si in 0..n.sessions.len() {
         if n.sessions[si].lost { continue }
-        for bi in 0..n.sessions[si].bidis.len() {
-            if !n.sessions[si].bidis[bi].relays { continue }
-            if n.sessions[si].bidis[bi].heard.get_view_str(path.as_str()) is .Some(hops) && hops.len() < shortest {
+        if n.sessions[si].ann.fronts.get_view_str(path.as_str()) is .Some(f) && f.claim.chain.len() < shortest {
+            shortest = f.claim.chain.len()
+            best = .Some((si, f.claim.chain.clone()))
+        }
+        for b in n.sessions[si].bidis {
+            if !b.relays { continue }
+            if b.heard.get_view_str(path.as_str()) is .Some(hops) && hops.len() < shortest {
                 shortest = hops.len()
-                best = .Some((si, bi))
+                best = .Some((si, hops.to_owned()))
             }
         }
     }
-    let .Some((si, bi)) = best else { return }
-    let .Some(hops) = n.sessions[si].bidis[bi].heard.get_cloned_str(path.as_str()) else { return }
+    let .Some((si, hops)) = best else { return }
     node_register(mut n, si, path, hops)
 }
 
@@ -686,18 +754,31 @@ priv fn node_subscribe(
     }
     let b = node_bidi(mut n, .RecvSub)
     b.sub = id
-    encode_varint(mut b.out, BidiType.Subscribe.to_u64())?
-    encode_message(mut b.out, message, n.sessions[si].version)?
+    let asks: Vec<Asked07> = []
+    if n.sessions[si].version == .Lite07 {
+        let ranges: Vec<SubRange07> = if app { [l7_ask_range(opts)] } else { l7_demand(n, track) }
+        for range in ranges { asks.push(Asked07 { id: asks.len(), range: range.clone() }) }
+        l7_subscribe(mut n, si, mut b, message, move ranges, track)?
+    } else {
+        encode_varint(mut b.out, BidiType.Subscribe.to_u64())?
+        encode_message(mut b.out, message, n.sessions[si].version)?
+    }
     n.sessions[si].next_sub += 1
-    n.sessions[si].recvs.push(Recv { id, app, broadcast, track, opts })
+    n.sessions[si].recvs.push(Recv { id, app, broadcast, track, opts, next_range: asks.len(), asks: move asks })
     n.sessions[si].bidis.push(move b)
     id
 }
 
 priv fn node_update(mut n: Node, si: u64, ri: u64, opts: SubscribeUpdate) {
-    if n.sessions[si].recvs[ri].opts == opts { return }
+    let lite07 = n.sessions[si].version == .Lite07
+    if !lite07 && n.sessions[si].recvs[ri].opts == opts { return }
     let .Some(bi) = sess_bidi_of_recv(n.sessions[si], n.sessions[si].recvs[ri].id) else { return }
     if n.sessions[si].bidis[bi].fin { return }
+    if lite07 {
+        let ranges: Vec<SubRange07> = if n.sessions[si].recvs[ri].app { [l7_ask_range(opts)] } else { l7_demand(n, n.sessions[si].recvs[ri].track) }
+        l7_update(mut n, si, ri, bi, opts, ranges)
+        return
+    }
     let encoded = try encode_message(mut n.sessions[si].bidis[bi].out, opts, n.sessions[si].version)
     if encoded.is_ok() { n.sessions[si].recvs[ri].opts = opts }
     node_limit_unsent(mut n, si)
@@ -891,6 +972,10 @@ priv fn node_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe, now
             return
         },
     }
+    if !l7_fits(n, track, .None, [], .Some(l7_kind(message.start.is_none(), true))) {
+        sess_drop_bidi(mut n.sessions[si], bi, .NotSupported)
+        return
+    }
     // Groups left from an earlier upstream subscription may be long out of date.
     let fresh = node_is_fresh(n, track)
     let counted = (try n.origin.subscribe(track)).is_ok()
@@ -906,9 +991,16 @@ priv fn node_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe, now
             end: message.end,
         },
     }
-    if fresh {
+    if message.start.is_none() {
+        if l7_live_floor(n, track) is .Some(floor) {
+            v.floor = floor
+        } else if l7_feeder(n, track).is_some() {
+            v.floor_pending = true
+        }
+    }
+    if fresh && !l7_awaits_floor(n, v) {
         if message.start.is_none() && n.origin.latest_group(track) is .Some(id) {
-            if n.origin.group(id) is .Some(g) { v.floor = g.key }
+            if n.origin.group(id) is .Some(g) { v.floor = std.num.max(v.floor, g.key) }
         }
         node_offer_cached(n, mut v, now)
     }
@@ -936,8 +1028,24 @@ priv fn node_offer_cached(n: Node, mut v: Serve, now: std.time.Instant) {
 priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, now: std.time.Instant) {
     let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
     let track = n.sessions[si].serves[vi].track
+    if !l7_fits(n, track, .Some((n.sessions[si].conn, key)), [], .Some(l7_kind(opts.start.is_none(), true))) {
+        node_unserve(mut n, si, key)
+        if sess_bidi(n.sessions[si], key) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .NotSupported) }
+        return
+    }
+    let prev_start = n.sessions[si].serves[vi].opts.start
     if n.sessions[si].serves[vi].opts.priority != opts.priority { n.sessions[si].serves[vi].priority_changed = true }
     n.sessions[si].serves[vi].opts = opts
+    if opts.start.is_some() {
+        n.sessions[si].serves[vi].floor_pending = false
+    } else if prev_start.is_some() {
+        if l7_live_floor(n, track) is .Some(floor) {
+            n.sessions[si].serves[vi].floor = std.num.max(n.sessions[si].serves[vi].floor, floor)
+            n.sessions[si].serves[vi].floor_pending = false
+        } else if l7_feeder(n, track).is_some() {
+            n.sessions[si].serves[vi].floor_pending = true
+        }
+    }
     let .Ok(v) = try n.sessions[si].serves.remove(vi) else { return }
     let keep: Vec<Item> = []
     for item in v.queue {
@@ -945,9 +1053,9 @@ priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, no
     }
     v.queue = keep
     let previous = v.newest
-    if node_is_fresh(n, track) { node_offer_cached(n, mut v, now) }
+    if node_is_fresh(n, track) && !l7_awaits_floor(n, v) { node_offer_cached(n, mut v, now) }
     if previous != v.newest { v.latest_fin = .None }
-    sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v.bidi, v.newest, sess_age_limit(v), now.ns)
+    sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v, now.ns)
     n.sessions[si].serves.push(move v)
     node_demand(mut n, track)
 }
@@ -958,10 +1066,12 @@ priv fn node_prune_queue(mut v: Serve, o: Origin) {
 
 /// Queues a group for everyone who wants it.
 priv fn node_offer(mut n: Node, track: TrackId, id: GroupId, key: u64, now: std.time.Instant) {
+    let awaits_floor = l7_track_awaits_floor(n, track)
     for s in mut n.sessions {
         if s.lost || s.going_away { continue }
         for v in mut s.serves {
             if v.track != track { continue }
+            if awaits_floor && !v.lite07 && v.opts.start.is_none() && v.floor_pending { continue }
             // Local publishers can enqueue many groups between pumps.
             if v.queue.len() >= n.config.origin_limits.max_groups_per_track {
                 node_prune_queue(mut v, n.origin)
@@ -989,6 +1099,10 @@ priv fn node_pass_drop(mut n: Node, track: TrackId, reply: SubscribeReply) {
         for vi in 0..n.sessions[si].serves.len() {
             if n.sessions[si].serves[vi].track != track { continue }
             if n.sessions[si].serves[vi].finishing { continue }
+            if n.sessions[si].serves[vi].lite07 {
+                if reply is .Drop { start, end, .. } { l7_name_gone(mut n, si, vi, .Drop { start, end: end.saturating_add(1) }) }
+                continue
+            }
             node_acknowledge(mut n, si, vi)
             node_reply(mut n, si, vi, reply)
         }
@@ -1020,6 +1134,9 @@ priv fn node_sweep(mut n: Node, now: std.time.Instant) {
         for id in ids { node_sweep_recv(mut n, si, id, now) }
     }
     for si in 0..n.sessions.len() {
+        if !n.sessions[si].lost { l7_sweep_tracks(mut n, si) }
+    }
+    for si in 0..n.sessions.len() {
         if n.sessions[si].lost { continue }
         let keys: Vec<u64> = []
         for v in n.sessions[si].serves { keys.push(v.bidi) }
@@ -1043,8 +1160,11 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
         }
         return
     }
+    l7_hasten(mut n.sessions[si].recvs[ri], now)
     let .Draining(until) = n.sessions[si].recvs[ri].state else { return }
     if until > now.ns || node_receiving(n.sessions[si], id) { return }
+    // On lite-07 it is for the subscriber to close the stream.
+    if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
     if app {
         n.sessions[si].recvs[ri].state = .Done
         n.events.push(.TrackEnded { conn: n.sessions[si].conn, sub_id: id })
@@ -1059,19 +1179,38 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
 priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) {
     let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
     let .Some(t) = n.origin.track(n.sessions[si].serves[vi].track) else {
-        node_reject(mut n, si, vi, .NotFound)
+        if n.sessions[si].serves[vi].end_sent {
+            // All was said and delivered, and nothing can be asked for any more.
+            if sess_bidi(n.sessions[si], key) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
+            let _ = sess_drop_serve(mut n.sessions[si], mut n.origin, vi, true)
+        } else {
+            node_reject(mut n, si, vi, .NotFound)
+        }
         return
     }
     let demand = t.demand
     let local = n.origin.broadcast(t.broadcast) is .Some(b) && b.owner_conn.is_none()
+    let lite07 = n.sessions[si].serves[vi].lite07
+    if lite07 { l7_tell_stale(mut n, si, vi, now.ns) }
     sess_expire(mut n.sessions[si], mut n.origin, vi, now.ns)
-    if !n.sessions[si].serves[vi].ok_sent && (local || demand == .Live || demand == .Ended) {
+    if lite07 {
+        l7_answer(mut n, si, vi, now)
+    } else if !n.sessions[si].serves[vi].ok_sent && !l7_awaits_floor(n, n.sessions[si].serves[vi]) && (local || demand == .Live || demand == .Ended) {
         node_acknowledge(mut n, si, vi)
     }
     if node_finish_pending(n, n.sessions[si].serves[vi]) {
+        if lite07 && l7_awaits_more(n, n.sessions[si].serves[vi]) {
+            let until = n.sessions[si].serves[vi].quiet ?? now.ns.saturating_add(DRAIN_GRACE_NS)
+            n.sessions[si].serves[vi].quiet = .Some(until)
+            if until > now.ns { return }
+        }
         // ACKs need not produce a Writable event.
         if !node_can_finish(n.sessions[si], key) {
             n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000)
+            return
+        }
+        if lite07 {
+            l7_finish_serve(mut n, si, vi)
             return
         }
         n.sessions[si].serves[vi].finishing = true
@@ -1095,6 +1234,7 @@ priv fn node_can_finish(s: Session, bidi: u64) -> bool {
 }
 
 priv fn node_finish_pending(n: Node, v: Serve) -> bool {
+    if v.lite07 { return l7_finish_pending(n, v) }
     if v.finishing || !v.ok_sent || !v.queue.is_empty() || !v.writers.is_empty() { return false }
     let .Some(t) = n.origin.track(v.track) else { return false }
     t.ended || node_past_end(n, v, t.latest_key)
@@ -1129,6 +1269,10 @@ priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     }
     // The last to arrive is likely the newest group.
     if n.config.role == .Relay { streams.reverse() }
+    // Groups may be of what the peer announces just now.
+    let control: Vec<u64> = []
+    for r in n.sessions[si].rxs { if l7_is_control(r) && r.readable { control.push(r.stream) } }
+    for stream in control { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
     for stream in streams { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
 }
 
@@ -1160,6 +1304,10 @@ priv fn node_read_bidi<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, key: 
 }
 
 priv fn node_feed_bidi(mut n: Node, si: u64, key: u64, data: [u8], fin: bool, now: std.time.Instant) {
+    if n.sessions[si].version == .Lite07 {
+        l7_feed_bidi(mut n, si, key, data, fin, now)
+        return
+    }
     let input = Cursor.new(data)
     let .Some(first) = sess_bidi(n.sessions[si], key) else { return }
     if n.sessions[si].bidis[first].kind == .Typing {
@@ -1207,7 +1355,7 @@ priv fn node_on_message(mut n: Node, si: u64, bi: u64, kind: Option<u64>, now: s
     n.sessions[si].bidis[bi].asked = true
     let conn = n.sessions[si].conn
     match n.sessions[si].bidis[bi].kind {
-        .Typing => (),
+        .Typing | .SendSetup | .SendAnnounce | .ServeTrack | .AskTrack | .ServeAuth => (),
         .ServeAnnounce => {
             if !first { fail .TrailingBytes }
             let ask = decode_payload<AnnounceInterest>(n.sessions[si].bidis[bi].msgs.payload(), version)?
@@ -1264,7 +1412,8 @@ priv fn node_go_away(mut n: Node, si: u64) {
     for v in mut n.sessions[si].serves { v.queue.clear() }
     let waiting: Vec<u64> = []
     for b in n.sessions[si].bidis {
-        if b.stream.is_none() { waiting.push(b.key) }
+        // Every lite-07 connection has our control streams, however short it is.
+        if b.stream.is_none() && !sess_is_uni(b) { waiting.push(b.key) }
     }
     for key in waiting { node_bidi_gone(mut n, si, key, StreamCode.GoingAway.to_u64() ?? 0) }
 }
@@ -1277,6 +1426,7 @@ priv fn node_bidi_ended(mut n: Node, si: u64, key: u64, now: std.time.Instant) {
     let sub = n.sessions[si].bidis[bi].sub
     match n.sessions[si].bidis[bi].kind {
         .Typing | .ServeAnnounce | .Goaway => (),
+        .SendSetup | .SendAnnounce | .ServeTrack | .AskTrack | .ServeAuth => (),
         // After our own FIN this only agrees. Before it, the peer has had enough.
         .ServeSub => if !n.sessions[si].bidis[bi].fin { node_unserve(mut n, si, key) },
         .Watch => node_unwatch(mut n, si, bi),
@@ -1295,6 +1445,15 @@ priv fn node_bidi_gone(mut n: Node, si: u64, key: u64, code: u64) {
     let sub = n.sessions[si].bidis[bi].sub
     match n.sessions[si].bidis[bi].kind {
         .Typing | .ServeAnnounce | .Goaway => (),
+        .SendSetup | .ServeTrack | .ServeAuth => (),
+        // Without it neither side can announce or ask any more, and there is no second.
+        .SendAnnounce => {
+            sess_refuse(mut n.sessions[si], .ProtocolViolation)
+            return
+        },
+        .AskTrack => if n.sessions[si].bidis[bi].track is .Some(track) && l7_info(n.sessions[si], track).is_none() {
+            l7_info_failed(mut n, si, track, StreamCode.from_u64(code) ?? .Internal)
+        },
         .ServeSub => node_unserve(mut n, si, key),
         .Watch => node_unwatch(mut n, si, bi),
         .RecvSub => node_recv_failed(mut n, si, sub, code),
@@ -1346,18 +1505,19 @@ priv fn node_hold_group(mut n: Node, si: u64, ri: u64, header: GroupHeader, rest
     let .Some(i) = sess_recv(n.sessions[si], header.subscribe_id) else { return false }
     if n.sessions[si].recvs[i].state == .Done { return false }
     let track = n.sessions[si].recvs[i].track
-    if !node_evicts_unread(n, track, header.group_key) { return false }
+    let needs_info = n.sessions[si].version == .Lite07 && l7_info(n.sessions[si], track).is_none()
+    if !needs_info && !node_evicts_unread(n, track, header.group_key) { return false }
     let tail = std.bytes.Bytes.new()
     tail.push_bytes(rest)
     // The subscription lasts as long as this stream, and can cancel it.
     n.sessions[si].rxs[ri].sub = .Some(header.subscribe_id)
     n.sessions[si].rxs[ri].key = header.group_key
-    n.sessions[si].rxs[ri].held = .Some(HeldGroup { header, track, tail: move tail, fin })
+    n.sessions[si].rxs[ri].held = .Some(HeldGroup { header, track, tail: move tail, fin, needs_info })
     true
 }
 
 priv fn node_rx_ready(n: Node, r: Rx) -> bool {
-    if r.held is .Some(h) { return !node_evicts_unread(n, h.track, h.header.group_key) }
+    if r.held is .Some(h) { return !h.needs_info && !node_evicts_unread(n, h.track, h.header.group_key) }
     if r.pending is .Some(p) && r.group is .Some(id) { return !origin_wait_frame(n.origin, id, p.size) }
     r.readable
 }
@@ -1378,7 +1538,7 @@ priv fn node_read_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, stre
         }
         if std.mem.take(mut n.sessions[si].rxs[ri].pending) is .Some(p) {
             let .Some(id) = n.sessions[si].rxs[ri].group else { break }
-            if (try n.origin.begin_frame(id, p.size)) is .Err(error) {
+            if (try n.origin.begin_frame_timed(id, p.size, p.timestamp)) is .Err(error) {
                 node_refuse_group(mut n, si, stream, node_group_code(error))
                 break
             }
@@ -1393,6 +1553,8 @@ priv fn node_read_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, stre
             n.scratch = move buf
             n.sessions[si].rxs[ri].readable = false
             if read is .Err(.StreamReset(code)) {
+                // Both control streams last as long as the connection.
+                if l7_is_control(n.sessions[si].rxs[ri]) { sess_refuse(mut n.sessions[si], .ProtocolViolation) }
                 node_lose_group(mut n, si, ri, code)
                 n.sessions[si].acts.push(.Forget(stream))
             }
@@ -1430,6 +1592,7 @@ priv fn node_lose_group(mut n: Node, si: u64, ri: u64, code: u64) {
     let .Some(sub_id) = rx.sub else { return }
     let .Some(i) = sess_recv(n.sessions[si], sub_id) else { return }
     let key = rx.key
+    l7_settle(mut n.sessions[si].recvs[i].settled, key, key.saturating_add(1))
     if n.sessions[si].recvs[i].app {
         n.events.push(.SubscribeDrop { conn: n.sessions[si].conn, sub_id, start: key, end: key, code })
     } else if rx.group.is_none() {
@@ -1455,6 +1618,10 @@ priv fn node_is_app(n: Node, si: u64, ri: u64) -> bool {
 }
 
 priv fn node_feed_group(mut n: Node, si: u64, ri: u64, data: [u8], fin: bool, now: std.time.Instant) fails { StreamCode } {
+    if n.sessions[si].version == .Lite07 {
+        l7_feed_uni(mut n, si, n.sessions[si].rxs[ri].stream, data, fin, now)?
+        return
+    }
     let input = Cursor.new(data)
     if !n.sessions[si].rxs[ri].typed {
         let raw = n.sessions[si].rxs[ri].typ.step(mut input, fin) catch { _ => fail .Internal }
@@ -1473,62 +1640,101 @@ priv fn node_feed_group(mut n: Node, si: u64, ri: u64, data: [u8], fin: bool, no
                 node_on_header(mut n, si, ri, header, now)?
             },
             .FrameStart { size } => {
-                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
-                n.sessions[si].rxs[ri].offset = 0
-                // A group we have some of only continues past that.
-                if node_known_frame(n, si, ri) is .Some(f) {
-                    if f.declared_size != size { fail .WrongSize }
-                    if f.received < size {
-                        origin_resume_frame(mut n.origin, id) catch { error => fail node_group_code(error) }
-                    }
-                    continue
-                }
-                if n.config.role == .Client && origin_wait_frame(n.origin, id, size) {
-                    // The decoder consumed the length. Keep only the unread suffix
-                    // of this chunk and leave subsequent bytes under QUIC flow control.
-                    let tail = std.bytes.Bytes.new()
-                    tail.push_bytes(data[input.pos()..data.len()])
-                    n.sessions[si].rxs[ri].pending = .Some(PendingFrame { size, tail: move tail, fin })
-                    return
-                }
-                let _ = n.origin.begin_frame(id, size) catch { error => fail node_group_code(error) }
+                if node_rx_frame(mut n, si, ri, size, .None, data[input.pos()..data.len()], fin)? { return }
             },
             .Chunk { data: chunk } => {
-                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
-                let f = node_known_frame(n, si, ri) ?? fail .Old
-                let at = n.sessions[si].rxs[ri].offset
-                let known = std.num.min(f.received.saturating_sub(at), chunk.len())
-                if known < chunk.len() {
-                    n.origin.append_frame_bytes(id, chunk[known..chunk.len()]) catch { error => fail node_group_code(error) }
-                }
-                n.sessions[si].rxs[ri].offset = at + chunk.len()
+                let from = input.pos() - chunk.len()
+                node_rx_chunk(mut n, si, ri, data[from..input.pos()])?
             },
-            .FrameEnd => {
-                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
-                let (frame_idx, size) = (n.sessions[si].rxs[ri].frame, n.sessions[si].rxs[ri].offset)
-                n.sessions[si].rxs[ri].frame += 1
-                if node_is_app(n, si, ri) {
-                    let sub_id = n.sessions[si].rxs[ri].sub ?? 0
-                    n.events.push(.FrameReceived { conn: n.sessions[si].conn, sub_id, group_id: id, frame_idx, size })
-                }
-            },
+            .FrameEnd => node_rx_frame_end(mut n, si, ri)?,
             .GroupComplete => {
-                let id = n.sessions[si].rxs[ri].group ?? fail .Internal
-                let g = n.origin.group(id) ?? fail .Old
-                // A shorter replay cannot finish a longer, partially received group.
-                if n.sessions[si].rxs[ri].frame != g.frames.len() { fail .WrongSize }
-                if g.state == .Receiving {
-                    n.origin.finish_group(id) catch { error => fail node_group_code(error) }
-                }
-                if node_is_app(n, si, ri) {
-                    n.events.push(.GroupEnded { conn: n.sessions[si].conn, sub_id: n.sessions[si].rxs[ri].sub ?? 0, group_id: id })
-                }
-                n.sessions[si].acts.push(.Forget(n.sessions[si].rxs[ri].stream))
-                let removed = try n.sessions[si].rxs.remove(ri)
-                assert removed.is_ok()
+                node_rx_complete(mut n, si, ri)?
                 return
             },
         }
+    }
+}
+
+/// Starts a received frame. True means that it waits for room, and the unread rest
+/// of the chunk with it.
+priv fn node_rx_frame(mut n: Node, si: u64, ri: u64, size: u64, timestamp: Option<u64>, rest: [u8], fin: bool) -> bool fails { StreamCode } {
+    let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+    n.sessions[si].rxs[ri].offset = 0
+    // A group we have some of only continues past that.
+    if node_known_frame(n, si, ri) is .Some(f) {
+        if f.declared_size != size { fail .WrongSize }
+        if f.received < size {
+            origin_resume_frame(mut n.origin, id) catch { error => fail node_group_code(error) }
+        }
+        return false
+    }
+    if n.config.role == .Client && origin_wait_frame(n.origin, id, size) {
+        // The decoder consumed the length. Keep only the unread suffix
+        // of this chunk and leave subsequent bytes under QUIC flow control.
+        let tail = std.bytes.Bytes.new()
+        tail.push_bytes(rest)
+        n.sessions[si].rxs[ri].pending = .Some(PendingFrame { size, timestamp, tail: move tail, fin })
+        return true
+    }
+    let _ = n.origin.begin_frame_timed(id, size, timestamp) catch { error => fail node_group_code(error) }
+    false
+}
+
+priv fn node_rx_chunk(mut n: Node, si: u64, ri: u64, chunk: [u8]) fails { StreamCode } {
+    let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+    let f = node_known_frame(n, si, ri) ?? fail .Old
+    let at = n.sessions[si].rxs[ri].offset
+    let known = std.num.min(f.received.saturating_sub(at), chunk.len())
+    if known < chunk.len() {
+        n.origin.append_frame_bytes(id, chunk[known..chunk.len()]) catch { error => fail node_group_code(error) }
+    }
+    n.sessions[si].rxs[ri].offset = at + chunk.len()
+}
+
+priv fn node_rx_frame_end(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
+    let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+    let (frame_idx, size) = (n.sessions[si].rxs[ri].frame, n.sessions[si].rxs[ri].offset)
+    n.sessions[si].rxs[ri].frame += 1
+    if node_is_app(n, si, ri) {
+        let sub_id = n.sessions[si].rxs[ri].sub ?? 0
+        n.events.push(.FrameReceived { conn: n.sessions[si].conn, sub_id, group_id: id, frame_idx, size })
+    }
+}
+
+/// Finishes a received group, and forgets its stream.
+priv fn node_rx_complete(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
+    let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+    let g = n.origin.group(id) ?? fail .Old
+    // A shorter replay cannot finish a longer, partially received group.
+    if n.sessions[si].rxs[ri].frame != g.frames.len() { fail .WrongSize }
+    if g.state == .Receiving {
+        n.origin.finish_group(id) catch { error => fail node_group_code(error) }
+    }
+    if node_is_app(n, si, ri) {
+        n.events.push(.GroupEnded { conn: n.sessions[si].conn, sub_id: n.sessions[si].rxs[ri].sub ?? 0, group_id: id })
+    }
+    n.sessions[si].acts.push(.Forget(n.sessions[si].rxs[ri].stream))
+    let removed = try n.sessions[si].rxs.remove(ri)
+    assert removed.is_ok()
+}
+
+/// Closes a received group that its publisher gave up, and forgets its stream.
+priv fn node_rx_incomplete(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
+    let id = n.sessions[si].rxs[ri].group ?? fail .Internal
+    if node_is_app(n, si, ri) {
+        n.events.push(.GroupEnded { conn: n.sessions[si].conn, sub_id: n.sessions[si].rxs[ri].sub ?? 0, group_id: id })
+    }
+    n.sessions[si].acts.push(.Forget(n.sessions[si].rxs[ri].stream))
+    let removed = try n.sessions[si].rxs.remove(ri)
+    assert removed.is_ok()
+    // Another stream may still bring more of it.
+    if node_attached(n.sessions[si], id) { return }
+    let .Some(g) = n.origin.group(id) else { return }
+    if g.state != .Receiving { return }
+    // An earlier stream can have left a frame unfinished that this one lacks.
+    if (try origin_close_group(mut n.origin, id)).is_err() {
+        let aborted = try n.origin.abort_group(id)
+        assert aborted.is_ok()
     }
 }
 
@@ -1546,7 +1752,11 @@ priv fn node_on_header(mut n: Node, si: u64, ri: u64, header: GroupHeader, now: 
     let (app, track) = (n.sessions[si].recvs[i].app, n.sessions[si].recvs[i].track)
     let id = match try n.origin.begin_group(track, key, now) {
         .Ok(id) => id,
-        .Err(.DuplicateGroup) => node_known_group(n, track, key)?,
+        .Err(.DuplicateGroup) => {
+            let known = node_known_group(n, track, key)?
+            origin_reopen_group(mut n.origin, known)
+            known
+        },
         .Err(error) => {
             // A rejected header still identifies the lost range.
             n.sessions[si].rxs[ri].sub = .Some(sub_id)
@@ -1622,7 +1832,7 @@ priv fn node_write_failed(mut n: Node, si: u64, stream: u64, error: LinkError) {
     }
     if sess_bidi_of_stream(n.sessions[si], stream) is .Some(bi) {
         let kind = n.sessions[si].bidis[bi].kind
-        if kind == .Watch || kind == .RecvSub {
+        if kind == .Watch || kind == .RecvSub || kind == .AskTrack {
             // Our request was read, and the answer can still come.
             n.sessions[si].acts.push(.Reset { stream, code: .Cancelled })
             n.sessions[si].bidis[bi].tx_done = true
@@ -1650,11 +1860,13 @@ priv fn node_write_failed(mut n: Node, si: u64, stream: u64, error: LinkError) {
 /// Opens the streams of our own requests, oldest first.
 priv fn node_open<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
     for bi in 0..n.sessions[si].bidis.len() {
-        if n.sessions[si].lost || n.sessions[si].bidi_blocked { return }
+        if n.sessions[si].lost { return }
         if n.sessions[si].bidis[bi].stream.is_some() { continue }
-        match try l.open(n.sessions[si].conn, .Bidi) {
+        let uni = sess_is_uni(n.sessions[si].bidis[bi])
+        if (if uni { n.sessions[si].uni_blocked } else { n.sessions[si].bidi_blocked }) { continue }
+        match try l.open(n.sessions[si].conn, if uni { .Uni } else { .Bidi }) {
             .Ok(stream) => { n.sessions[si].bidis[bi].stream = .Some(stream) },
-            .Err(.StreamLimit) => { n.sessions[si].bidi_blocked = true },
+            .Err(.StreamLimit) => if uni { n.sessions[si].uni_blocked = true } else { n.sessions[si].bidi_blocked = true },
             .Err(error) => node_link_failed(mut n, si, error),
         }
     }
@@ -1711,24 +1923,53 @@ priv fn node_settle_writers<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) 
         while wi < n.sessions[si].serves[vi].writers.len() {
             let group = n.sessions[si].serves[vi].writers[wi].item.group
             let wrote_all = false
-            let complete = false
+            let closed = false
+            let cut = false
             let count: u64 = 0
             if n.origin.group(group) is .Some(g) {
                 wrote_all = sess_wrote_all(n.sessions[si].serves[vi].writers[wi], g)
-                complete = g.state == .Complete
-                count = g.frames.len()
-            }
-            if wrote_all && complete {
-                // Another writer takes this index.
-                node_finish_group(mut n, mut l, si, vi, wi)
-                continue
+                closed = sess_closed(n.sessions[si].serves[vi].writers[wi], g)
+                cut = node_cuts_short(n.sessions[si].serves[vi].writers[wi], g.state)
+                count = sess_frames(n.sessions[si].serves[vi].writers[wi], g)
             }
             if wrote_all {
-                n.sessions[si].serves[vi].writers[wi].frame = count
+                // A lite-07 stream may start at a frame that is still to come.
+                let frame = n.sessions[si].serves[vi].writers[wi].frame
+                n.sessions[si].serves[vi].writers[wi].frame = std.num.max(frame, count)
                 n.sessions[si].serves[vi].writers[wi].offset = 0
                 n.sessions[si].serves[vi].writers[wi].sized = false
             }
-            wi += 1
+            if !wrote_all || !closed {
+                wi += 1
+                continue
+            }
+            if cut {
+                node_cut_group(mut n, si, vi, wi)
+                continue
+            }
+            // A lite-07 group says so itself when it is whole, in a few more bytes.
+            let .Ok(queued) = try l7_queue_end(mut n, si, vi, wi) else {
+                sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Internal)
+                continue
+            }
+            if queued {
+                let (conn, stream) = (n.sessions[si].conn, n.sessions[si].serves[vi].writers[wi].stream)
+                let took = l.write(conn, stream, n.sessions[si].serves[vi].writers[wi].head.view_of()) catch {
+                    error => {
+                        node_write_failed(mut n, si, stream, error)
+                        if n.sessions[si].lost { return }
+                        continue
+                    },
+                }
+                n.sessions[si].serves[vi].writers[wi].head_at = took
+                if took < n.sessions[si].serves[vi].writers[wi].head.len() {
+                    n.sessions[si].serves[vi].writers[wi].blocked = true
+                    wi += 1
+                    continue
+                }
+            }
+            // Another writer takes this index.
+            node_finish_group(mut n, mut l, si, vi, wi)
         }
     }
 }
@@ -1823,10 +2064,12 @@ priv fn node_priorities<L: Link + ?Discard>(mut s: Session, mut l: L) {
     for vi in 0..s.serves.len() {
         if !s.serves[vi].priority_changed { continue }
         s.serves[vi].priority_changed = false
-        let streams: Vec<(u64, u64)> = []
-        for w in s.serves[vi].writers { streams.push((w.item.key, w.stream)) }
-        for f in s.finished { if f.bidi == s.serves[vi].bidi { streams.push((f.item.key, f.stream)) } }
-        streams.sort()
+        let streams: Vec<(Rank, u64)> = []
+        for w in s.serves[vi].writers { streams.push((sess_rank(s.serves[vi], w.item.key), w.stream)) }
+        for f in s.finished { if f.bidi == s.serves[vi].bidi { streams.push((sess_rank(s.serves[vi], f.item.key), f.stream)) } }
+        streams.sort_by { a, b =>
+            if sess_outranks(b.0, a.0) { .Less } else if sess_outranks(a.0, b.0) { .Greater } else { .Equal }
+        }
         let base = s.serves[vi].opts.priority.to_i64() * (1i64 << 55)
         // Equal-priority subscriptions share the same top rank regardless of backlog.
         for i in 0..streams.len() {
@@ -1852,20 +2095,43 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
     let item = n.sessions[si].serves[vi].queue[qi]
     let removed = try n.sessions[si].serves[vi].queue.remove(qi)
     assert removed.is_ok()
-    let header = GroupHeader { subscribe_id: n.sessions[si].serves[vi].id, group_key: item.key }
-    let head = std.bytes.Bytes.new()
+    let w = Writer { stream, item, head: std.bytes.Bytes.new() }
     // Both numbers were checked when they came in.
-    if (try encode_varint(mut head, UniType.Group.to_u64())).is_err()
-        || (try encode_message(mut head, header, n.sessions[si].version)).is_err()
-        || (try n.origin.pin_group(item.group)).is_err() {
+    if (try node_group_head(n, si, vi, mut w)).is_err() || (try n.origin.pin_group(item.group)).is_err() {
         l.reset(n.sessions[si].conn, stream, .Internal)
         l.forget(n.sessions[si].conn, stream)
         return .None
     }
     n.sessions[si].serves[vi].priority_changed = true
-    n.sessions[si].serves[vi].sent.push(item.group)
-    n.sessions[si].serves[vi].writers.push(Writer { stream, item, head: move head })
+    if !n.sessions[si].serves[vi].sent.contains(item.group) { n.sessions[si].serves[vi].sent.push(item.group) }
+    if n.sessions[si].serves[vi].lite07 { l7_settle(mut n.sessions[si].serves[vi].named, item.key, item.key.saturating_add(1)) }
+    n.sessions[si].serves[vi].writers.push(move w)
     .Some(n.sessions[si].serves[vi].writers.len() - 1)
+}
+
+priv fn node_frame_head(mut w: Writer, span: FrameSpan, timestamp: Option<u64>) fails { CodecError } {
+    if w.clock.is_some() { l7_frame_head(mut w, span, timestamp)? } else { encode_varint(mut w.head, span.declared_size)? }
+}
+
+priv fn node_group_head(n: Node, si: u64, vi: u64, mut w: Writer) fails { CodecError } {
+    if n.sessions[si].version == .Lite07 {
+        l7_group_head(n, si, vi, mut w)?
+        return
+    }
+    let header = GroupHeader { subscribe_id: n.sessions[si].serves[vi].id, group_key: w.item.key }
+    encode_varint(mut w.head, UniType.Group.to_u64())?
+    encode_message(mut w.head, header, n.sessions[si].version)?
+}
+
+/// Whether a reader would take the end of a stream for that of a whole group. Only
+/// lite-07 can say that it isn't.
+priv fn node_cuts_short(w: Writer, state: GroupState) -> bool { state == .Incomplete && w.clock.is_none() }
+
+/// Fails such a stream. The reset can overtake its header, so the group is named too.
+priv fn node_cut_group(mut n: Node, si: u64, vi: u64, wi: u64) {
+    let key = n.sessions[si].serves[vi].writers[wi].item.key
+    sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Internal)
+    node_reply(mut n, si, vi, .Drop { start: key, end: key, code: StreamCode.Internal.to_u64() ?? 0 })
 }
 
 /// Writes at most max bytes of a group, and returns how many. Unless it reaches
@@ -1893,22 +2159,38 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             }
             continue
         }
-        let (state, count) = if n.origin.group(group) is .Some(g) { (g.state, g.frames.len()) } else { (GroupState.Aborted, 0u64) }
+        let (state, count, closed) = if n.origin.group(group) is .Some(g) {
+            (g.state, sess_frames(n.sessions[si].serves[vi].writers[wi], g), sess_closed(n.sessions[si].serves[vi].writers[wi], g))
+        } else {
+            (GroupState.Aborted, 0u64, true)
+        }
         if state == .Aborted {
             sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
             return total
         }
         let (frame, offset) = (n.sessions[si].serves[vi].writers[wi].frame, n.sessions[si].serves[vi].writers[wi].offset)
         if frame >= count {
-            if state == .Complete { node_finish_group(mut n, mut l, si, vi, wi) }
+            if !closed { return total }
+            if node_cuts_short(n.sessions[si].serves[vi].writers[wi], state) {
+                node_cut_group(mut n, si, vi, wi)
+                return total
+            }
+            let .Ok(queued) = try l7_queue_end(mut n, si, vi, wi) else {
+                sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Internal)
+                return total
+            }
+            if queued { continue }
+            node_finish_group(mut n, mut l, si, vi, wi)
             return total
         }
-        let span = if n.origin.group(group) is .Some(g) { g.frames[frame] } else { return total }
+        let .Some(g) = n.origin.group(group) else { return total }
+        let span = g.frames[frame]
         if !n.sessions[si].serves[vi].writers[wi].sized {
+            let timestamp = l7_frame_time(g, n.sessions[si].serves[vi].writers[wi])
             n.sessions[si].serves[vi].writers[wi].sized = true
             n.sessions[si].serves[vi].writers[wi].head.clear()
             n.sessions[si].serves[vi].writers[wi].head_at = 0
-            if (try encode_varint(mut n.sessions[si].serves[vi].writers[wi].head, span.declared_size)).is_err() {
+            if (try node_frame_head(mut n.sessions[si].serves[vi].writers[wi], span, timestamp)).is_err() {
                 sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Internal)
                 return total
             }
@@ -1941,11 +2223,30 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
 
 /// Keep a reset handle only until the transport acknowledges FIN.
 priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, wi: u64) {
-    let (stream, item) = (n.sessions[si].serves[vi].writers[wi].stream, n.sessions[si].serves[vi].writers[wi].item)
+    let (stream, item, ended, stop, frame) = (
+        n.sessions[si].serves[vi].writers[wi].stream,
+        n.sessions[si].serves[vi].writers[wi].item,
+        n.sessions[si].serves[vi].writers[wi].ended,
+        n.sessions[si].serves[vi].writers[wi].stop,
+        n.sessions[si].serves[vi].writers[wi].frame,
+    )
     sess_unpin(mut n.origin, item.group)
     let removed = try n.sessions[si].serves[vi].writers.swap_remove(wi)
     assert removed.is_ok()
     let conn = n.sessions[si].conn
+    if n.sessions[si].serves[vi].lite07 {
+        n.sessions[si].serves[vi].partial.retain { p => p.group != item.group }
+        if !ended && stop.is_some() {
+            // A disjoint range may already be waiting, with no more events to wake it.
+            if l7_next_frame(n.sessions[si].serves[vi].ranges, item.key, frame) is .Some(next)
+                && n.origin.group(item.group) is .Some(g) && (g.state != .Incomplete || next < g.frames.len()) {
+                n.sessions[si].serves[vi].queue.push(Item { frame: next, ..item })
+            } else {
+                n.sessions[si].serves[vi].partial.push(Partial07 { group: item.group, key: item.key, frame })
+            }
+        }
+        l7_settle(mut n.sessions[si].serves[vi].named, item.key, l7_group_end(n, item.group) ?? item.key)
+    }
     l.finish(conn, stream)
     let .Some(charge) = l.send_buffered(conn, stream) else {
         n.sessions[si].serves[vi].priority_changed = true
@@ -1953,7 +2254,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         return
     }
     let bidi = n.sessions[si].serves[vi].bidi
-    let limit = sess_age_limit(n.sessions[si].serves[vi])
+    let limit = sess_age_limit(n.sessions[si].serves[vi], item.key)
     if item.superseded.is_none() { n.sessions[si].serves[vi].latest_fin = .Some(stream) }
     n.sessions[si].finished_bytes += charge
     if sess_expiry(item, limit) is .Some(at) {
@@ -1972,7 +2273,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
 /// group still needed for fanout. A stalled peer cannot grow a second cache.
 priv fn node_trim_history(mut n: Node, id: GroupId) {
     let .Some(g) = n.origin.group(id) else { return }
-    if g.readers != 0 || g.state != .Complete || n.origin.latest_group(g.track) == .Some(id) { return }
+    if g.readers != 0 || g.state == .Receiving || g.state == .Aborted || n.origin.latest_group(g.track) == .Some(id) { return }
     for s in n.sessions {
         for v in s.serves {
             if v.track != g.track { continue }

@@ -49,11 +49,13 @@ pub fn is_relay_addr(addr: str) -> bool {
     }
 }
 
-priv fn client_config(ca: Option<str>) -> boq.io.MoqClientConfig needs { std.sys.Fs } fails { Failure } {
-    let config = boq.io.MoqClientConfig {}
+priv fn client_config(ca: Option<str>, version: Option<boq.io.ProtocolPref>, path: Option<str>, token: Option<str>) -> boq.io.MoqClientConfig needs { std.sys.Fs } fails { Failure } {
+    let config = boq.io.MoqClientConfig {}.with_protocol(version ?? boq.io.DEFAULT_PROTOCOL_PREF)
+    if path is .Some(text) { config.path = parse_path(text)? }
+    config.token = token.clone()
     config.timeout = std.time.seconds(10)
-    if ca is .Some(path) {
-        let roots = boq.io.load_trust_store(path) catch { e => fail Failure { why: "--ca $path: $e" } }
+    if ca is .Some(ca_path) {
+        let roots = boq.io.load_trust_store(ca_path) catch { e => fail Failure { why: "--ca $ca_path: $e" } }
         return config.with_trust(.Roots(move roots))
     }
     config
@@ -61,10 +63,10 @@ priv fn client_config(ca: Option<str>) -> boq.io.MoqClientConfig needs { std.sys
 
 /// Connects to `ip:port` or `host:port`. `sni` is the name that the certificate must have. Without it that is the host,
 /// or `localhost` for an IP address.
-pub fn connect(addr: str, ca: Option<str>, sni: Option<str>) -> boq.io.Client
+pub fn connect(addr: str, ca: Option<str>, sni: Option<str>, version: Option<boq.io.ProtocolPref>, path: Option<str>, token: Option<str>) -> boq.io.Client
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failure } {
     let options = boq.io.ClientOptions {}
-    let config = client_config(ca)?
+    let config = client_config(ca, version, path, token)?
     let literal: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(addr)
     if literal is .Some(at) {
         return boq.io.Client.connect_addr(at, sni ?? "localhost", move config, options) catch { e => fail Failure { why: "connect to $addr: $e" } }
@@ -78,7 +80,7 @@ pub fn connect(addr: str, ca: Option<str>, sni: Option<str>) -> boq.io.Client
     let addresses = std.sys.SocketAddr.from_dns(found, port) catch { _ => fail Failure { why: "resolve $host: malformed address" } }
     let why = "no address"
     for at in addresses {
-        let config = client_config(ca)?
+        let config = client_config(ca, version, path, token)?
         let attempt: Result<boq.io.Client, boq.io.ConnectError> = try boq.io.Client.connect_addr(at, name, move config, options)
         match move attempt {
             .Ok(c) => { return c }

@@ -296,7 +296,8 @@ priv fn sim_new(configs: Vec<NodeConfig>) -> Sim {
     let nodes: Vec<Node> = []
     let logs: Vec<Vec<NodeEvent>> = []
     for c in configs {
-        nodes.push(Node.new(c, [7; 32]))
+        // As with real seeds, no two nodes have the same.
+        nodes.push(Node.new(c, [7 + nodes.len().to_u8(); 32]))
         logs.push([])
     }
     Sim { link: fl_new(), nodes: move nodes, logs: move logs, now: 1_000_000_000 }
@@ -305,12 +306,15 @@ priv fn sim_new(configs: Vec<NodeConfig>) -> Sim {
 priv fn sim_time(s: Sim) -> std.time.Instant { std.time.Instant { ns: s.now } }
 
 /// Connects two endpoints. The connection has the same number at both.
-priv fn sim_connect(mut s: Sim, a: u64, b: u64) -> u64 {
+priv fn sim_connect(mut s: Sim, a: u64, b: u64) -> u64 { sim_connect_as(mut s, a, b, .Lite04) }
+
+/// The same, for the version that both ends agreed on.
+priv fn sim_connect_as(mut s: Sim, a: u64, b: u64, version: Version) -> u64 {
     let conn = s.link.conns.len()
     s.link.conns.push(FlConn { ends: [a, b] })
     let now = sim_time(s)
-    if a < s.nodes.len() { s.nodes[a].on_connected(conn, .Lite04, now) }
-    if b < s.nodes.len() { s.nodes[b].on_connected(conn, .Lite04, now) }
+    if a < s.nodes.len() { s.nodes[a].on_connected(conn, version, now) }
+    if b < s.nodes.len() { s.nodes[b].on_connected(conn, version, now) }
     conn
 }
 

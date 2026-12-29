@@ -362,3 +362,176 @@ test "origin inbox prefers finished data and preflights track reservations" {
     o.append_frame_bytes(active, [1, 2])?
     o.finish_group(active)?
 }
+
+test "origin begin_frame_timed records presentation timestamps on FrameSpan" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 1000, origin_time(0))?
+
+    assert o.begin_frame_timed(g, 2, .Some(1000))? == 0
+    o.append_frame_bytes(g, [1, 2])?
+    assert o.begin_frame_timed(g, 3, .Some(1033))? == 1
+    o.append_frame_bytes(g, [3, 4, 5])?
+    assert o.begin_frame_timed(g, 0, .Some(0))? == 2
+    assert o.begin_frame(g, 1)? == 3
+    o.append_frame_bytes(g, [9])?
+    o.finish_group(g)?
+
+    let .Some(group) = o.group(g) else { fail NotFound {} }
+    assert group.frames.len() == 4
+    assert group.frames[0] == FrameSpan { start: 0, declared_size: 2, received: 2, timestamp: .Some(1000) }
+    assert group.frames[1].timestamp == .Some(1033)
+    assert group.frames[2].timestamp == .Some(0)
+    assert group.frames[3] == FrameSpan { start: 5, declared_size: 1, received: 1 }
+    assert group.frames[3].timestamp.is_none()
+    assert (try o.begin_frame_timed(g, 1, .Some(2000))) == .Err(.ClosedGroup)
+    assert_accounting(o)
+}
+
+test "origin tracks largest position across sparse out-of-order groups and frames" {
+    let o = Origin.new(OriginLimits { max_frame_bytes: 4, max_groups_per_track: 3 }, [0; 32])
+    let t = origin_track(mut o)?
+    assert o.track_largest(t).is_none()
+
+    // Group creation without frames does not establish a largest position.
+    let g100 = o.begin_group(t, 100, origin_time(0))?
+    assert o.track_largest(t).is_none()
+
+    // Frames on group 100 advance largest frame by frame.
+    assert o.begin_frame_timed(g100, 1, .Some(100))? == 0
+    o.append_frame_bytes(g100, [1])?
+    assert o.track_largest(t) == .Some(Position { group: 100, frame: 0 })
+
+    assert o.begin_frame_timed(g100, 1, .Some(133))? == 1
+    o.append_frame_bytes(g100, [2])?
+    assert o.track_largest(t) == .Some(Position { group: 100, frame: 1 })
+
+    // A rejected frame never advances largest.
+    assert (try o.begin_frame_timed(g100, 99, .Some(166))) == .Err(.FrameTooLarge)
+    assert o.track_largest(t) == .Some(Position { group: 100, frame: 1 })
+
+    // Out-of-order earlier group with more frames does not lower largest.
+    let g50 = o.begin_group(t, 50, origin_time(1))?
+    for i in 0..4 {
+        assert o.begin_frame(g50, 0)? == i
+    }
+    o.finish_group(g50)?
+    assert o.track_largest(t) == .Some(Position { group: 100, frame: 1 })
+
+    // Higher sparse group key without frames yet preserves previous largest.
+    let g200 = o.begin_group(t, 200, origin_time(2))?
+    assert o.track_largest(t) == .Some(Position { group: 100, frame: 1 })
+
+    // First frame on group 200 supersedes (100, 1) even though frame index is 0.
+    assert o.begin_frame_timed(g200, 1, .Some(200))? == 0
+    o.append_frame_bytes(g200, [3])?
+    assert o.track_largest(t) == .Some(Position { group: 200, frame: 0 })
+
+    // Additional frames on older group 100 still do not lower largest.
+    assert o.begin_frame_timed(g100, 1, .Some(166))? == 2
+    o.append_frame_bytes(g100, [4])?
+    assert o.track_largest(t) == .Some(Position { group: 200, frame: 0 })
+
+    // Second frame on group 200 advances largest again.
+    assert o.begin_frame_timed(g200, 0, .Some(233))? == 1
+    assert o.track_largest(t) == .Some(Position { group: 200, frame: 1 })
+    let .Some(track) = o.track(t) else { fail NotFound {} }
+    assert track.largest == .Some(Position { group: 200, frame: 1 })
+
+    // Stale TrackId returns None.
+    assert o.track_largest(TrackId { slot: std.u64.MAX, gen: 1 }).is_none()
+}
+
+test "origin set_track_info round-trips track properties and guards stale handles" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+
+    let .Some(initial) = o.track(t) else { fail NotFound {} }
+    assert initial.info == TrackInfo {}
+    assert initial.info.timescale == 0
+    assert initial.info.priority == 0
+    assert initial.info.order == .Descending
+
+    let custom = TrackInfo { timescale: 90000, priority: -5, order: .Ascending }
+    o.set_track_info(t, custom)?
+    let .Some(updated) = o.track(t) else { fail NotFound {} }
+    assert updated.info == custom
+
+    let updated2 = TrackInfo { timescale: 48000, priority: 12, order: .Descending }
+    o.set_track_info(t, updated2)?
+    let .Some(again) = o.track(t) else { fail NotFound {} }
+    assert again.info == updated2
+
+    let .Some(b) = o.find_broadcast(Path.empty()) else { fail NotFound {} }
+    let _ = o.unannounce(b)?
+    assert (try o.set_track_info(t, custom)) == .Err(.Stale)
+}
+
+test "origin announce_with_meta and announcements_filtered handle route meta and hidden paths" {
+    let o = Origin.new(OriginLimits {}, [3; 32])
+    let meta = RouteMeta { cost: 42, claim_id: .Some(9), claim_epoch: 3 }
+    let vis = o.announce_with_meta(Path.parse("live/show")?, .Some(1), [10], meta)?
+    let hid = o.announce_with_meta(Path.parse("live/.secret")?, .Some(1), [10, 20], RouteMeta { cost: 7 })?
+    let internal_room = o.announce(Path.parse(".internal/room")?, .None, [])?
+    let internal_hid = o.announce(Path.parse(".internal/.debug")?, .None, [20])?
+
+    let .Some(b_vis) = o.broadcast(vis) else { fail NotFound {} }
+    assert b_vis.meta == meta
+    let .Some(b_hid) = o.broadcast(hid) else { fail NotFound {} }
+    assert b_hid.meta == RouteMeta { cost: 7, claim_id: .None, claim_epoch: 0 }
+    let .Some(b_int) = o.broadcast(internal_room) else { fail NotFound {} }
+    assert b_int.meta == RouteMeta {}
+
+    let root = Path.empty()
+    // Root prefix: only `live/show` is visible when hidden broadcasts are excluded.
+    assert o.announcements_filtered(root, .None, false) == [vis]
+    assert o.announcements_filtered(root, .None, true).len() == 4
+    // Lite-04 announcements() keeps returning all matching broadcasts.
+    assert o.announcements(root, .None).len() == 4
+
+    // Under `live`: `live/show` is visible, `live/.secret` is hidden below `live`.
+    let live = Path.parse("live")?
+    assert o.announcements_filtered(live, .None, false) == [vis]
+    let live_all = o.announcements_filtered(live, .None, true)
+    assert live_all.len() == 2 && live_all.contains(vis) && live_all.contains(hid)
+    assert o.announcements_filtered(live, .Some(20), true) == [vis]
+    assert o.announcements_filtered(live, .Some(10), true).is_empty()
+
+    // Entering `.internal` exposes `.internal/room` even with include_hidden: false,
+    // while `.internal/.debug` stays hidden below `.internal`.
+    let internal = Path.parse(".internal")?
+    assert o.announcements_filtered(internal, .None, false) == [internal_room]
+    let internal_all = o.announcements_filtered(internal, .None, true)
+    assert internal_all.len() == 2 && internal_all.contains(internal_room) && internal_all.contains(internal_hid)
+    assert o.announcements_filtered(internal, .Some(20), true) == [internal_room]
+}
+
+test "origin refuses a timescale that no peer could be told" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    o.set_track_info(t, TrackInfo { timescale: MAX_VARINT })?
+    for scale in [MAX_VARINT + 1, std.u64.MAX] {
+        assert (try o.set_track_info(t, TrackInfo { timescale: scale })) == .Err(.InvalidCount)
+    }
+    let .Some(track) = o.track(t) else { fail NotFound {} }
+    assert track.info.timescale == MAX_VARINT
+}
+
+test "origin continues an incomplete group, but no other that ended" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 1, origin_time(0))?
+    let _ = o.begin_frame(g, 2)?
+    assert (try origin_close_group(mut o, g)) == .Err(.IncompleteFrame)
+    o.append_frame_bytes(g, "ab")?
+    origin_close_group(mut o, g)?
+    assert o.group(g) is .Some(x) && x.state == .Incomplete
+    assert (try o.begin_frame(g, 1)) == .Err(.ClosedGroup)
+    origin_reopen_group(mut o, g)
+    let _ = o.begin_frame(g, 1)?
+    o.append_frame_bytes(g, "c")?
+    o.finish_group(g)?
+    origin_reopen_group(mut o, g)
+    assert o.group(g) is .Some(x) && x.state == .Complete && x.frames.len() == 2
+    assert_accounting(o)
+}

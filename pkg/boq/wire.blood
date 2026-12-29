@@ -130,6 +130,7 @@ impl Message for AnnounceInterest {
                 encode_path(mut out, m.prefix)?
                 encode_varint(mut out, m.exclude_hop)?
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 
@@ -142,6 +143,7 @@ impl Message for AnnounceInterest {
                 c.expect_end()?
                 AnnounceInterest { prefix: move prefix, exclude_hop }
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 }
@@ -175,6 +177,7 @@ impl Message for Announce {
                     encode_varint(mut out, m.hops[i])?
                 }
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 
@@ -196,6 +199,7 @@ impl Message for Announce {
                 c.expect_end()?
                 Announce { active: status == 1, suffix: move suffix, hops: move hops }
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 }
@@ -253,6 +257,7 @@ impl Message for Subscribe {
                     end: m.end,
                 })?
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 
@@ -275,6 +280,7 @@ impl Message for Subscribe {
                     end,
                 }
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 }
@@ -297,6 +303,7 @@ impl Message for SubscribeUpdate {
                 start: m.start,
                 end: m.end,
             })?,
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 
@@ -308,6 +315,7 @@ impl Message for SubscribeUpdate {
                 c.expect_end()?
                 SubscribeUpdate { priority, max_age_ms, start, end }
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 }
@@ -323,6 +331,7 @@ impl Message for Goaway {
     fn encode_body(m: Self, mut out: std.bytes.Bytes, version: Version) fails { CodecError } {
         match version {
             .Lite04 => encode_str(mut out, m.uri, MAX_GOAWAY_URI_BYTES)?,
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 
@@ -334,6 +343,7 @@ impl Message for Goaway {
                 c.expect_end()?
                 Goaway { uri: move uri }
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 }
@@ -352,6 +362,7 @@ impl Message for GroupHeader {
                 encode_varint(mut out, m.subscribe_id)?
                 encode_varint(mut out, m.group_key)?
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 
@@ -364,6 +375,7 @@ impl Message for GroupHeader {
                 c.expect_end()?
                 GroupHeader { subscribe_id, group_key }
             },
+            .Lite07 => fail .UnsupportedVersion,
         }
     }
 }
@@ -403,6 +415,7 @@ pub fn SubscribeReply.encode(
             encode_varint(mut out, kind)?
             push_body(mut out, body)?
         },
+        .Lite07 => fail .UnsupportedVersion,
     }
 }
 
@@ -433,6 +446,7 @@ pub fn SubscribeReply.decode_payload(
             c.expect_end()?
             reply
         },
+        .Lite07 => fail .UnsupportedVersion,
     }
 }
 

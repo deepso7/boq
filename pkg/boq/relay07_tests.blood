@@ -1,0 +1,668 @@
+namespace boq
+
+// As in relay_tests, node 0 is the relay and node 1 publishes "live/a", but each
+// connection has a version of its own.
+
+priv fn sim_relay07(relay: NodeConfig, publisher: Version, subscribers: Vec<Version>) -> (Sim, TrackId) fails { PathError, OriginError, NotFound } {
+    let configs: Vec<NodeConfig> = [relay.clone(), NodeConfig {}]
+    for _ in subscribers { configs.push(NodeConfig {}) }
+    let s = sim_new(configs)
+    let _ = sim_connect_as(mut s, 1, 0, publisher)
+    for i in 0..subscribers.len() { let _ = sim_connect_as(mut s, i + 2, 0, subscribers[i]) }
+    let track = sim_publish(mut s, 1, "live/a")?
+    sim_run(mut s)?
+    (move s, track)
+}
+
+/// How many subscriptions the publisher serves.
+priv fn upstream07(s: Sim) -> u64 { s.nodes[1].sessions[0].serves.len() }
+
+test "lite-07 relay fans one upstream subscription out to three subscribers" {
+    let (s, track) = sim_relay07(RELAY, .Lite07, [.Lite07, .Lite07, .Lite07])?
+    let _ = s.nodes[2].watch_announcements(1, Path.empty())?
+    for node in 2..5 { assert sim_join(mut s, node, VIDEO)? == 0 }
+    assert s.logs[2][0] == .Announced { conn: 1, path: Path.parse("live/a")?, active: true, hops: [77] }
+    let g = s.nodes[1].begin_group(track, 10, sim_time(s))?
+    let _ = s.nodes[1].publish_frame(g, "hello")?
+    sim_run(mut s)?
+    // Frames pass before the group is complete.
+    for node in 2..5 { assert sim_frames(s, node, 0) == ["10:hello"] }
+    let _ = s.nodes[1].publish_frame(g, "again")?
+    s.nodes[1].finish_group(g)?
+    sim_run(mut s)?
+    for node in 2..5 {
+        assert sim_frames(s, node, 0) == ["10:hello", "10:again"]
+        assert sim_count(s, node, { e => e is .GroupEnded { .. } }) == 1
+        assert sim_count(s, node, { e => e is .SubscribeOk { start: .Some(10), .. } }) == 1
+    }
+    // The track's info and one subscription; SETUP, announcements and one group.
+    assert upstream07(s) == 1
+    assert sim_streams(s, 0, 1, .Bidi).len() == 2
+    assert sim_streams(s, 0, 0, .Uni).len() == 3
+    assert s.logs[0].is_empty()
+}
+
+test "lite-07 relay gives a late joiner the latest group and what follows" {
+    let (s, track) = sim_relay07(RELAY, .Lite07, [.Lite07, .Lite07])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    for key in [1u64, 2] { let _ = sim_group(mut s, 1, track, key, ["x"])? }
+    let g = s.nodes[1].begin_group(track, 3, sim_time(s))?
+    let _ = s.nodes[1].publish_frame(g, "a")?
+    sim_run(mut s)?
+    let _ = sim_join(mut s, 3, VIDEO)?
+    assert sim_frames(s, 3, 0) == ["3:a"]
+    assert sim_count(s, 3, { e => e is .SubscribeOk { start: .Some(3), .. } }) == 1
+    let _ = s.nodes[1].publish_frame(g, "b")?
+    s.nodes[1].finish_group(g)?
+    let _ = sim_group(mut s, 1, track, 4, ["c"])?
+    sim_run(mut s)?
+    let got = sim_frames(s, 3, 0)
+    got.sort()
+    assert got == ["3:a", "3:b", "4:c"]
+    assert upstream07(s) == 1
+}
+
+test "lite-07 relay resets old groups for a slow subscriber alone" {
+    let (s, track) = sim_relay07(RELAY, .Lite07, [.Lite07, .Lite07])?
+    let _ = sim_join(mut s, 2, SubscribeUpdate { max_age_ms: 2, ..VIDEO })?
+    let _ = sim_join(mut s, 3, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 20
+    let big = "0123456789012345678901234567890123456789"
+    for key in 1..=4 {
+        let _ = sim_group(mut s, 1, track, key, [big.clone()])?
+        sim_run(mut s)?
+        sim_wait(mut s, 1)?
+    }
+    assert sim_frames(s, 3, 0) == ["1:$big", "2:$big", "3:$big", "4:$big"]
+    assert sim_resets(s, 0, 2).is_empty()
+    assert sim_resets(s, 0, 1) == [0x34, 0x34]
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    let got = sim_frames(s, 2, 0)
+    got.sort()
+    assert got == ["3:$big", "4:$big"]
+}
+
+test "lite-07 relay cancels upstream when the last subscriber leaves, and can start again" {
+    let (s, track) = sim_relay07(RELAY, .Lite07, [.Lite07, .Lite07])?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    let _ = sim_group(mut s, 1, track, 1, ["x"])?
+    sim_run(mut s)?
+    s.nodes[2].unsubscribe(1, 0)
+    sim_run(mut s)?
+    assert upstream07(s) == 1
+    s.nodes[3].unsubscribe(2, 0)
+    sim_run(mut s)?
+    assert upstream07(s) == 0
+    assert sim_resets(s, 0, 0) == [1]
+    // What the relay kept is out of date: the publisher has moved on.
+    let _ = sim_group(mut s, 1, track, 2, ["y"])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    assert sim_frames(s, 2, 1) == ["2:y"]
+    assert sim_count(s, 2, { e => e is .SubscribeOk { sub_id: 1, start: .Some(2), .. } }) == 1
+}
+
+test "lite-07 relay cleans up after a broadcast is withdrawn or its publisher leaves" {
+    for leave in [false, true] {
+        let (s, track) = sim_relay07(RELAY, .Lite07, [.Lite07, .Lite04])?
+        for node in 2..4 { let _ = s.nodes[node].watch_announcements(node - 1, Path.empty())? }
+        for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+        let _ = sim_group(mut s, 1, track, 1, ["x"])?
+        sim_run(mut s)?
+        if leave {
+            s.link.conns[0].closed = true
+        } else {
+            let .Some(b) = s.nodes[1].origin().find_broadcast(Path.parse("live/a")?) else { fail NotFound {} }
+            s.nodes[1].unpublish_broadcast(b)?
+        }
+        sim_run(mut s)?
+        for node in 2..4 {
+            assert sim_count(s, node, { e => e is .Announced { active: false, .. } }) == 1
+            assert sim_count(s, node, { e => e is .SubCancelled { .. } }) == 1
+        }
+        assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
+        assert s.nodes[0].origin().total_bytes() == 0
+        for i in 1..3 { assert s.nodes[0].sessions[s.nodes[0].index.get_cloned(i) ?? 0].serves.is_empty() }
+    }
+}
+
+test "lite-07 relay falls back to another publisher of a broadcast" {
+    for other in [Version.Lite04, .Lite07] {
+        let (s, _) = sim_relay07(RELAY, .Lite07, [.Lite07, other])?
+        let _ = s.nodes[2].watch_announcements(1, Path.empty())?
+        let track = sim_publish(mut s, 3, "live/a")?
+        sim_run(mut s)?
+        assert sim_count(s, 2, { e => e is .Announced { .. } }) == 1
+        s.link.conns[0].closed = true
+        sim_run(mut s)?
+        assert sim_count(s, 2, { e => e is .Announced { active: true, .. } }) == 2
+        let _ = sim_join(mut s, 2, VIDEO)?
+        let _ = sim_group(mut s, 3, track, 1, ["other"])?
+        sim_run(mut s)?
+        assert sim_frames(s, 2, 0) == ["1:other"]
+    }
+}
+
+test "lite-07 relays pass on identity, cost and the way" {
+    // The publisher, two relays in a row, and a peer that the test plays.
+    let s = sim_new([RELAY, NodeConfig {}, NodeConfig { hop_id: 88, ..RELAY }])
+    let _ = sim_connect_as(mut s, 1, 0, .Lite07)
+    let _ = sim_connect_as(mut s, 0, 2, .Lite07)
+    let conn = sim_connect_as(mut s, 2, 9, .Lite07)
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let all = AnnounceRequest07 { remove: [], add: [PrefixAdd07 { prefix: Path.empty(), hidden: true }] }
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_announce(true, [.Request { request: all }])?, false)?
+    let _ = sim_publish(mut s, 1, "live/a")?
+    sim_run(mut s)?
+    let first = s.nodes[1].origin().find_broadcast(Path.parse("live/a")?) ?? fail NotFound {}
+    let (data, _) = sim_hear(mut s, 9, conn, sim_streams(s, conn, 0, .Uni)[1])?
+    let said = read07_announces(data.view_of()[1..])?
+    // Its own request, the answer to ours, and then the broadcast.
+    assert said.len() == 4 && said[1] == .Ok && said[2] == .Synced { prefix_id: 0 }
+    let start = started07(s, 3, said)?
+    assert start.identity == Identity07 { text: "${s.nodes[1].mint}-${first.slot}-${first.gen}", minted: true }
+    assert start.claim == Claim07 { epoch: 0, cost: 2, above: 0, priority: 127, chain: [77, 88] }
+}
+
+test "lite-07 relay passes a track's info and the times of its frames on" {
+    let (s, track) = sim_relay07(RELAY, .Lite07, [.Lite07, .Lite04])?
+    s.nodes[1].set_track_info(track, TrackInfo { timescale: 1000, priority: 5 })?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    let g = s.nodes[1].begin_group(track, 40, sim_time(s))?
+    for at in [40u64, 73, 106] { let _ = s.nodes[1].publish_frame_at(g, "at $at", at)? }
+    s.nodes[1].finish_group(g)?
+    sim_run(mut s)?
+    for node in 2..4 { assert sim_frames(s, node, 0) == ["40:at 40", "40:at 73", "40:at 106"] }
+    let ids: Vec<GroupId> = []
+    for node in 2..4 { for e in s.logs[node] { if e is .GroupEnded { group_id, .. } { ids.push(group_id) } } }
+    let .Some(timed) = s.nodes[2].origin().group(ids[0]) else { fail NotFound {} }
+    let .Some(plain) = s.nodes[3].origin().group(ids[1]) else { fail NotFound {} }
+    assert [f.timestamp for f in timed.frames] == [.Some(40), .Some(73), .Some(106)]
+    assert [f.timestamp for f in plain.frames] == [.None, .None, .None]
+    let .Some(t) = s.nodes[2].origin().track(timed.track) else { fail NotFound {} }
+    assert t.info.timescale == 1000 && t.info.priority == 5
+}
+
+/// Frames of many sizes, whole and in parts, from one version to another and back.
+priv fn check_bridge(publisher: Version, subscriber: Version) fails { PathError, OriginError, NodeError, NotFound } {
+    for window in [65_536u64, 50] {
+        let (s, track) = sim_relay07(RELAY, publisher, [subscriber, subscriber])?
+        for conn in mut s.link.conns { conn.window = window }
+        for node in 2..4 { let _ = s.nodes[node].watch_announcements(node - 1, Path.parse("live")?)? }
+        for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+        let sent: Vec<std.bytes.Bytes> = []
+        for key in [3u64, 4, 70_000] {
+            let g = s.nodes[1].begin_group(track, key, sim_time(s))?
+            for size in [0u64, 1, 63, 64, 5_000] {
+                let data = std.bytes.Bytes.new()
+                for i in 0..size { data.push_byte(((i * 31 + key + size) & 255).to_u8()) }
+                let _ = s.nodes[1].publish_frame(g, data)?
+                sent.push(move data)
+                if size == 63 { sim_run(mut s)? }
+            }
+            s.nodes[1].finish_group(g)?
+            sim_run(mut s)?
+        }
+        for node in 2..4 {
+            let got: Vec<std.bytes.Bytes> = []
+            for e in s.logs[node] {
+                let .FrameReceived { group_id, frame_idx, size, .. } = e else { continue }
+                let .Some(data) = s.nodes[node].origin().frame_slice(group_id, frame_idx, 0, size) else { fail NotFound {} }
+                let copy = std.bytes.Bytes.new()
+                copy.push_bytes(data)
+                got.push(move copy)
+            }
+            assert got.len() == sent.len()
+            for i in 0..sent.len() { assert got[i].view_of() == sent[i].view_of() }
+            assert sim_count(s, node, { e => e is .GroupEnded { .. } }) == 3
+            assert sim_count(s, node, { e => e is .Announced { active: true, .. } }) == 1
+            assert sim_count(s, node, { e => e is .SubscribeOk { .. } }) == 1
+        }
+        s.nodes[1].end_track(track)?
+        for _ in 0..4 { sim_wait(mut s, 250)? }
+        for node in 2..4 { assert sim_count(s, node, { e => e is .TrackEnded { .. } }) == 1 }
+        assert s.link.resets.is_empty() && s.link.stops.is_empty()
+        for conn in s.link.conns { assert !conn.closed }
+    }
+}
+
+test "relay carries a lite-07 track to lite-04 subscribers byte for byte" { check_bridge(.Lite07, .Lite04)? }
+
+test "relay carries a lite-04 track to lite-07 subscribers byte for byte" { check_bridge(.Lite04, .Lite07)? }
+
+test "relay carries a lite-07 track to lite-07 subscribers byte for byte" { check_bridge(.Lite07, .Lite07)? }
+
+test "relay passes lite-07 drops on to subscribers of either version" {
+    let s = sim_new([RELAY, NodeConfig {}, NodeConfig {}])
+    let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+    let _ = sim_connect_as(mut s, 1, 0, .Lite07)
+    let _ = sim_connect_as(mut s, 2, 0, .Lite04)
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
+    sim_run(mut s)?
+    for node in 1..3 { let _ = sim_subscribe(mut s, node, node, "a", VIDEO)? }
+    sim_run(mut s)?
+    for b in s.nodes[0].sessions[0].bidis {
+        let id = b.stream ?? fail NotFound {}
+        if b.kind == .AskTrack {
+            let out = std.bytes.Bytes.new()
+            encode_msg07(mut out, TrackInfo07 { priority: 0 })?
+            sim_add(mut s, 9, conn, id, out, true)?
+        } else if b.kind == .RecvSub {
+            let edge: Edge07 = .Largest { group: 1, frame: 0, ended: false }
+            sim_add(mut s, 9, conn, id, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: edge }])?, false)?
+        }
+    }
+    // A group that isn't whole passes as such where that can be said, and else as lost
+    // like the groups that are.
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_group(0, 1, ["x"], false)?, true)?
+    sim_run(mut s)?
+    for b in s.nodes[0].sessions[0].bidis {
+        if b.kind == .RecvSub { sim_add(mut s, 9, conn, b.stream ?? 0, wire07_replies([.Drop { start: 2, end: 5 }])?, false)? }
+    }
+    sim_run(mut s)?
+    for node in 1..3 { assert sim_count(s, node, { e => e is .SubscribeDrop { start: 2, end: 4, code: 0x33, .. } }) == 1 }
+    assert sim_frames(s, 1, 0) == ["1:x"]
+    let .GroupEnded { group_id, .. } = s.logs[1][sim_when(s, 1, { e => e is .GroupEnded { .. } })?] else { fail NotFound {} }
+    assert s.nodes[1].origin().group(group_id) is .Some(g) && g.state == .Incomplete
+    assert sim_count(s, 2, { e => e is .GroupEnded { .. } }) == 0
+    assert sim_count(s, 2, { e => e is .SubscribeDrop { start: 1, end: 1, .. } }) == 1
+}
+
+// Findings of review. The test plays both sides of the relay: the publisher of "a", 9
+// on connection 0, and a subscriber, 8 on connection 1.
+
+priv fn sim_middle07() -> Sim fails { PathError, LinkError, CodecError, NotFound } {
+    let s = sim_new([RELAY, NodeConfig {}])
+    let conn = sim_connect_as(mut s, 0, 9, .Lite07)
+    let _ = sim_connect_as(mut s, 0, 8, .Lite07)
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let _ = sim_say(mut s, 8, 1, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
+    sim_run(mut s)?
+    s
+}
+
+/// The relay's subscription, and what it asked for at first. Also describes the track.
+priv fn upstream07_ask(mut s: Sim) -> (u64, Vec<SubRange07>) fails { LinkError, CodecError, NotFound } {
+    sim_run(mut s)?
+    let sub: Option<u64> = .None
+    let info: Option<u64> = .None
+    for b in s.nodes[0].sessions[0].bidis {
+        if b.kind == .AskTrack { info = b.stream }
+        if b.kind == .RecvSub { sub = b.stream }
+    }
+    if info is .Some(id) {
+        let out = std.bytes.Bytes.new()
+        encode_msg07(mut out, TrackInfo07 { priority: 0 })?
+        sim_add(mut s, 9, 0, id, out, true)?
+    }
+    let id = sub ?? fail NotFound {}
+    let (data, _) = sim_hear(mut s, 9, 0, id)?
+    let c = Cursor.new(data.view_of()[1..])
+    let ask = decode_msg07<Subscribe07>(mut c)?
+    sim_run(mut s)?
+    (id, ask.ranges.clone())
+}
+
+priv fn largest07(group: u64) -> Edge07 { .Largest { group, frame: 0, ended: true } }
+
+/// What the relay says of a group that it hasn't got whole itself.
+priv fn unseen07(group: u64) -> Edge07 { .Largest { group, frame: 0, ended: false } }
+
+/// The keys of the groups that the subscriber got, in the order of their streams.
+priv fn down07_keys(mut s: Sim) -> Vec<u64> fails { LinkError, CodecError } {
+    [g.0 for g in hear07_groups(mut s, 1, 8, 0)?]
+}
+
+test "lite-07 relay finds a range empty that its publisher starts after" {
+    let s = sim_middle07()?
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0), end: position07(3, 0) }])?, true)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == [SubRange07 { start: position07(1, 0) }]
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(4), largest: largest07(4) }])?, false)?
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies07(mut s, id)?
+    assert said == [.Start { range_id: 0, start: .None, largest: unseen07(4) }] && fin
+}
+
+priv fn hear07_replies07(mut s: Sim, id: u64) -> (Vec<SubscribeReply07>, bool) fails { LinkError, CodecError } {
+    let (data, fin) = sim_hear(mut s, 8, 1, id)?
+    (read07_replies(data.view_of())?, fin)
+}
+
+test "lite-07 relay keeps what its publisher drops until it tells the start" {
+    let s = sim_middle07()?
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(LIVE07) }])?, false)?
+    let (up, _) = upstream07_ask(mut s)?
+    let gone: Vec<SubscribeReply07> = [.Drop { start: 4, end: 5 }, .Skip { start: 5, end: 7 }, .Old { start: 7, end: 8, max_age_ms: 9 }]
+    let start: SubscribeReply07 = .Start { range_id: 0, start: .Some(4), largest: unseen07(7) }
+    // The first is of groups before the start.
+    sim_add(mut s, 9, 0, up, wire07_replies([.Drop { start: 1, end: 3 }, start, gone[0], gone[1], gone[2]])?, false)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, id)?
+    assert said == [start, gone[0], gone[1], gone[2]]
+}
+
+test "lite-07 relay asks for history and the live edge apart" {
+    let s = sim_middle07()?
+    let ranges: Vec<SubRange07> = [
+        SubRange07 { start: position07(10, 0), end: position07(21, 0), order: .Ascending, priority: 2 },
+        SubRange07 { start: .Some(LIVE07), priority: 5 },
+    ]
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == ranges
+    // Groups overtake what the publisher says of them, the live one first.
+    for key in [100u64, 10] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    assert sim_streams(s, 1, 0, .Uni).len() == 2
+    sim_add(mut s, 9, 0, up, wire07_replies([
+        .Start { range_id: 0, start: .Some(10), largest: largest07(100) },
+        .Start { range_id: 1, start: .Some(100), largest: largest07(100) },
+    ])?, false)?
+    sim_run(mut s)?
+    for key in [20u64, 50, 101] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, id)?
+    assert said == [
+        .Start { range_id: 0, start: .Some(10), largest: largest07(100) },
+        .Start { range_id: 1, start: .Some(100), largest: largest07(100) },
+    ]
+    let got = down07_keys(mut s)?
+    got.sort()
+    // Nobody asked for 50.
+    assert got == [10, 20, 100, 101]
+}
+
+test "lite-07 relay gives live subscribers none of the history that others ask for" {
+    let s = sim_middle07()?
+    let _ = sim_connect_as(mut s, 1, 0, .Lite04)
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0), end: position07(3, 0) }])?, false)?
+    let _ = sim_subscribe(mut s, 1, 2, "a", VIDEO)?
+    let (up, _) = upstream07_ask(mut s)?
+    let asks = [(a.id, if l7_kind_of(a.range) == .Latest { 9u64 } else { 1u64 }) for a in s.nodes[0].sessions[0].recvs[0].asks]
+    assert asks.len() == 2
+    for (range_id, first) in asks {
+        for key in [first, first + 1] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+        sim_run(mut s)?
+        sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id, start: .Some(first), largest: largest07(10) }])?, false)?
+        sim_run(mut s)?
+    }
+    let got = sim_frames(s, 1, 0)
+    got.sort()
+    assert got == ["10:x", "9:x"]
+    let got = down07_keys(mut s)?
+    got.sort()
+    assert got == [1, 2]
+}
+
+test "lite-07 relay leaves it to the publisher which group a time is in" {
+    let s = sim_middle07()?
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(.Time { time: 15 }) }])?, false)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == [SubRange07 { start: .Some(.Time { time: 15 }) }]
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 10, ["x"], true)?, true)?
+    sim_run(mut s)?
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(10), largest: largest07(20) }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 20, ["y"], true)?, true)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, id)?
+    assert said == [.Start { range_id: 0, start: .Some(10), largest: largest07(20) }]
+    let got = down07_keys(mut s)?
+    got.sort()
+    assert got == [10, 20]
+}
+
+test "lite-07 relay asks for all live groups within an age limit" {
+    let s = sim_middle07()?
+    let recent: Option<Anchor07> = .Some(.Live { latest: false, max_age_ms: .Some(5000) })
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: recent }])?, false)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == [SubRange07 { start: recent }]
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(6), largest: largest07(8) }])?, false)?
+    for key in [8u64, 7, 6] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, id)?
+    assert said == [.Start { range_id: 0, start: .Some(6), largest: largest07(8) }]
+    let got = down07_keys(mut s)?
+    got.sort()
+    assert got == [6, 7, 8]
+    // Who only wants the latest group changes none of that.
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: .Some(LIVE07) }])?, false)?
+    sim_run(mut s)?
+    let (data, _) = sim_hear(mut s, 9, 0, up)?
+    let c = Cursor.new(data.view_of())
+    let edit = decode_msg07<SubscribeUpdate07>(mut c)?
+    assert edit.remove.is_empty() && edit.retune.is_empty() && edit.add == [SubRange07 { start: .Some(LIVE07) }]
+}
+
+test "lite-07 relay finishes a live range that its publisher is already past" {
+    let s = sim_middle07()?
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(LIVE07), end: position07(6, 0) }])?, true)?
+    let (up, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(10), largest: largest07(10) }])?, false)?
+    sim_run(mut s)?
+    let (said, fin) = hear07_replies07(mut s, id)?
+    assert said == [.Start { range_id: 0, start: .None, largest: unseen07(10) }] && fin
+}
+
+test "lite-07 relay closes a bounded request only after its groups" {
+    let s = sim_middle07()?
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0), end: position07(4, 0) }])?, true)?
+    let (up, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: largest07(9) }])?, false)?
+    // The publisher sends its newest group first.
+    for key in [9u64, 3, 2, 1] {
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)?
+        sim_wait(mut s, 100)?
+        let (_, fin) = hear07_replies07(mut s, id)?
+        assert !fin
+    }
+    assert down07_keys(mut s)? == [3, 2, 1]
+    sim_wait(mut s, 5)?
+    let (_, fin) = hear07_replies07(mut s, id)?
+    assert fin
+}
+
+test "lite-07 relay doesn't wait forever for groups that may not exist" {
+    let s = sim_middle07()?
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(1, 0), end: position07(4, 0) }])?, true)?
+    let (up, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: largest07(9) }])?, false)?
+    for key in [9u64, 1] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    let _ = down07_keys(mut s)?
+    sim_run(mut s)?
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, 250)?
+    let (_, fin) = hear07_replies07(mut s, id)?
+    assert fin
+}
+
+test "lite-07 relay calls no group whole that its publisher gave up, and lets it go on" {
+    let s = sim_middle07()?
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(LIVE07) }])?, false)?
+    let (up, _) = upstream07_ask(mut s)?
+    let edge: Edge07 = .Largest { group: 1, frame: 0, ended: false }
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: edge }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 1, ["x"], false)?, true)?
+    sim_run(mut s)?
+    let late = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: .Some(LIVE07) }])?, false)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, late)?
+    assert said == [.Start { range_id: 0, start: .Some(1), largest: edge }]
+    let got = hear07_groups(mut s, 1, 8, 0)?
+    assert got[0].1.view_of() == wire07_group(0, 1, ["x"], false)?.view_of()
+    assert got[1].1.view_of() == wire07_group(1, 1, ["x"], false)?.view_of()
+    // Both leave, so the next one takes another subscription to the publisher.
+    s.link.at = 8
+    for stream in [id, late] { s.link.abandon(1, stream, .Cancelled) }
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].recvs.is_empty()
+    let again = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(2, "a", [SubRange07 { start: .Some(LIVE07) }])?, false)?
+    let (up, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: edge }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(1, 1, ["x", "y"], true)?, true)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, again)?
+    assert said.len() == 1 && said[0] is .Start { start: .Some(1), .. }
+    assert hear07_groups(mut s, 1, 8, 2)?[0].1.view_of() == wire07_group(2, 1, ["x", "y"], true)?.view_of()
+    // It wasn't turned away as old.
+    for r in s.link.stops { assert r.code != 0x34 }
+}
+
+test "relay asks a lite-04 publisher for all it has when history and the live edge are wanted" {
+    let s = sim_new([RELAY, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 1, 0, .Lite04)
+    let _ = sim_connect_as(mut s, 0, 8, .Lite07)
+    let _ = sim_say(mut s, 8, 1, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let track = sim_publish(mut s, 1, "a")?
+    for key in [10u64, 11, 30, 100] { let _ = sim_group(mut s, 1, track, key, ["x"])? }
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(10, 0), end: position07(21, 0) }, SubRange07 { start: .Some(LIVE07) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[1].sessions[0].serves[0].opts.start == .Some(0)
+    let got = down07_keys(mut s)?
+    got.sort()
+    assert got.contains(10) && got.contains(11) && got.contains(100)
+}
+
+/// Groups received by subscriber 8 on connection 1, paired as (subscribe_id, group_key).
+priv fn down07_sub_keys(mut s: Sim) -> Vec<(u64, u64)> fails { LinkError, CodecError } {
+    let out: Vec<(u64, u64)> = []
+    for id in sim_streams(s, 1, 0, .Uni)[2..] {
+        let (data, _) = sim_hear(mut s, 8, 1, id)?
+        let c = Cursor.new(data.view_of()[1..])
+        let header = decode_msg07<GroupHeader07>(mut c)?
+        out.push((header.subscribe_id, header.group_key))
+    }
+    out
+}
+
+test "lite-07 relay places distinct time starts separately on a cold relay" {
+    let s = sim_middle07()?
+    let id0 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: .Some(.Time { time: 15 }) }])?, false)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == [SubRange07 { start: .Some(.Time { time: 15 }) }]
+    let id1 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: .Some(.Time { time: 35 }) }])?, false)?
+    sim_run(mut s)?
+    let (data, _) = sim_hear(mut s, 9, 0, up)?
+    let c = Cursor.new(data.view_of())
+    let edit = decode_msg07<SubscribeUpdate07>(mut c)?
+    assert edit.remove.is_empty() && edit.retune.is_empty() && edit.add == [SubRange07 { start: .Some(.Time { time: 35 }) }]
+    // Start(10) for Time(15) arrives before any groups and before Time(35)'s Start.
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(10), largest: largest07(30) }])?, false)?
+    sim_run(mut s)?
+    let (said0, _) = hear07_replies07(mut s, id0)?
+    let (said1_early, _) = hear07_replies07(mut s, id1)?
+    assert said0 == [.Start { range_id: 0, start: .Some(10), largest: unseen07(30) }]
+    assert said1_early.is_empty()
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 1, start: .Some(30), largest: largest07(30) }])?, false)?
+    for key in [10u64, 20, 30] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+    sim_run(mut s)?
+    let (said1, _) = hear07_replies07(mut s, id1)?
+    assert said1 == [.Start { range_id: 0, start: .Some(30), largest: largest07(30) }]
+    let all = down07_sub_keys(mut s)?
+    let got0 = [p.1 for p in all if p.0 == 0]
+    let got1 = [p.1 for p in all if p.0 == 1]
+    got0.sort()
+    got1.sort()
+    assert got0 == [10, 20, 30]
+    assert got1 == [30]
+}
+
+test "lite-07 relay widens a recent age request with a new upstream range" {
+    let s = sim_middle07()?
+    let narrow: Option<Anchor07> = .Some(.Live { latest: false, max_age_ms: .Some(100) })
+    let wide: Option<Anchor07> = .Some(.Live { latest: false, max_age_ms: .Some(5000) })
+    let id0 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: narrow }])?, false)?
+    let (up, ask) = upstream07_ask(mut s)?
+    assert ask == [SubRange07 { start: narrow }]
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(100), largest: largest07(100) }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 100, ["x"], true)?, true)?
+    sim_run(mut s)?
+    let (said0, _) = hear07_replies07(mut s, id0)?
+    assert said0 == [.Start { range_id: 0, start: .Some(100), largest: largest07(100) }]
+    // A second reader asks for a wider 5 s window; relay must replace the narrower range.
+    let id1 = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: wide }])?, false)?
+    sim_run(mut s)?
+    let (data, _) = sim_hear(mut s, 9, 0, up)?
+    let c = Cursor.new(data.view_of())
+    let edit = decode_msg07<SubscribeUpdate07>(mut c)?
+    assert edit.remove == [0] && edit.retune.is_empty() && edit.add == [SubRange07 { start: wide }]
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 1, start: .Some(90), largest: largest07(100) }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 90, ["old"], true)?, true)?
+    sim_run(mut s)?
+    let (said1, _) = hear07_replies07(mut s, id1)?
+    assert said1 == [.Start { range_id: 0, start: .Some(90), largest: largest07(100) }]
+    let all = down07_sub_keys(mut s)?
+    let got0 = [p.1 for p in all if p.0 == 0]
+    let got1 = [p.1 for p in all if p.0 == 1]
+    got0.sort()
+    got1.sort()
+    assert got0 == [100]
+    assert got1 == [90, 100]
+}
+
+test "lite-07 relay applies live floor to lite-04 readers acknowledged before start" {
+    for before_start in [false, true] {
+        let s = sim_middle07()?
+        let _ = sim_connect_as(mut s, 1, 0, .Lite04)
+        let _ = sim_subscribe(mut s, 1, 2, "a", VIDEO)?
+        // upstream07_ask delivers TrackInfo before Start(100), acknowledging the lite-04 reader.
+        let (up, _) = upstream07_ask(mut s)?
+        assert sim_count(s, 1, { e => e is .SubscribeOk { .. } }) == 1
+        if !before_start {
+            sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(100), largest: largest07(100) }])?, false)?
+            sim_run(mut s)?
+        }
+        // A second reader asks for history groups 10 and 20.
+        let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(10, 0), end: position07(21, 0) }])?, false)?
+        sim_run(mut s)?
+        sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 1, start: .Some(10), largest: largest07(100) }])?, false)?
+        for key in [10u64, 20] { let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["x"], true)?, true)? }
+        sim_run(mut s)?
+        if before_start {
+            sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(100), largest: largest07(100) }])?, false)?
+        }
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 100, ["x"], true)?, true)?
+        sim_run(mut s)?
+        assert sim_frames(s, 1, 0) == ["100:x"]
+        let got = down07_keys(mut s)?
+        got.sort()
+        assert got == [10, 20]
+    }
+}
+
+test "lite-07 relay isolates subscriptions and updates exceeding 64 shared starts" {
+    let s = sim_new([RELAY, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 1, 0, .Lite07)
+    let _ = sim_connect_as(mut s, 0, 8, .Lite07)
+    let _ = sim_say(mut s, 8, 1, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let track = sim_publish(mut s, 1, "a")?
+    sim_run(mut s)?
+    let first = [SubRange07 { start: .Some(.Time { time }) } for time in 0..33]
+    let second = [SubRange07 { start: .Some(.Time { time }) } for time in 33..65]
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", first)?, false)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", second)?, false)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1) == [0x30]
+    assert upstream07(s) == 1 && s.nodes[1].sessions[0].serves[0].ranges.len() == 33
+    // One shared start leaves exactly 64 distinct ranges. Replacing it overflows.
+    let overlap = [SubRange07 { start: .Some(.Time { time }) } for time in 32..64]
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(2, "a", overlap)?, false)?
+    sim_run(mut s)?
+    assert s.nodes[1].sessions[0].serves[0].ranges.len() == 64
+    sim_add(mut s, 8, 1, id, wire07_update([0], [SubRange07 { start: .Some(.Time { time: 64 }) }])?, false)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1) == [0x30, 0x30]
+    assert upstream07(s) == 1 && s.nodes[1].sessions[0].serves[0].ranges.len() == 33
+    let _ = sim_group(mut s, 1, track, 100, ["ok"])?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 1, 8, 0)?
+    assert got.len() == 1 && got[0].1.view_of() == wire07_group(0, 100, ["ok"], true)?.view_of()
+    assert sim_resets(s, 0, 0).is_empty()
+}

@@ -34,6 +34,15 @@ priv enum BidiKind {
     /// We subscribe.
     RecvSub
     Goaway
+    /// Lite-07 only, from here on. The first two are unidirectional.
+    SendSetup
+    SendAnnounce
+    /// The peer asks for a track's info.
+    ServeTrack
+    /// We ask.
+    AskTrack
+    /// The peer presents a token.
+    ServeAuth
 }
 
 priv struct Bidi {
@@ -44,6 +53,8 @@ priv struct Bidi {
     kind: BidiKind
     typ: StreamTypeDecoder
     msgs: FrameMsgDecoder
+    typ07: StreamTypeDecoder07
+    msgs07: MsgDecoder07
     /// Whether the peer's opening message arrived.
     asked: bool = false
     out: std.bytes.Bytes
@@ -64,7 +75,14 @@ priv struct Bidi {
     told: Set<BroadcastId>
     /// What a Watch has heard is active: full path to hops.
     heard: std.SecureMap<str, Vec<u64>>
+    /// What an AskTrack asks about.
+    track: Option<TrackId> = .None
+    /// The track a ServeTrack was asked for, in the broadcast at prefix.
+    name: str = ""
 }
+
+/// Whether we alone write on a stream.
+priv fn sess_is_uni(b: Bidi) -> bool { b.kind == .SendSetup || b.kind == .SendAnnounce }
 
 priv fn sess_unsent(b: Bidi) -> u64 { b.out.len() - b.out_at }
 
@@ -80,6 +98,16 @@ priv struct Item {
     key: u64
     /// When a newer group turned up, in clock nanoseconds. Its age counts from then.
     superseded: Option<u64>
+    /// First frame to send on a lite-07 continuation stream.
+    frame: u64 = 0
+}
+
+/// A lite-07 group whose last stream stopped early at a frame bound.
+@derive(Copy)
+priv struct Partial07 {
+    group: GroupId
+    key: u64
+    frame: u64
 }
 
 priv struct Writer {
@@ -93,6 +121,13 @@ priv struct Writer {
     /// Whether the current frame's size is written, or in head.
     sized: bool = false
     blocked: bool = false
+    /// Set on lite-07, whose frames may carry times.
+    clock: Option<GroupClock07> = .None
+    timed: bool = false
+    /// Ends the stream before this frame of the group, for a range that ends there.
+    stop: Option<u64> = .None
+    /// Whether GROUP_END is written, or in head.
+    ended: bool = false
 }
 
 priv struct Finished {
@@ -117,6 +152,8 @@ priv struct Serve {
     priority_changed: bool = false
     /// Without a start, delivery begins at the latest group there was.
     floor: u64 = 0
+    /// Whether a live lite-04 subscriber still awaits its lite-07 publisher's live floor.
+    floor_pending: bool = false
     ok_sent: bool = false
     /// FIN is queued, and no group will be added.
     finishing: bool = false
@@ -129,6 +166,21 @@ priv struct Serve {
     writers: Vec<Writer> = []
     /// When it was last scheduled, to take turns among equal priorities.
     turn: u64 = 0
+    lite07: bool = false
+    /// The live ranges of a lite-07 subscription. opts sums them up.
+    ranges: Vec<Range07> = []
+    next_range: u64 = 0
+    /// A lite-07 peer sends no more updates, but still wants what it asked for.
+    peer_fin: bool = false
+    end_sent: bool = false
+    /// Groups that the peer got a stream or a word about, of a lite-07 subscription.
+    named: Spans07 = Spans07 {}
+    /// Groups whose last lite-07 stream ended early at a frame bound.
+    partial: Vec<Partial07> = []
+    /// What a relay's publisher won't send, until every range has its start.
+    early: Vec<SubscribeReply07> = []
+    /// When a relay stops waiting for more groups of ranges that seem over.
+    quiet: Option<u64> = .None
 }
 
 @derive(Copy, Eq)
@@ -152,11 +204,23 @@ priv struct Recv {
     confirmed: bool = false
     /// The options last sent.
     opts: SubscribeUpdate
+    /// The live ranges of a lite-07 subscription.
+    asks: Vec<Asked07> = []
+    next_range: u64 = 0
+    /// A SUBSCRIBE_START arrived.
+    started: bool = false
+    /// The newest position that a lite-07 publisher knew when it started.
+    edge: Option<Position> = .None
+    /// The key a lite-07 publisher ended the track before.
+    last: Option<u64> = .None
+    /// The groups of which nothing more is to come: they arrived, or never will.
+    settled: Spans07 = Spans07 {}
 }
 
 /// An already decoded length and the remainder of its read.
 priv struct PendingFrame {
     size: u64
+    timestamp: Option<u64> = .None
     tail: std.bytes.Bytes
     fin: bool
 }
@@ -167,6 +231,8 @@ priv struct HeldGroup {
     track: TrackId
     tail: std.bytes.Bytes
     fin: bool
+    /// How to read the frames isn't known yet.
+    needs_info: bool = false
 }
 
 /// A unidirectional stream of the peer's.
@@ -177,6 +243,8 @@ priv struct Rx {
     typ: StreamTypeDecoder
     typed: bool = false
     dec: GroupStreamDecoder
+    /// In place of typ and dec on lite-07.
+    l7: Rx07
     sub: Option<u64> = .None
     group: Option<GroupId> = .None
     key: u64 = 0
@@ -214,6 +282,12 @@ priv struct Session {
     acts: Vec<Act> = []
     /// Streams reported writable, which may mean the peer stopped them.
     checks: Vec<u64> = []
+    ann: Ann07
+    /// The peer's SETUP, and whether its stream was seen.
+    setup: Option<Setup07> = .None
+    setup_seen: bool = false
+    /// What a lite-07 peer said of its tracks.
+    infos: Vec<KnownInfo07> = []
 }
 
 priv fn sess_bidi(s: Session, key: u64) -> Option<u64> {
@@ -283,7 +357,7 @@ priv fn sess_shared_recv(s: Session, track: TrackId) -> Option<u64> {
 priv fn sess_heard(s: Session) -> u64 {
     let total: u64 = 0
     for b in s.bidis { total += b.heard.len() }
-    total
+    total + s.ann.heard.len()
 }
 
 /// Ends the connection. It is over for good, whatever the peer still sends.
@@ -297,7 +371,7 @@ priv fn sess_refuse(mut s: Session, code: SessionCode) {
 /// Gives up a bidirectional stream, or its place in the queue.
 priv fn sess_drop_bidi(mut s: Session, i: u64, code: StreamCode) {
     if s.bidis[i].stream is .Some(stream) {
-        s.acts.push(.Abandon { stream, code })
+        s.acts.push(if sess_is_uni(s.bidis[i]) { .Reset { stream, code } } else { .Abandon { stream, code } })
         s.acts.push(.Forget(stream))
     }
     let removed = try s.bidis.remove(i)
@@ -353,10 +427,13 @@ priv fn sess_drop_serve(mut s: Session, mut o: Origin, vi: u64, ended: bool) -> 
 }
 
 priv fn sess_in_range(v: Serve, key: u64) -> bool {
+    if v.lite07 { return l7_wants(v.ranges, key) }
     key >= (v.opts.start ?? v.floor) && key <= (v.opts.end ?? std.u64.MAX)
 }
 
-priv fn sess_age_limit(v: Serve) -> Option<u64> {
+/// How long a group stays worth sending once a newer one turned up.
+priv fn sess_age_limit(v: Serve, key: u64) -> Option<u64> {
+    if v.lite07 { return l7_age_limit(v, key) }
     if v.opts.max_age_ms >= NO_AGE_LIMIT_MS { return .None }
     .Some(v.opts.max_age_ms.saturating_mul(1_000_000))
 }
@@ -385,17 +462,26 @@ priv fn sess_offer(mut v: Serve, group: GroupId, key: u64, now: u64) {
         for w in mut v.writers { w.item.superseded = .Some(w.item.superseded ?? now) }
         v.newest = .Some(key)
     }
+    v.quiet = .None
     v.queue.push(Item { group, key, superseded: if late { .Some(now) } else { .None } })
 }
 
 /// Drops what is no longer worth sending.
 priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
-    let limit = sess_age_limit(s.serves[vi])
-    s.serves[vi].queue.retain { item => !sess_stale(item, limit, o, now) }
+    let i: u64 = 0
+    while i < s.serves[vi].queue.len() {
+        let item = s.serves[vi].queue[i]
+        if sess_stale(item, sess_age_limit(s.serves[vi], item.key), o, now) {
+            let removed = try s.serves[vi].queue.remove(i)
+            assert removed.is_ok()
+        } else {
+            i += 1
+        }
+    }
     let wi: u64 = 0
     while wi < s.serves[vi].writers.len() {
         let item = s.serves[vi].writers[wi].item
-        if sess_stale(item, limit, o, now) {
+        if sess_stale(item, sess_age_limit(s.serves[vi], item.key), o, now) {
             sess_drop_writer(mut s, mut o, vi, wi, .Old)
         } else {
             wi += 1
@@ -434,7 +520,10 @@ priv fn sess_drop_finished(mut s: Session, i: u64, code: StreamCode) {
 }
 
 priv fn sess_evictions(mut s: Session, o: Origin) {
-    for v in mut s.serves { v.sent.retain { group => o.group(group).is_some() } }
+    for v in mut s.serves {
+        v.sent.retain { group => o.group(group).is_some() }
+        v.partial.retain { p => o.group(p.group).is_some() }
+    }
     for f in mut s.finished {
         if o.group(f.item.group).is_some() { continue }
         if f.evicted { continue }
@@ -466,11 +555,11 @@ priv fn sess_expire_finished(mut s: Session, now: u64) {
 }
 
 /// Only an options change can change the age limit on older streams.
-priv fn sess_update_finished(mut finished: Vec<Finished>, mut deadline: u64, bidi: u64, newest: Option<u64>, limit: Option<u64>, now: u64) {
+priv fn sess_update_finished(mut finished: Vec<Finished>, mut deadline: u64, v: Serve, now: u64) {
     for f in mut finished {
-        if f.bidi != bidi { continue }
-        f.limit = limit
-        if f.item.superseded.is_none() && newest is .Some(key) && key > f.item.key {
+        if f.bidi != v.bidi { continue }
+        f.limit = sess_age_limit(v, f.item.key)
+        if f.item.superseded.is_none() && v.newest is .Some(key) && key > f.item.key {
             f.item.superseded = .Some(now)
         }
         deadline = std.num.min(deadline, sess_finished_expiry(f))
@@ -506,12 +595,21 @@ priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64) {
         let .Some(vi) = donor else { continue }
         let oldest = 0u64
         for i in 1..most {
-            if s.serves[vi].writers[i].item.key < s.serves[vi].writers[oldest].item.key { oldest = i }
+            let (a, b) = (s.serves[vi].writers[oldest].item.key, s.serves[vi].writers[i].item.key)
+            if sess_outranks(sess_rank(s.serves[vi], a), sess_rank(s.serves[vi], b)) { oldest = i }
         }
         sess_drop_writer(mut s, mut o, vi, oldest, .Old)
         s.displaced = true
         return
     }
+}
+
+/// How many frames of a group a writer sends, as far as they are known.
+priv fn sess_frames(w: Writer, g: Group) -> u64 { std.num.min(g.frames.len(), w.stop ?? std.u64.MAX) }
+
+/// Whether no frame will follow those of sess_frames.
+priv fn sess_closed(w: Writer, g: Group) -> bool {
+    g.state is .Complete | .Incomplete || (w.stop is .Some(stop) && g.frames.len() >= stop)
 }
 
 /// Whether writing would get anywhere.
@@ -520,7 +618,7 @@ priv fn sess_can_write(w: Writer, o: Origin) -> bool {
     if w.head_at < w.head.len() { return true }
     let .Some(g) = o.group(w.item.group) else { return false }
     if g.state == .Aborted { return true }
-    if w.frame >= g.frames.len() { return g.state == .Complete }
+    if w.frame >= sess_frames(w, g) { return sess_closed(w, g) }
     let f = g.frames[w.frame]
     !w.sized || w.offset < f.received || w.offset == f.declared_size
 }
@@ -529,8 +627,9 @@ priv fn sess_can_write(w: Writer, o: Origin) -> bool {
 /// no room in the transport.
 priv fn sess_wrote_all(w: Writer, g: Group) -> bool {
     if w.head_at < w.head.len() || g.state == .Aborted { return false }
-    if w.frame >= g.frames.len() { return true }
-    w.sized && w.frame + 1 == g.frames.len() && w.offset == g.frames[w.frame].declared_size
+    let count = sess_frames(w, g)
+    if w.frame >= count { return true }
+    w.sized && w.frame + 1 == count && w.offset == g.frames[w.frame].declared_size
 }
 
 @derive(Copy)
@@ -541,8 +640,28 @@ priv struct Pick {
     index: u64
 }
 
+/// How urgent a group is among those of its subscription.
+@derive(Copy)
+priv struct Rank {
+    priority: i8
+    order: GroupOrder07 = .Descending
+    key: u64
+}
+
+priv fn sess_rank(v: Serve, key: u64) -> Rank {
+    if v.lite07 { return l7_rank(v, key) }
+    Rank { priority: v.opts.priority, key }
+}
+
+/// Groups that go newest first come before those that catch up from the oldest.
+priv fn sess_outranks(a: Rank, b: Rank) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.order != b.order { return a.order == .Descending }
+    if a.order == .Descending { a.key > b.key } else { a.key < b.key }
+}
+
 /// The next group to write: from the subscription with the highest priority,
-/// equals in turn, its newest.
+/// equals in turn, its most urgent.
 priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
     let best: Option<Pick> = .None
     let available = sess_writer_count(s) < cap
@@ -558,13 +677,13 @@ priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
 
 priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool) -> Option<Pick> {
     let best: Option<Pick> = .None
-    let top: u64 = 0
+    let top = Rank { priority: 0, key: 0 }
     for i in 0..s.serves[vi].writers.len() {
-        let key = s.serves[vi].writers[i].item.key
-        if best.is_some() && key <= top { continue }
+        let rank = sess_rank(s.serves[vi], s.serves[vi].writers[i].item.key)
+        if best.is_some() && !sess_outranks(rank, top) { continue }
         if sess_can_write(s.serves[vi].writers[i], o) {
             best = .Some(Pick { serve: vi, queued: false, index: i })
-            top = key
+            top = rank
         }
     }
     if !s.serves[vi].ok_sent || s.uni_blocked || s.going_away { return best }
@@ -575,10 +694,10 @@ priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool) -> Opti
         }
     }
     for i in 0..s.serves[vi].queue.len() {
-        let key = s.serves[vi].queue[i].key
-        if best.is_some() && key <= top { continue }
+        let rank = sess_rank(s.serves[vi], s.serves[vi].queue[i].key)
+        if best.is_some() && !sess_outranks(rank, top) { continue }
         best = .Some(Pick { serve: vi, queued: true, index: i })
-        top = key
+        top = rank
     }
     best
 }

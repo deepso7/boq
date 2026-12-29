@@ -119,6 +119,7 @@ pub fn Relay.local_address(r: Relay) -> std.sys.SocketAddr { r.link.local_addres
 pub fn Relay.waker(mut r: Relay) -> bquic.io.Waker fails { bquic.io.Error } { r.link.waker()? }
 pub fn Relay.conn_count(r: Relay) -> u64 { r.link.conn_count() }
 pub fn Relay.origin_bytes(r: Relay) -> u64 { r.node.origin().total_bytes() }
+pub fn Relay.peer_setup(r: Relay, conn: u64) -> Option<view boq.Setup07> { r.node.peer_setup(conn) }
 pub fn Relay.take_events(mut r: Relay) -> Vec<boq.NodeEvent> { r.node.take_events() }
 
 /// Runs one turn. False means that shutdown has left no more events.
@@ -178,13 +179,55 @@ pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
     link.close()
 }
 
+// Keep the request target identical to boq.l7_target, including percent expansion.
+priv fn setup_target(path: boq.Path) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('/')
+    for b in std.bytes.of_str(path.as_str()) {
+        let plain = match b {
+            b if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') => true,
+            '-' | '.' | '_' | '~' | '/' | '!' | '$' | '&' | '\'' | '(' | ')' => true,
+            '*' | '+' | ',' | ';' | '=' | ':' | '@' => true,
+            _ => false,
+        }
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "/" }
+}
+
+priv struct ClientSetup {
+    priv path: boq.Path
+    priv token: Option<str>
+}
+
+priv fn take_setup(mut config: MoqClientConfig) -> ClientSetup {
+    ClientSetup { path: std.mem.replace(mut config.path, boq.Path.empty()), token: std.mem.replace(mut config.token, .None) }
+}
+
+priv fn setup_fits(config: ClientSetup) -> bool {
+    if config.token is .Some(text) && text.len() > boq.MAX_MESSAGE_BYTES { return false }
+    let setup = boq.Setup07 { implementation: .Some("boq") }
+    if !config.path.as_str().is_empty() { setup.path = .Some(setup_target(config.path)) }
+    if config.token is .Some(text) && !text.is_empty() { setup.token = .Some(std.bytes.of_str(text)) }
+    let scratch = std.bytes.Bytes.new()
+    (try boq.encode_msg07(mut scratch, setup)).is_ok()
+}
+
 pub fn Client.connect(address: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
     settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
+    let setup = take_setup(mut config)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
-    start_client(ClientLink.connect(address, move config)?, move node, options.keepalive)
+    start_client(ClientLink.connect(address, move config)?, move node, options.keepalive, setup)?
 }
 
 pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig, options: ClientOptions) -> Client
@@ -192,8 +235,9 @@ pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: 
     let settings = options.node
     settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
+    let setup = take_setup(mut config)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
-    start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive)
+    start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive, setup)?
 }
 
 priv fn ping_interval(requested: std.time.Duration, idle: std.time.Duration) -> std.time.Duration {
@@ -201,7 +245,15 @@ priv fn ping_interval(requested: std.time.Duration, idle: std.time.Duration) -> 
     std.time.Duration { ns: std.num.min(requested.ns, idle.ns / 3) }
 }
 
-priv fn start_client(move link: ClientLink, move node: boq.Node, requested: std.time.Duration) -> Client needs { std.sys.Clock } {
+priv fn start_client(move link: ClientLink, move node: boq.Node, requested: std.time.Duration, setup: ClientSetup) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnectError } {
+    if link.version() == .Lite07 {
+        if !setup_fits(setup) {
+            link.close()
+            fail .Transport(.MessageTooLarge(.Some(boq.MAX_MESSAGE_BYTES)))
+        }
+        node.set_setup(0, setup.path, setup.token)
+    }
     let now = instant()
     let keepalive = ping_interval(requested, link.idle_timeout())
     node.on_connected(0, link.version(), now)
@@ -215,6 +267,7 @@ pub fn Client.is_closed(c: Client) -> bool { c.closed }
 pub fn Client.is_drained(c: Client) -> bool { c.node.is_drained() }
 pub fn Client.stats(c: Client) -> bquic.Stats { c.link.stats() }
 pub fn Client.stream_count(c: Client) -> u64 { c.link.stream_count() }
+pub fn Client.peer_setup(c: Client) -> Option<view boq.Setup07> { c.node.peer_setup(0) }
 pub fn Client.take_events(mut c: Client) -> Vec<boq.NodeEvent> {
     // No transport event resumes a group that waited for this.
     if c.node.has_held_group() { c.runnable = true }
@@ -334,6 +387,11 @@ pub fn Client.ensure_track(mut c: Client, broadcast: boq.BroadcastId, name: str)
     c.node.ensure_track(broadcast, name)?
 }
 
+pub fn Client.set_track_info(mut c: Client, track: boq.TrackId, info: boq.TrackInfo) fails { boq.OriginError } {
+    c.runnable = true
+    c.node.set_track_info(track, info)?
+}
+
 pub fn Client.begin_group(mut c: Client, track: boq.TrackId, key: u64) -> boq.GroupId needs { std.sys.Clock } fails { boq.OriginError } {
     c.runnable = true
     c.node.begin_group(track, key, instant())?
@@ -342,6 +400,11 @@ pub fn Client.begin_group(mut c: Client, track: boq.TrackId, key: u64) -> boq.Gr
 pub fn Client.publish_frame(mut c: Client, group: boq.GroupId, payload: [u8]) -> u64 fails { boq.OriginError } {
     c.runnable = true
     c.node.publish_frame(group, payload)?
+}
+
+pub fn Client.publish_frame_at(mut c: Client, group: boq.GroupId, payload: [u8], timestamp: u64) -> u64 fails { boq.OriginError } {
+    c.runnable = true
+    c.node.publish_frame_at(group, payload, timestamp)?
 }
 
 pub fn Client.finish_group(mut c: Client, group: boq.GroupId) fails { boq.OriginError } {

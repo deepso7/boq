@@ -1,0 +1,340 @@
+namespace boq
+
+// The step contract is the one in decoder.blood: pass the unread part of one
+// transport read plus whether FIN followed it, and call again with the same cursor
+// until the step asks for more. A failure is final and repeats.
+
+/// Accumulates one leading-ones varint. Every byte sequence is a valid prefix.
+@derive(Copy)
+priv struct D07Varint {
+    value: u64 = 0
+    /// Bytes still to come; meaningful once started.
+    missing: u64 = 0
+    started: bool = false
+}
+
+priv fn d07_varint(mut p: D07Varint, mut input: Cursor) -> Option<u64> {
+    while (try decode_u8(mut input)).ok() is .Some(byte) {
+        if p.started {
+            p.value = (p.value << 8) | byte.to_u64()
+            p.missing -= 1
+        } else {
+            let size = v07_size(byte)
+            p = D07Varint { value: v07_head(byte, size), missing: size - 1, started: true }
+        }
+        if p.missing == 0 {
+            let value = p.value
+            p = D07Varint {}
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// Reads the varint that opens every lite-07 stream. Pass the result to
+/// BidiType07.from_u64 or UniType07.from_u64, and the rest of the input to the
+/// stream's own decoder.
+@derive(Copy)
+pub struct StreamTypeDecoder07 {
+    priv partial: D07Varint
+    priv value: Option<u64>
+}
+
+pub fn StreamTypeDecoder07.new() -> StreamTypeDecoder07 {
+    StreamTypeDecoder07 { partial: D07Varint {}, value: .None }
+}
+
+/// None asks for more input. Once decoded, the type repeats without reading.
+/// Fails Truncated when FIN arrives first.
+pub fn StreamTypeDecoder07.step(
+    mut d: StreamTypeDecoder07,
+    mut input: Cursor,
+    fin: bool,
+) -> Option<u64> fails { CodecError } {
+    if d.value is .None {
+        d.value = d07_varint(mut d.partial, mut input)
+        if fin && d.value is .None { fail .Truncated }
+    }
+    d.value
+}
+
+/// Splits a lite-07 control stream into message bodies, buffering at most one.
+pub struct MsgDecoder07 {
+    priv typed: bool
+    priv max: u64
+    priv partial: D07Varint
+    priv state: MsgState
+    priv body: std.bytes.Bytes
+}
+
+/// Decode length-prefixed messages. A limit over MAX_MESSAGE_BYTES is lowered to it.
+pub fn MsgDecoder07.new(max_control_bytes: u64) -> MsgDecoder07 {
+    d07_new_msg(false, max_control_bytes)
+}
+
+/// Decode messages that carry a type varint before the length: Announce07,
+/// SubscribeReply07, AuthReply07 and TracksEvent07.
+pub fn MsgDecoder07.new_typed(max_control_bytes: u64) -> MsgDecoder07 {
+    d07_new_msg(true, max_control_bytes)
+}
+
+priv fn d07_new_msg(typed: bool, max: u64) -> MsgDecoder07 {
+    MsgDecoder07 {
+        typed,
+        max: std.num.min(max, MAX_MESSAGE_BYTES),
+        partial: D07Varint {},
+        state: first_state(typed),
+        body: std.bytes.Bytes.new(),
+    }
+}
+
+/// The body of the message the last step reported Ready. Pass it to decode_payload07,
+/// or with the kind to the typed message's decode_payload.
+pub fn MsgDecoder07.payload(d: MsgDecoder07) -> [u8] from { d } { d.body.view_of() }
+
+pub fn MsgDecoder07.step(
+    mut d: MsgDecoder07,
+    mut input: Cursor,
+    fin: bool,
+) -> MsgEvent fails { CodecError } {
+    d07_advance_msg(mut d, mut input, fin) catch {
+        error => {
+            d.state = .Failed { error }
+            fail error
+        },
+    }
+}
+
+priv fn d07_advance_msg(
+    mut d: MsgDecoder07,
+    mut input: Cursor,
+    fin: bool,
+) -> MsgEvent fails { CodecError } {
+    if d.state is .Ready {
+        d.body.clear()
+        d.state = first_state(d.typed)
+    }
+    loop {
+        match d.state {
+            .Kind => {
+                let .Some(kind) = d07_varint(mut d.partial, mut input) else { break }
+                d.state = .Size { kind: .Some(kind) }
+            },
+            .Size { kind } => {
+                let .Some(size) = d07_varint(mut d.partial, mut input) else { break }
+                if size > d.max { fail .TooLarge }
+                d.state = .Body { kind, size }
+            },
+            .Body { kind, size } => {
+                // Grow with the bytes that arrive, not the size the peer claims.
+                let n = std.num.min(size - d.body.len(), input.remaining())
+                d.body.push_bytes(input.take(n)?)
+                if d.body.len() < size { break }
+                d.state = .Ready
+                return .Ready { kind }
+            },
+            .Ready => break,
+            .Failed { error } => fail error,
+        }
+    }
+    if !fin { return .NeedMore }
+    let between = match d.state {
+        .Kind => true,
+        .Size { kind } => kind is .None,
+        _ => false,
+    }
+    if d.partial.started || !between { fail .Truncated }
+    .End
+}
+
+/// What a group's frames carry, which its own stream does not say.
+@derive(Copy, Eq, Show)
+pub struct Framing07 {
+    /// The track has a timescale (TrackInfo07.timescale).
+    pub timed: bool
+    /// The track is compressed (TrackInfo07.compression).
+    pub compressed: bool
+    /// The subscription asked for headers alone (Subscribe07.meta).
+    pub meta: bool
+}
+
+@derive(Copy)
+pub enum GroupEvent07 {
+    NeedMore
+    /// Look up the subscription, then call start_frames. The header repeats until then.
+    Header { header: GroupHeader07 }
+    /// timestamp is None on a track without a timescale, whose frames take the group's
+    /// key. inflated is the size once decompressed, on a compressed track. On a metadata
+    /// subscription size is the plain size, and FrameEnd follows at once.
+    FrameStart { size: u64, timestamp: Option<u64>, inflated: Option<u64> }
+    /// The next payload bytes, borrowed from the input. Never empty.
+    Chunk { data: [u8] }
+    FrameEnd
+    /// FIN arrived. end is where the group's content stops standing if GROUP_END came
+    /// first, and None if the group closed incomplete.
+    Complete { end: Option<u64> }
+}
+
+@derive(Copy)
+priv enum D07GroupState {
+    Header
+    Framing { header: GroupHeader07 }
+    /// The payload size plus one, or 0 for GROUP_END.
+    Length
+    Delta { size: u64 }
+    Inflated { size: u64, timestamp: Option<u64> }
+    Payload { left: u64 }
+    EndDelta
+    /// GROUP_END was read, so only FIN may follow.
+    Ended { end: u64 }
+    Complete { end: Option<u64> }
+    Failed { error: CodecError }
+}
+
+/// Three varints, so a longer group header is malformed.
+priv const MAX_GROUP_HEADER07_BYTES: u64 = 27
+
+/// Reads a lite-07 group stream after its type varint. Payloads are never buffered.
+pub struct GroupDecoder07 {
+    priv max_frame_bytes: u64
+    priv header: MsgDecoder07
+    priv partial: D07Varint
+    priv framing: Framing07
+    priv clock: GroupClock07
+    /// GROUP_END may come next: the group's frame 0 was sent, here or before this stream.
+    priv can_end: bool
+    priv state: D07GroupState
+}
+
+/// max_frame_bytes limits a payload both as sent and as inflated.
+pub fn GroupDecoder07.new(max_frame_bytes: u64) -> GroupDecoder07 {
+    GroupDecoder07 {
+        max_frame_bytes,
+        header: MsgDecoder07.new(MAX_GROUP_HEADER07_BYTES),
+        partial: D07Varint {},
+        framing: Framing07 { timed: false, compressed: false, meta: false },
+        clock: GroupClock07.new(0, 0),
+        can_end: false,
+        state: .Header,
+    }
+}
+
+/// Say how to read the frames, once step has returned Header. Ignored at any other time.
+pub fn GroupDecoder07.start_frames(mut d: GroupDecoder07, framing: Framing07) {
+    if d.state is .Framing { header } {
+        d.framing = framing
+        d.clock = GroupClock07.new(header.group_key, header.frame_start)
+        d.can_end = header.frame_start != 0
+        d.state = .Length
+    }
+}
+
+pub fn GroupDecoder07.step(
+    mut d: GroupDecoder07,
+    mut input: Cursor,
+    fin: bool,
+) -> GroupEvent07 from { input } fails { CodecError } {
+    d07_advance_group(mut d, mut input, fin) catch {
+        error => {
+            d.state = .Failed { error }
+            fail error
+        },
+    }
+}
+
+/// The next varint of a header already begun, or None for more input.
+priv fn d07_field(mut d: GroupDecoder07, mut input: Cursor, fin: bool) -> Option<u64> fails { CodecError } {
+    let value = d07_varint(mut d.partial, mut input)
+    if fin && value is .None { fail .Truncated }
+    value
+}
+
+priv fn d07_check_size(d: GroupDecoder07, size: u64) fails { CodecError } {
+    // A metadata frame's size names bytes that never arrive.
+    if !d.framing.meta && size > d.max_frame_bytes { fail .TooLarge }
+}
+
+priv fn d07_advance_group(
+    mut d: GroupDecoder07,
+    mut input: Cursor,
+    fin: bool,
+) -> GroupEvent07 from { input } fails { CodecError } {
+    loop {
+        match d.state {
+            .Header => match d.header.step(mut input, fin)? {
+                .NeedMore => return .NeedMore,
+                .End => fail .Truncated,
+                .Ready { .. } => {
+                    let header = decode_payload07<GroupHeader07>(d.header.payload())?
+                    d.state = .Framing { header }
+                },
+            },
+            .Framing { header } => return .Header { header },
+            .Length => {
+                let .Some(length) = d07_varint(mut d.partial, mut input) else {
+                    if !fin { return .NeedMore }
+                    if d.partial.started { fail .Truncated }
+                    d.state = .Complete { end: .None }
+                    continue
+                }
+                if length == 0 {
+                    // A group starts at its first frame, so it cannot end before one.
+                    if !d.can_end { fail .InvalidRange }
+                    d.state = .EndDelta
+                    continue
+                }
+                d07_check_size(d, length - 1)?
+                d.can_end = true
+                d.state = .Delta { size: length - 1 }
+            },
+            .Delta { size } => {
+                let timestamp: Option<u64> = .None
+                if d.framing.timed {
+                    let delta: u64 = 0
+                    if d.clock.has_delta() {
+                        let .Some(raw) = d07_field(mut d, mut input, fin)? else {
+                            return .NeedMore
+                        }
+                        delta = raw
+                    }
+                    timestamp = .Some(d.clock.decode_delta(delta)?)
+                }
+                d.state = .Inflated { size, timestamp }
+            },
+            .Inflated { size, timestamp } => {
+                let inflated: Option<u64> = .None
+                if d.framing.compressed && !d.framing.meta {
+                    inflated = d07_field(mut d, mut input, fin)?
+                    let .Some(plain) = inflated else { return .NeedMore }
+                    d07_check_size(d, plain)?
+                }
+                d.state = .Payload { left: if d.framing.meta { 0 } else { size } }
+                return .FrameStart { size, timestamp, inflated }
+            },
+            .Payload { left } => {
+                if left == 0 {
+                    d.state = .Length
+                    return .FrameEnd
+                }
+                let n = std.num.min(left, input.remaining())
+                if n == 0 {
+                    if fin { fail .Truncated }
+                    return .NeedMore
+                }
+                d.state = .Payload { left: left - n }
+                return .Chunk { data: input.take(n)? }
+            },
+            .EndDelta => {
+                let .Some(delta) = d07_field(mut d, mut input, fin)? else { return .NeedMore }
+                d.state = .Ended { end: d.clock.decode_end(delta)? }
+            },
+            .Ended { end } => {
+                if !input.is_empty() { fail .TrailingBytes }
+                if !fin { return .NeedMore }
+                d.state = .Complete { end: .Some(end) }
+            },
+            .Complete { end } => return .Complete { end },
+            .Failed { error } => fail error,
+        }
+    }
+}

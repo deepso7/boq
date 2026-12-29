@@ -1,4 +1,4 @@
-/// `boq`: a relay, a publisher and a subscriber for moq-lite-04 over QUIC.
+/// `boq`: a relay, a publisher and a subscriber for MoQ Lite over QUIC.
 namespace boq_cli
 
 /// Serves until SIGINT or SIGTERM.
@@ -7,7 +7,8 @@ priv fn relay(args: RelayArgs)
     let at = std.sys.SocketAddr.parse(args.listen) catch { _ => fail Failure { why: "--listen takes ip:port, not '${args.listen}'" } }
     let identity = boq.io.load_server_identity(args.cert, args.key) catch { e => fail Failure { why: "certificate: $e" } }
     let options = boq.io.RelayOptions { hop_id: args.hop_id ?? 0 }
-    let r = boq.io.Relay.listen(at, boq.io.MoqServerConfig.new(move identity), options) catch { e => fail Failure { why: "listen on ${args.listen}: $e" } }
+    let config = boq.io.MoqServerConfig.new(move identity).with_protocol(args.version ?? boq.io.DEFAULT_PROTOCOL_PREF)
+    let r = boq.io.Relay.listen(at, move config, options) catch { e => fail Failure { why: "listen on ${args.listen}: $e" } }
     defer r.close()
     let signals = watch_signals()?
     defer unwatch_signals(move signals)
