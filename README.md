@@ -10,11 +10,11 @@ subscribe.
 
 ## Setup
 
-You need Blood 0.0.26, Clang 16 or later, and Git. QUIC comes from [bquic](https://github.com/deepso7/bquic), which the
-bootstrap script fetches at a pinned commit and patches for Blood 0.0.26, into `.deps/`:
+You need Blood 0.0.26, Clang 16 or later, and Git. Blood fetches both QUIC packages directly from
+[deepso7/bquic v0.2.1](https://github.com/deepso7/bquic/releases/tag/v0.2.1) using the commit pinned in `package.lock`.
 
 ```sh
-./scripts/bootstrap.sh
+blood pkg fetch
 blood check
 blood lint
 blood test
@@ -105,9 +105,3 @@ that `boq relay` stops cleanly on SIGTERM.
 
 Binaries and certificates are kept in `/tmp/boq-interop` (`BOQ_INTEROP_DIR`). The first run builds upstream with Cargo,
 from `.repos/moq`, `MOQ_REPO` or a fresh clone. `KEEP_LOGS=1` keeps the logs of a run that passes.
-
-## The bquic patch
-
-Blood 0.0.26 needs a small change to two files of bquic v0.2.0. Until that is upstream, the bootstrap script applies it.
-[patches/README.md](patches/README.md) says how to submit it to bquic, and how to then depend on bquic directly and
-drop `.deps/` and the script.

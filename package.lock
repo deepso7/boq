@@ -1,6 +1,29 @@
 Lock {
   deps: [
     LockedDep {
+      name: "bquic"
+      url: "https://github.com/deepso7/bquic"
+      version: "0.1.0"
+      ref: "refs/tags/v0.2.1"
+      commit: "eba929661946700420ec8ab12336a774aee95dc5"
+      hash: "blake3:64124fad72d3fddd83d39b85e6029d90330e1d3d9476e616c71b16ab02afe9c6"
+      path: "pkg/bquic"
+      deps: ["tls"]
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "bquic.io"
+      url: "https://github.com/deepso7/bquic"
+      version: "0.1.0"
+      ref: "refs/tags/v0.2.1"
+      commit: "eba929661946700420ec8ab12336a774aee95dc5"
+      hash: "blake3:f72ad82898ca8a4f0b0ccd206db3a626752f80f1110015539c5d9d29aed4e907"
+      path: "pkg/bquic/io"
+      deps: ["bquic", "tls"]
+      caps: [.Clock, .Fs, .Net, .Random]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -9,16 +32,6 @@ Lock {
       hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
       path: "pkg/tls"
       caps: [.Fs]
-    }
-    LockedDep {
-      name: "verify"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:d25cf4bb535f147a3b9029e4cf117ea87a2aa94edfaf9d0b1d82c877823243f1"
-      path: "pkg/verify"
-      test_only: true
     }
   ]
 }

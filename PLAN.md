@@ -22,7 +22,7 @@ implementations are unaudited.
 
 ## Delivery and acceptance
 
-1. Bootstrap the pinned bquic libraries, lock dependencies, and test core
+1. Pin the bquic libraries, lock dependencies, and test core
    interfaces and path semantics. The I/O module and CLI start as stubs.
 2. Implement incremental Lite04 codecs and session transitions. Test split
    varints, truncated messages, backpressure, reset, stop and FIN with an
@@ -32,6 +32,7 @@ implementations are unaudited.
    group and frame delivery, cancellation and shutdown over loopback.
    Verify interoperability in both directions against moq-dev/moq.
 
-Run `./scripts/bootstrap.sh` before Blood commands on a clean checkout.
+On a clean checkout, run `blood pkg fetch` to fetch both QUIC packages
+directly from the `v0.2.1` Git tag of `deepso7/bquic`.
 Verify with `blood pkg lock`, `blood check`, `blood lint`, `blood test` and
 `blood build apps/boq -o /tmp/boq-smoke`.
