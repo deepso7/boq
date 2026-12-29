@@ -1,12 +1,12 @@
 # boq
 
 `boq` is [MoQ](https://moq.dev) in pure [Blood](https://github.com/anomalyco/blood): a relay, a client library and a
-command line tool for publishing and subscribing to live tracks over QUIC. It speaks `moq-lite-04` and is tested
-against [moq-dev/moq](https://github.com/moq-dev/moq).
+command line tool for publishing and subscribing to live tracks over raw QUIC. It prefers `moq-lite-07` by default and
+automatically falls back to `moq-lite-04`. The relay bridges 07 ↔ 04 without copying frame payloads. Both versions
+are tested against [moq-dev/moq](https://github.com/moq-dev/moq).
 
 It's experimental, and the TLS and QUIC underneath are unaudited. Don't use it in production.
-There is no WebTransport, no other MoQ version, and no authorization: anyone who can reach a relay can publish and
-subscribe.
+WebTransport and relay authorization are unsupported. Anyone who can reach a `boq` relay can publish and subscribe.
 
 ## Setup
 
@@ -21,7 +21,7 @@ blood test
 blood build apps/boq -o ./boq
 ```
 
-`blood test` runs 174 tests in both debug and release builds, some of them over real QUIC on localhost. `blood lint` has no findings.
+`blood test` runs the unit, simulation and real-QUIC loopback tests in debug and release builds.
 
 ## Quickstart
 
@@ -51,6 +51,11 @@ boq subscribe <addr> <broadcast> <track> [--ca <pem>] [--sni <name>] [--count <n
 boq announced <addr> [prefix]            [--ca <pem>] [--sni <name>] [--count <n>]
 ```
 
+- All commands accept `--version auto|lite-07|lite-04`. The default, `auto`, negotiates 07 or 04 via ALPN on
+  each connection. Choose a single version to require it.
+- `publish`, `subscribe` and `announced` accept `--path <path>` and `--token <token>` for Lite-07 session setup.
+  The session path (for example, `room/a`) is separate from the broadcast name. The token is for relays that
+  support authentication. Use `--version lite-07` when you need these fields.
 - `<addr>` is `ip:port`, `[ipv6]:port` or `host:port`, with a port from 1 to 65535. The relay's certificate must be for `--sni`, which defaults to the host, or to
   `localhost` for an IP address. `--ca` replaces the system's trusted certificates.
 - `relay` prints `listening <addr>` to stderr once it serves. Port 0 picks a free port.
@@ -92,22 +97,27 @@ at the latest group. When one falls behind, the oldest groups are dropped, so th
 `./scripts/interop.sh` runs upstream's `moq-relay` and `clock` example against `boq` over QUIC on localhost. It passes
 with moq-dev/moq at `e19ea321f7d3f9d7fd9e0c72922f04c0d3fbc1a3`:
 
-| | Publisher | Relay | Subscriber | Result |
+| Cell | Publisher | Relay | Reader | Verified versions (publisher → reader) |
 |---|---|---|---|---|
-| 1 | upstream | upstream | `boq subscribe` | pass |
-| 2 | `boq publish` | upstream | upstream | pass |
-| 3 | upstream | `boq relay` | upstream | pass |
-| 4 | `boq publish` | `boq relay` | `boq subscribe` | pass |
-| 5a | upstream | upstream | `boq announced` | pass |
-| 5b | upstream | `boq relay` | `boq announced` | pass |
+| 1 | upstream | upstream | `boq subscribe` | 07 → 07, 04 → 04 |
+| 2 | `boq publish` | upstream | upstream | 07 → 07, 04 → 04 |
+| 3 | upstream | `boq relay` | upstream | 07 → 07, 04 → 04 |
+| 4 | `boq publish` | `boq relay` | `boq subscribe` | 07 → 07, 04 → 04 |
+| 5a | upstream | upstream | `boq announced` | 07 → 07, 04 → 04 |
+| 5b | upstream | `boq relay` | `boq announced` | 07 → 07, 04 → 04 |
+| 6 | upstream | `boq relay` | `boq subscribe` | 07 → 04 |
+| 7 | `boq publish` | `boq relay` | upstream | 04 → 07 |
 
-Each cell has a broadcast of its own, and its ticks must be in order and from the time of the run. The script also checks
-that `boq relay` stops cleanly on SIGTERM.
+The script pins each client's version and runs `boq relay --version auto`. Each of the 14 cells has a distinct
+broadcast. Clock ticks must increase and fall within the run. Announcement checks require the exact broadcast
+name. The script also checks that `boq relay` stops cleanly on SIGTERM.
 
 Binaries and certificates are kept in `/tmp/boq-interop` (`BOQ_INTEROP_DIR`). The first run builds upstream with Cargo,
 from `.repos/moq`, `MOQ_REPO` or a fresh clone. `KEEP_LOGS=1` keeps the logs of a run that passes.
 
 ## Benchmarks (`boq` vs `moq-relay`)
+
+All results below were measured on `mito` with `boq` at `b991221` over `moq-lite-04`. Lite-07 has yet to be benchmarked.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks-mito-dark.png">
@@ -204,5 +214,5 @@ reported `evicted` groups. Across all six rounds, `moq-relay` (R→R→R) comple
 B→B→B completed **6/6 runs** with **100% delivery** at **415 MB/s**.
 
 **Reproducing.** Build the [Blood benchmark clients](bench/boq_bench) with `blood build --release bench/boq_bench`.
-Start the relay, then run `subscribe` once per subscriber before starting `publish` with the workload above.
+Start the relay, then run `subscribe` once per subscriber before starting `publish` with the workload above. Use `b991221` to reproduce these Lite-04 results.
 The R paths also require the Rust benchmark clients.
