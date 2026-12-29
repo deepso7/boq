@@ -505,3 +505,33 @@ test "origin announce_with_meta and announcements_filtered handle route meta and
     assert internal_all.len() == 2 && internal_all.contains(internal_room) && internal_all.contains(internal_hid)
     assert o.announcements_filtered(internal, .Some(20), true) == [internal_room]
 }
+
+test "origin refuses a timescale that no peer could be told" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    o.set_track_info(t, TrackInfo { timescale: MAX_VARINT })?
+    for scale in [MAX_VARINT + 1, std.u64.MAX] {
+        assert (try o.set_track_info(t, TrackInfo { timescale: scale })) == .Err(.InvalidCount)
+    }
+    let .Some(track) = o.track(t) else { fail NotFound {} }
+    assert track.info.timescale == MAX_VARINT
+}
+
+test "origin continues an incomplete group, but no other that ended" {
+    let o = Origin.new(OriginLimits {}, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 1, origin_time(0))?
+    let _ = o.begin_frame(g, 2)?
+    assert (try origin_close_group(mut o, g)) == .Err(.IncompleteFrame)
+    o.append_frame_bytes(g, "ab")?
+    origin_close_group(mut o, g)?
+    assert o.group(g) is .Some(x) && x.state == .Incomplete
+    assert (try o.begin_frame(g, 1)) == .Err(.ClosedGroup)
+    origin_reopen_group(mut o, g)
+    let _ = o.begin_frame(g, 1)?
+    o.append_frame_bytes(g, "c")?
+    o.finish_group(g)?
+    origin_reopen_group(mut o, g)
+    assert o.group(g) is .Some(x) && x.state == .Complete && x.frames.len() == 2
+    assert_accounting(o)
+}
