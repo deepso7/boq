@@ -1,0 +1,229 @@
+namespace boq
+
+// moq-lite-07 primitives. Failures reuse CodecError: a byte outside its defined
+// values is InvalidStatus, and any other value a field cannot hold is InvalidRange.
+
+/// Longest leading-ones varint.
+pub const MAX_VARINT07_BYTES: u64 = 9
+
+/// Bytes encode_varint07 writes for value. The 7-byte form is never written: moq-net
+/// skips it for the 8-byte one, though both decode.
+pub fn varint07_len(value: u64) -> u64 {
+    if value < 0x80 {
+        1
+    } else if value < 0x4000 {
+        2
+    } else if value < 0x20_0000 {
+        3
+    } else if value < 0x1000_0000 {
+        4
+    } else if value < 0x8_0000_0000 {
+        5
+    } else if value < 0x400_0000_0000 {
+        6
+    } else if value < 0x100_0000_0000_0000 {
+        8
+    } else {
+        9
+    }
+}
+
+/// Append value as a leading-ones varint: the one bits that open the first byte count
+/// the bytes after it. Every u64 fits.
+pub fn encode_varint07(mut out: std.bytes.Bytes, value: u64) {
+    match varint07_len(value) {
+        1 => out.push_byte(value.to_u8()),
+        2 => out.push_u16_be((value | 0x8000).to_u16()),
+        3 => out.push_u24_be((value | 0xc0_0000).to_u32()),
+        4 => out.push_u32_be((value | 0xe000_0000).to_u32()),
+        5 => {
+            out.push_byte((value >> 32 | 0xf0).to_u8())
+            out.push_u32_be((value & 0xffff_ffff).to_u32())
+        },
+        6 => {
+            out.push_u16_be((value >> 32 | 0xf800).to_u16())
+            out.push_u32_be((value & 0xffff_ffff).to_u32())
+        },
+        8 => out.push_u64_be(value | 0xfe00_0000_0000_0000),
+        _ => {
+            out.push_byte(0xff)
+            out.push_u64_be(value)
+        },
+    }
+}
+
+/// Read a leading-ones varint. Longer encodings than necessary are valid, so the only
+/// failure is Incomplete.
+pub fn decode_varint07(mut c: Cursor) -> u64 fails { CodecError } {
+    if c.is_empty() { fail .Incomplete }
+    let first = c.data[c.at]
+    let size = v07_size(first)
+    if size > c.remaining() { fail .Incomplete }
+    let value = v07_head(first, size)
+    for i in 1..size { value = (value << 8) | c.data[c.at + i].to_u64() }
+    c.at += size
+    value
+}
+
+/// Total encoded bytes of the varint starting with first.
+priv fn v07_size(first: u8) -> u64 {
+    if first < 0x80 {
+        1
+    } else if first < 0xc0 {
+        2
+    } else if first < 0xe0 {
+        3
+    } else if first < 0xf0 {
+        4
+    } else if first < 0xf8 {
+        5
+    } else if first < 0xfc {
+        6
+    } else if first < 0xfe {
+        7
+    } else if first < 0xff {
+        8
+    } else {
+        9
+    }
+}
+
+/// The value bits in the first byte of a varint of size bytes.
+priv fn v07_head(first: u8, size: u64) -> u64 { first.to_u64() & (0x7fu64 >> (size - 1)) }
+
+/// Map small magnitudes of either sign to small values: 0, -1, 1, -2 become 0, 1, 2, 3.
+pub fn zigzag07(value: i64) -> u64 {
+    if value >= 0 { value.to_u64() * 2 } else { (-(value + 1)).to_u64() * 2 + 1 }
+}
+
+pub fn unzigzag07(raw: u64) -> i64 {
+    let half = (raw >> 1).to_i64()
+    if raw & 1 == 0 { half } else { -half - 1 }
+}
+
+/// Append a zigzag varint. Lite-07 frames do not use one: their timestamp deltas are
+/// unsigned (see GroupClock07).
+pub fn encode_zigzag07(mut out: std.bytes.Bytes, value: i64) {
+    encode_varint07(mut out, zigzag07(value))
+}
+
+pub fn decode_zigzag07(mut c: Cursor) -> i64 fails { CodecError } {
+    unzigzag07(decode_varint07(mut c)?)
+}
+
+/// None is 0 and Some(v) is v + 1, so Some(u64.MAX) fails TooLarge.
+pub fn encode_opt07(mut out: std.bytes.Bytes, value: Option<u64>) fails { CodecError } {
+    match value {
+        .None => encode_varint07(mut out, 0),
+        .Some(v) => {
+            if v == std.u64.MAX { fail .TooLarge }
+            encode_varint07(mut out, v + 1)
+        },
+    }
+}
+
+pub fn decode_opt07(mut c: Cursor) -> Option<u64> fails { CodecError } {
+    let raw = decode_varint07(mut c)?
+    if raw == 0 { .None } else { .Some(raw - 1) }
+}
+
+pub fn encode_bool07(mut out: std.bytes.Bytes, value: bool) {
+    out.push_byte(if value { 1 } else { 0 })
+}
+
+/// Read a byte that must be 0 or 1.
+pub fn decode_bool07(mut c: Cursor) -> bool fails { CodecError } {
+    let status = decode_u8(mut c)?
+    if status > 1 {
+        c.at -= 1
+        fail .InvalidStatus { status }
+    }
+    status == 1
+}
+
+pub fn encode_bytes07(
+    mut out: std.bytes.Bytes,
+    data: [u8],
+    max_len: u64,
+) fails { CodecError } {
+    if data.len() > max_len { fail .TooLarge }
+    encode_varint07(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// Borrow a length-prefixed byte string. A length past max_len fails TooLarge as soon
+/// as the prefix is readable. A failure leaves c in place.
+pub fn decode_bytes07(mut c: Cursor, max_len: u64) -> [u8] from { c } fails { CodecError } {
+    let probe = c
+    let size = decode_varint07(mut probe)?
+    if size > max_len { fail .TooLarge }
+    if size > probe.remaining() { fail .Incomplete }
+    c.at = probe.at
+    c.take(size)?
+}
+
+pub fn encode_str07(mut out: std.bytes.Bytes, text: str, max_len: u64) fails { CodecError } {
+    if text.len() > max_len { fail .TooLarge }
+    encode_varint07(mut out, text.len())
+    out.push_str(text)
+}
+
+/// Read a length-prefixed UTF-8 string, checking max_len before allocating.
+pub fn decode_str07(mut c: Cursor, max_len: u64) -> str fails { CodecError } {
+    let start = c.at
+    let data = decode_bytes07(mut c, max_len)?
+    let text = try std.text.from_utf8_slice(data)
+    match move text {
+        .Ok(value) => value,
+        .Err(_) => {
+            c.at = start
+            fail .InvalidUtf8
+        },
+    }
+}
+
+pub fn encode_path07(mut out: std.bytes.Bytes, path: Path) fails { CodecError } {
+    encode_str07(mut out, path.as_str(), MAX_PATH_BYTES)?
+}
+
+pub fn decode_path07(mut c: Cursor) -> Path fails { CodecError } {
+    let start = c.at
+    let data = decode_bytes07(mut c, MAX_PATH_BYTES)?
+    let path = try Path.from_bytes(data)
+    match move path {
+        .Ok(value) => value,
+        .Err(error) => {
+            c.at = start
+            fail .InvalidPath { error }
+        },
+    }
+}
+
+/// The fields of a lite-07 message that travels behind a varint body length.
+pub trait Message07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError }
+    /// Must refuse bytes after the last field. Takes the body for the reason
+    /// Message.decode_body does.
+    fn decode_body07(body: [u8]) -> Self fails { CodecError }
+}
+
+/// Append a length-prefixed message. A failure leaves out unchanged.
+pub fn encode_msg07<M: Message07>(mut out: std.bytes.Bytes, message: M) fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    message.encode_body07(mut body)?
+    encode_bytes07(mut out, body, MAX_MESSAGE_BYTES)?
+}
+
+/// Read a length-prefixed message. Incomplete means the message has not fully arrived;
+/// every other failure is final. A failure leaves c in place.
+pub fn decode_msg07<M: Message07>(mut c: Cursor) -> M fails { CodecError } {
+    let probe = c
+    let message = decode_payload07<M>(decode_bytes07(mut probe, MAX_MESSAGE_BYTES)?)?
+    c.at = probe.at
+    message
+}
+
+/// Read a message from its complete body, such as MsgDecoder07.payload.
+pub fn decode_payload07<M: Message07>(body: [u8]) -> M fails { CodecError } {
+    M.decode_body07(body) catch { e => fail complete(e) }
+}

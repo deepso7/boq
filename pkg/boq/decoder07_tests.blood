@@ -1,0 +1,328 @@
+namespace boq
+
+priv const TIMED07: Framing07 = Framing07 { timed: true, compressed: false, meta: false }
+priv const UNTIMED07: Framing07 = Framing07 { timed: false, compressed: false, meta: false }
+
+/// Splits data after every cut and feeds each piece until the decoder wants more, with
+/// FIN on the last. The trace joins payload chunks, so it must not depend on the cuts.
+priv fn d07_trace_group(data: [u8], cuts: [u64], framing: Framing07, max_frame: u64) -> str {
+    let d = GroupDecoder07.new(max_frame)
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..cuts.len() + 1 {
+        let last = i == cuts.len()
+        let to = if last { data.len() } else { cuts[i] }
+        let input = Cursor.new(data[from..to])
+        from = to
+        loop {
+            match try d.step(mut input, last) {
+                .Ok(event) => match event {
+                    .NeedMore => {
+                        assert input.is_empty() && !last
+                        break
+                    },
+                    .Header { header } => {
+                        // It repeats, reading nothing, until the framing is known.
+                        let left = input.remaining()
+                        assert (try d.step(mut input, last)).is_ok()
+                        assert input.remaining() == left
+                        d.start_frames(framing)
+                        out.push_str("H${header.subscribe_id},${header.group_key},${header.frame_start} ")
+                    },
+                    .FrameStart { size, timestamp, inflated } => {
+                        out.push_str("[$size")
+                        if timestamp is .Some(t) { out.push_str("@$t") }
+                        if inflated is .Some(n) { out.push_str("/$n") }
+                        out.push_str(":")
+                    },
+                    .Chunk { data: chunk } => {
+                        assert !chunk.is_empty()
+                        for b in chunk { out.push_hex(b.to_u64(), 2, .Lower) }
+                    },
+                    .FrameEnd => out.push_str("] "),
+                    .Complete { end } => {
+                        // The end repeats.
+                        assert (try d.step(mut input, last)).is_ok()
+                        out.push_str(match end {
+                            .Some(at) => "end $at",
+                            .None => "closed",
+                        })
+                        break
+                    },
+                },
+                .Err(e) => {
+                    // A failure repeats.
+                    assert (try d.step(mut input, last)).err() == .Some(e)
+                    out.push_str("$e")
+                    return out.to_str() ?? "bad trace"
+                },
+            }
+        }
+    }
+    out.to_str() ?? "bad trace"
+}
+
+priv fn d07_trace_msgs(data: [u8], cuts: [u64], typed: bool, max: u64) -> str {
+    let d = if typed { MsgDecoder07.new_typed(max) } else { MsgDecoder07.new(max) }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..cuts.len() + 1 {
+        let last = i == cuts.len()
+        let to = if last { data.len() } else { cuts[i] }
+        let input = Cursor.new(data[from..to])
+        from = to
+        loop {
+            match try d.step(mut input, last) {
+                .Ok(event) => match event {
+                    .NeedMore => {
+                        assert input.is_empty() && !last
+                        break
+                    },
+                    .Ready { kind } => {
+                        assert kind.is_some() == typed
+                        if kind is .Some(k) { out.push_str("$k") }
+                        out.push_str("<")
+                        for b in d.payload() { out.push_hex(b.to_u64(), 2, .Lower) }
+                        out.push_str("> ")
+                    },
+                    .End => {
+                        out.push_str("end")
+                        break
+                    },
+                },
+                .Err(e) => {
+                    assert (try d.step(mut input, last)).err() == .Some(e)
+                    out.push_str("$e")
+                    return out.to_str() ?? "bad trace"
+                },
+            }
+        }
+    }
+    out.to_str() ?? "bad trace"
+}
+
+priv fn check_group07(
+    text: str,
+    framing: Framing07,
+    max_frame: u64,
+    want: str,
+) fails { std.Malformed } {
+    let data = hex(text)?
+    assert d07_trace_group(data, [], framing, max_frame) == want
+    assert d07_trace_group(data, every_byte(data), framing, max_frame) == want
+    for cut in 0..data.len() + 1 {
+        assert d07_trace_group(data, [cut], framing, max_frame) == want
+    }
+}
+
+priv fn check_msgs07(text: str, typed: bool, max: u64, want: str) fails { std.Malformed } {
+    let data = hex(text)?
+    assert d07_trace_msgs(data, [], typed, max) == want
+    assert d07_trace_msgs(data, every_byte(data), typed, max) == want
+    for cut in 0..data.len() + 1 { assert d07_trace_msgs(data, [cut], typed, max) == want }
+}
+
+test "lite-07 stream types decode at every split and leave the rest of the input" {
+    for text in ["03", "8003", "c00003", "fc000000000003", "ff0000000000000003"] {
+        let wire = hex("$text ff")?
+        let size = wire.len() - 1
+        for cut in 0..size {
+            let d = StreamTypeDecoder07.new()
+            let head = Cursor.new(wire.view_of()[..cut])
+            assert d.step(mut head, false)? is .None
+            let tail = Cursor.new(wire.view_of()[cut..])
+            assert d.step(mut tail, true)? == .Some(3)
+            assert tail.remaining() == 1
+            // The answer repeats without reading.
+            assert d.step(mut tail, true)? == .Some(3)
+            assert tail.remaining() == 1
+
+            let cut_off = StreamTypeDecoder07.new()
+            let head = Cursor.new(wire.view_of()[..cut])
+            assert (try cut_off.step(mut head, true)) == .Err(.Truncated)
+        }
+    }
+}
+
+test "lite-07 control messages decode at every split, alone and concatenated" {
+    check_msgs07("", false, 100, "end")?
+    check_msgs07("", true, 100, "end")?
+    check_msgs07("00 02 aabb 8001 cc", false, 100, "<> <aabb> <cc> end")?
+    // SYNCED, ANNOUNCE_OK, then an ANNOUNCE_END with a two-byte type.
+    check_msgs07("04 01 03 06 00 8001 02 05 01", true, 100, "4<03> 6<> 1<0501> end")?
+
+    let wire = hex("04 01 03")?
+    let d = MsgDecoder07.new_typed(100)
+    let input = Cursor.new(wire)
+    let .Ready { kind: .Some(kind) } = d.step(mut input, false)? else { fail NotFound {} }
+    assert Announce07.decode_payload(kind, d.payload())? == .Synced { prefix_id: 3 }
+}
+
+test "lite-07 control messages are limited, and FIN inside one is an error" {
+    check_msgs07("04 01020304", false, 4, "<01020304> end")?
+    check_msgs07("05", false, 4, "CodecError.TooLarge")?
+    check_msgs07("01 05", true, 4, "CodecError.TooLarge")?
+    check_msgs07("ffffffffffffffffff", false, 65535, "CodecError.TooLarge")?
+    // The configured limit cannot exceed the protocol's.
+    check_msgs07("c10000", false, std.u64.MAX, "CodecError.TooLarge")?
+    check_msgs07("02 00", false, 100, "CodecError.Truncated")?
+    check_msgs07("80", false, 100, "CodecError.Truncated")?
+    check_msgs07("01 aa 02 bb", false, 100, "<aa> CodecError.Truncated")?
+    // A type with no length, a split type and a split length.
+    check_msgs07("01", true, 100, "CodecError.Truncated")?
+    check_msgs07("80", true, 100, "CodecError.Truncated")?
+    check_msgs07("01 80", true, 100, "CodecError.Truncated")?
+}
+
+test "timed lite-07 groups decode at every split" {
+    // moq-net's example: frames at 10, 12 and 12, then an end 3 past the last.
+    check_group07(
+        "03 07 0a 00 02 78 02 02 78 02 00 78 00 03",
+        TIMED07,
+        100,
+        "H7,10,0 [1@10:78] [1@12:78] [1@12:78] end 15",
+    )?
+    // A bare FIN closes the group incomplete, with or without frames.
+    check_group07("03 07 0a 00 02 78", TIMED07, 100, "H7,10,0 [1@10:78] closed")?
+    check_group07("03 07 0a 00", TIMED07, 100, "H7,10,0 closed")?
+    // Partway into the group the first frame has a delta, and none need arrive.
+    check_group07("03 07 0a 04 03 05 aabb 00 00", TIMED07, 100, "H7,10,4 [2@15:aabb] end 15")?
+    check_group07("03 07 0a 04 00 02", TIMED07, 100, "H7,10,4 end 12")?
+    // An empty payload, and varints of more than one byte throughout.
+    check_group07(
+        "05 07 8080 00 01 8003 8080 aabb 00 8080",
+        TIMED07,
+        100,
+        "CodecError.TrailingBytes",
+    )?
+    check_group07(
+        "04 07 8080 00 01 8003 8080 aabb 00 8080",
+        TIMED07,
+        100,
+        "H7,128,0 [0@128:] [2@256:aabb] end 384",
+    )?
+}
+
+test "untimed, compressed and metadata lite-07 frames" {
+    check_group07("03 07 09 00 02 78 02 79 00 03", UNTIMED07, 100, "H7,9,0 [1:78] [1:79] end 12")?
+    check_group07(
+        "03 07 09 00 02 64 78 02 01 32 79 00 03",
+        Framing07 { compressed: true, ..TIMED07 },
+        100,
+        "H7,9,0 [1@9/100:78] [1@10/50:79] end 13",
+    )?
+    // A metadata frame has no payload and no inflated size, and its size has no limit.
+    check_group07(
+        "03 07 09 00 85dd 02 01 00 03",
+        Framing07 { timed: true, compressed: true, meta: true },
+        100,
+        "H7,9,0 [1500@9:] [1@10:] end 13",
+    )?
+}
+
+test "FIN inside any part of a lite-07 group is an error" {
+    check_group07("", TIMED07, 100, "CodecError.Truncated")?
+    check_group07("03 07 0a", TIMED07, 100, "CodecError.Truncated")?
+    let head = "03 07 0a 00"
+    check_group07("$head 80", TIMED07, 100, "H7,10,0 CodecError.Truncated")?
+    check_group07("$head 03", TIMED07, 100, "H7,10,0 [2@10:CodecError.Truncated")?
+    check_group07("$head 03 aa", TIMED07, 100, "H7,10,0 [2@10:aaCodecError.Truncated")?
+    check_group07("$head 02 78 02", TIMED07, 100, "H7,10,0 [1@10:78] CodecError.Truncated")?
+    check_group07("$head 02 78 00", TIMED07, 100, "H7,10,0 [1@10:78] CodecError.Truncated")?
+    check_group07("$head 02 78 00 80", TIMED07, 100, "H7,10,0 [1@10:78] CodecError.Truncated")?
+    let compressed = Framing07 { compressed: true, ..UNTIMED07 }
+    check_group07("$head 02", compressed, 100, "H7,10,0 CodecError.Truncated")?
+}
+
+test "malformed lite-07 groups are refused" {
+    // Too long a header, and a short one in a complete body.
+    check_group07("1c", TIMED07, 100, "CodecError.TooLarge")?
+    check_group07("02 07 0a", TIMED07, 100, "CodecError.Truncated")?
+    let head = "03 07 0a 00"
+    // GROUP_END before frame 0, and anything after it.
+    check_group07("$head 00 05", TIMED07, 100, "H7,10,0 CodecError.InvalidRange")?
+    check_group07("$head 02 78 00 05 00", TIMED07, 100, "H7,10,0 [1@10:78] CodecError.TrailingBytes")?
+    // Times past their bounds.
+    let far = "ffffffffffffffffff"
+    check_group07("$head 02 78 00 $far", TIMED07, 100, "H7,10,0 [1@10:78] CodecError.TooLarge")?
+    check_group07("$head 02 78 02 $far", TIMED07, 100, "H7,10,0 [1@10:78] CodecError.TooLarge")?
+    check_group07("0b 07 $far 00 02 78", TIMED07, 100, "H7,18446744073709551615,0 CodecError.TooLarge")?
+    check_group07(
+        "0b 07 $far 00 02 78",
+        UNTIMED07,
+        100,
+        "H7,18446744073709551615,0 [1:78] closed",
+    )?
+    // Payloads past the limit, as sent and as inflated.
+    check_group07("$head 03 aabb 04", UNTIMED07, 2, "H7,10,0 [2:aabb] CodecError.TooLarge")?
+    check_group07("$head $far", UNTIMED07, 100, "H7,10,0 CodecError.TooLarge")?
+    let compressed = Framing07 { compressed: true, ..UNTIMED07 }
+    check_group07("$head 02 65", compressed, 100, "H7,10,0 CodecError.TooLarge")?
+}
+
+test "a lite-07 group encodes and decodes through the same clock" {
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, GroupHeader07 { subscribe_id: 7, group_key: 1000 })?
+    let clock = GroupClock07.new(1000, 0)
+    for timestamp in [1000u64, 1033, 1066] {
+        encode_frame_header07(mut out, 1, clock.encode_delta(timestamp)?, .None)?
+        out.push_byte(0xaa)
+    }
+    encode_group_end07(mut out, clock.encode_end(1100)?)
+    assert d07_trace_group(out, every_byte(out), TIMED07, 100)
+        == "H7,1000,0 [1@1000:aa] [1@1033:aa] [1@1066:aa] end 1100"
+}
+
+test "lite-07 payload chunks borrow the input and cost no allocation" {
+    let wire = hex("03 02 00 00 05 67306630")?
+    let d = GroupDecoder07.new(100)
+    let input = Cursor.new(wire)
+    let _ = d.step(mut input, false)?
+    d.start_frames(TIMED07)
+    let before = std.perf.heap_allocs()
+    let _ = d.step(mut input, false)?
+    let .Chunk { data } = d.step(mut input, false)? else { fail NotFound {} }
+    let after = std.perf.heap_allocs()
+    assert data.eq(std.bytes.of_str("g0f0"))
+    assert before == after
+}
+
+test "random lite-07 streams never trap and decode the same however they are split" (seed: u64) {
+    let state = (seed + 1) * 0x9e37_79b9
+    let golden = hex("03 07 0a 00 02 78 02 02 78 02 00 78 00 03")?
+    for round in 0..200u64 {
+        let data: Vec<u8> = []
+        if round % 2 == 0 {
+            for _ in 0..next_random(mut state) % 40 {
+                // Small bytes reach further than uniform ones.
+                let raw = next_random(mut state)
+                data.push(if raw & 0x300 == 0 { (raw & 255).to_u8() } else { (raw & 7).to_u8() })
+            }
+        } else {
+            for b in golden.view_of() {
+                let raw = next_random(mut state)
+                data.push(if raw & 0x700 == 0 { (raw & 255).to_u8() } else { b })
+            }
+        }
+        let cuts: Vec<u64> = []
+        for i in 0..data.len() {
+            if next_random(mut state) % 3 == 0 { cuts.push(i) }
+        }
+        let bytes = every_byte(data)
+        for bits in 0..8u64 {
+            let framing = Framing07 {
+                timed: bits & 1 != 0,
+                compressed: bits & 2 != 0,
+                meta: bits & 4 != 0,
+            }
+            let group = d07_trace_group(data, [], framing, 64)
+            assert d07_trace_group(data, cuts, framing, 64) == group
+            assert d07_trace_group(data, bytes, framing, 64) == group
+        }
+        for typed in [false, true] {
+            let msgs = d07_trace_msgs(data, [], typed, 32)
+            assert d07_trace_msgs(data, cuts, typed, 32) == msgs
+            assert d07_trace_msgs(data, bytes, typed, 32) == msgs
+        }
+    }
+}

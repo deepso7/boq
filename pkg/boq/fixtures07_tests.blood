@@ -1,0 +1,268 @@
+namespace boq
+
+// Every moq-lite-07 vector of moq-net's fixtures/lite.json, by its name there. Each
+// accepted one re-encodes to its own bytes, so a row holds them once. The other 22 cover
+// older drafts and moq-transport. No refusal may ask for more bytes.
+
+priv fn check_fixture07<M: Typed07>(
+    name: str,
+    text: str,
+) needs { std.test.Asserts } fails { CodecError, std.Malformed } {
+    let wire = hex(text)?
+    let used: u64 = 0
+    let message = Typed07.decode_wire07<M>(wire, mut used)?
+    std.test.assert_eq("$name: consumed", used, wire.len())
+    let out = std.bytes.Bytes.new()
+    message.encode_wire07(mut out)?
+    std.test.assert_eq("$name: re-encoded", out.view_of().eq(wire), true)
+}
+
+priv fn check_refused_fixture07<M: Typed07>(
+    name: str,
+    text: str,
+) needs { std.test.Asserts } fails { std.Malformed } {
+    let used: u64 = 0
+    check_final07(name, (try Typed07.decode_wire07<M>(hex(text)?, mut used)).err())
+}
+
+priv fn check_msg_fixture07<M: Message07>(
+    name: str,
+    text: str,
+) needs { std.test.Asserts } fails { CodecError, std.Malformed } {
+    let wire = hex(text)?
+    let c = Cursor.new(wire)
+    let message = decode_msg07<M>(mut c)?
+    std.test.assert_eq("$name: consumed", c.pos(), wire.len())
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, message)?
+    std.test.assert_eq("$name: re-encoded", out.view_of().eq(wire), true)
+}
+
+priv fn check_refused_msg_fixture07<M: Message07>(
+    name: str,
+    text: str,
+) needs { std.test.Asserts } fails { std.Malformed } {
+    let wire = hex(text)?
+    let c = Cursor.new(wire)
+    check_final07(name, (try decode_msg07<M>(mut c)).err())
+}
+
+priv fn check_final07(name: str, error: Option<CodecError>) needs { std.test.Asserts } {
+    std.test.assert_eq("$name: refused", error.is_some(), true)
+    std.test.assert_eq("$name: final", error == .Some(.Incomplete), false)
+}
+
+test "lite-07 announce fixtures decode and re-encode" {
+    let table: Vec<(str, str)> = [
+        (
+            "a ROUTE carries a path of hops, each a Node ID, its Marked, and a session, then flags, priority, and cost",
+            "070a02070000090003018005",
+        ),
+        (
+            "a ROUTE's 0x2 flag marks a path through a draining node",
+            "070701090000027f03",
+        ),
+        (
+            "a ROUTE's first hop may name a marked Node ID, the node's own identity with its Marked set",
+            "070a02070100070000017f00",
+        ),
+        (
+            "a ROUTE_END references its Route ID",
+            "080101",
+        ),
+        (
+            "a DEAD names the hop whose session closed and the node at its far end",
+            "09050700020900",
+        ),
+        (
+            "a DRAIN names the node that sent GOAWAY",
+            "0a020700",
+        ),
+        (
+            "an ANNOUNCE_REQUEST continues its edit, removes Prefix IDs, and adds prefixes, each with its Hidden",
+            "050d010200070204726f6f6d010000",
+        ),
+        (
+            "an ANNOUNCE_REQUEST ending its edit may be empty",
+            "0503000000",
+        ),
+        (
+            "an ANNOUNCE_OK is empty",
+            "0600",
+        ),
+        (
+            "a SYNCED names its Prefix ID",
+            "040103",
+        ),
+        (
+            "an ANNOUNCE_FLOOR names its Route ID and the Revision its batch is complete as of",
+            "03020105",
+        ),
+        (
+            "a lite-07 ANNOUNCE_START names its identity, epoch, cost, how far above it was claimed, flags, priority, and the relays it crossed",
+            "000f000001780161000103000080020709",
+        ),
+        (
+            "a claim's 0x1 flag says no route reaches it, and its 0x2 flag that a node on the way is draining",
+            "000d00000178016100010300038000",
+        ),
+        (
+            "a claim's 0x4 flag says a marked session lies on the way to it",
+            "000d00000178016100010300078000",
+        ),
+        (
+            "a claim whose chain names a relay twice decodes: a routing node only declines to take it",
+            "000f000001780161000103000080020707",
+        ),
+        (
+            "a lite-07 ANNOUNCE_UPDATE references its announce id and carries the claim as it now stands",
+            "020701020500018000",
+        ),
+        (
+            "a lite-07 ANNOUNCE_END says its publisher withdrew the claim",
+            "01020100",
+        ),
+        (
+            "a lite-07 ANNOUNCE_END with Lost says only the sender's way to the claim is gone",
+            "01020101",
+        ),
+    ]
+    assert table.len() == 18
+    for (name, text) in table { check_fixture07<Announce07>(name, text)? }
+}
+
+test "malformed lite-07 announce fixtures are refused" {
+    let table: Vec<(str, str)> = [
+        (
+            "a lite-07 body too short for its path base is malformed, not a wait for more (fuzz regression)",
+            "000105",
+        ),
+        (
+            "a ROUTE flag no version defines is refused",
+            "070701090000088003",
+        ),
+        (
+            "a ROUTE with more than 32 hops is refused",
+            "074067210100000200000300000400000500000600000700000800000900000a00000b00000c00000d00000e00000f00001000001100001200001300001400001500001600001700001800001900001a00001b00001c00001d00001e00001f0000200000210000008001",
+        ),
+        (
+            "a ROUTE with no hops is refused",
+            "070400008001",
+        ),
+        (
+            "a ROUTE missing a hop it counts is refused",
+            "070703070000008003",
+        ),
+        (
+            "a ROUTE hop naming Node ID 0 is refused",
+            "070701000000008001",
+        ),
+        (
+            "a ROUTE naming a marked Node ID past its first hop is refused",
+            "070a02070000090103008005",
+        ),
+        (
+            "a Node ID whose Marked is neither 0 nor 1 is refused",
+            "070701090200008003",
+        ),
+        (
+            "a DEAD naming Far Node ID 0 is refused",
+            "09050700020000",
+        ),
+        (
+            "a DEAD naming a marked Node ID, which holds no session, is refused",
+            "09050700020901",
+        ),
+        (
+            "a DRAIN naming Node ID 0 is refused",
+            "0a020000",
+        ),
+        (
+            "a DRAIN naming a marked Node ID is refused",
+            "0a020701",
+        ),
+        (
+            "an ANNOUNCE_REQUEST whose More is neither 0 nor 1 is refused",
+            "0503020000",
+        ),
+        (
+            "an ANNOUNCE_REQUEST whose Hidden is neither 0 nor 1 is refused",
+            "05050000010002",
+        ),
+        (
+            "a claim flag no version defines is refused",
+            "000d00000178016100010300088000",
+        ),
+        (
+            "a claim whose chain names Node ID 0 is refused",
+            "000e0000017801610001030000800100",
+        ),
+        (
+            "a claim whose chain names more than 32 relays is refused",
+            "002e00000178016100010300008021070707070707070707070707070707070707070707070707070707070707070707",
+        ),
+        (
+            "a lite-07 ANNOUNCE_START with an invalid path is refused",
+            "000f0000032f2f78016100010300008000",
+        ),
+        (
+            "a lite-07 ANNOUNCE_START with an invalid identity is refused",
+            "000c000001780000010300008000",
+        ),
+        (
+            "a lite-07 ANNOUNCE_START cut short is refused",
+            "0003000003",
+        ),
+        (
+            "a lite-07 ANNOUNCE_END whose Lost is neither 0 nor 1 is refused",
+            "01020102",
+        ),
+    ]
+    assert table.len() == 21
+    for (name, text) in table { check_refused_fixture07<Announce07>(name, text)? }
+}
+
+test "lite-07 group fixtures decode and re-encode" {
+    let table: Vec<(str, str)> = [
+        (
+            "a group sequence at 2^64-1, the largest a u64 holds",
+            "0b00ffffffffffffffffff00",
+        ),
+        (
+            "a lite-07 group starting partway through, at a Frame Start",
+            "03010704",
+        ),
+    ]
+    assert table.len() == 2
+    for (name, text) in table { check_msg_fixture07<GroupHeader07>(name, text)? }
+}
+
+test "lite-07 subscribe fixtures decode and re-encode" {
+    let table: Vec<(str, str)> = [
+        (
+            "a metadata SUBSCRIBE ends with a Meta of 1 after its ranges",
+            "190104726f6f6d00000005766964656f018300020700020a0001",
+        ),
+        (
+            "a SUBSCRIBE continuing another ends with its Subscribe ID and the first group counted",
+            "1c0104726f6f6d00000005766964656f018300020700020a000001adb4",
+        ),
+    ]
+    assert table.len() == 2
+    for (name, text) in table { check_msg_fixture07<Subscribe07>(name, text)? }
+}
+
+test "malformed lite-07 subscribe fixtures are refused" {
+    let table: Vec<(str, str)> = [
+        (
+            "a SUBSCRIBE whose Meta is neither 0 nor 1 is malformed",
+            "190104726f6f6d00000005766964656f018300020700020a0002",
+        ),
+        (
+            "a SUBSCRIBE continuing another without the first group counted is malformed",
+            "1a0104726f6f6d00000005766964656f018300020700020a000001",
+        ),
+    ]
+    assert table.len() == 2
+    for (name, text) in table { check_refused_msg_fixture07<Subscribe07>(name, text)? }
+}

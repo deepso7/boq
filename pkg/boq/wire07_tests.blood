@@ -1,0 +1,654 @@
+namespace boq
+
+/// The messages that carry a type varint, behind one interface for tests.
+priv trait Typed07 {
+    fn encode_wire07(m: Self, mut out: std.bytes.Bytes) fails { CodecError }
+    /// Sets used to the bytes read.
+    fn decode_wire07(data: [u8], mut used: u64) -> Self fails { CodecError }
+}
+
+impl Typed07 for Announce07 {
+    fn encode_wire07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } { m.encode(mut out)? }
+
+    fn decode_wire07(data: [u8], mut used: u64) -> Self fails { CodecError } {
+        let c = Cursor.new(data)
+        let message = Announce07.decode(mut c)?
+        used = c.pos()
+        message
+    }
+}
+
+impl Typed07 for SubscribeReply07 {
+    fn encode_wire07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } { m.encode(mut out)? }
+
+    fn decode_wire07(data: [u8], mut used: u64) -> Self fails { CodecError } {
+        let c = Cursor.new(data)
+        let message = SubscribeReply07.decode(mut c)?
+        used = c.pos()
+        message
+    }
+}
+
+impl Typed07 for AuthReply07 {
+    fn encode_wire07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } { m.encode(mut out)? }
+
+    fn decode_wire07(data: [u8], mut used: u64) -> Self fails { CodecError } {
+        let c = Cursor.new(data)
+        let message = AuthReply07.decode(mut c)?
+        used = c.pos()
+        message
+    }
+}
+
+impl Typed07 for TracksEvent07 {
+    fn encode_wire07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } { m.encode(mut out)? }
+
+    fn decode_wire07(data: [u8], mut used: u64) -> Self fails { CodecError } {
+        let c = Cursor.new(data)
+        let message = TracksEvent07.decode(mut c)?
+        used = c.pos()
+        message
+    }
+}
+
+/// The message encodes to exactly these bytes and decodes back from them, and every
+/// strict prefix is Incomplete.
+priv fn check_typed07<M: Typed07 + std.Eq>(message: M, text: str) fails { CodecError, std.Malformed } {
+    let wire = hex(text)?
+    let out = std.bytes.Bytes.new()
+    message.encode_wire07(mut out)?
+    assert out.view_of().eq(wire)
+    let used: u64 = 0
+    assert Typed07.decode_wire07<M>(wire, mut used)? == message
+    assert used == wire.len()
+    for n in 0..wire.len() {
+        assert (try Typed07.decode_wire07<M>(wire.view_of()[..n], mut used)).err() == .Some(.Incomplete)
+    }
+}
+
+priv fn check_typed_refused07<M: Typed07>(text: str, want: CodecError) fails { std.Malformed } {
+    let used: u64 = 0
+    assert (try Typed07.decode_wire07<M>(hex(text)?, mut used)).err() == .Some(want)
+}
+
+priv fn check_unsendable07<M: Typed07>(message: M, want: CodecError) {
+    let out = std.bytes.Bytes.new()
+    assert (try message.encode_wire07(mut out)).err() == .Some(want)
+    assert out.is_empty()
+}
+
+/// check_typed07 for a message without a type.
+priv fn check_msg07<M: Message07 + std.Eq>(message: M, text: str) fails { CodecError, std.Malformed } {
+    let wire = hex(text)?
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, message)?
+    assert out.view_of().eq(wire)
+    let c = Cursor.new(wire)
+    assert decode_msg07<M>(mut c)? == message
+    assert c.is_empty()
+    for n in 0..wire.len() {
+        let short = Cursor.new(wire.view_of()[..n])
+        assert (try decode_msg07<M>(mut short)).err() == .Some(.Incomplete)
+        assert short.pos() == 0
+    }
+}
+
+priv fn check_msg_refused07<M: Message07>(text: str, want: CodecError) fails { std.Malformed } {
+    let wire = hex(text)?
+    let c = Cursor.new(wire)
+    assert (try decode_msg07<M>(mut c)).err() == .Some(want)
+    assert c.pos() == 0
+}
+
+priv fn check_msg_unsendable07<M: Message07>(message: M, want: CodecError) {
+    let out = std.bytes.Bytes.new()
+    assert (try encode_msg07(mut out, message)).err() == .Some(want)
+    assert out.is_empty()
+}
+
+priv fn room07() -> Target07 fails { PathError } { Target07.any(Path.parse("room")?) }
+
+test "lite-07 stream types keep unknown values" {
+    let bidi: Vec<(u64, BidiType07)> = [
+        (2, .Subscribe),
+        (4, .Probe),
+        (5, .Goaway),
+        (6, .Track),
+        (7, .Auth),
+        (8, .Tracks),
+        (9, .Datagrams),
+        // The announce and fetch streams of older drafts.
+        (1, .Unknown { raw: 1 }),
+        (3, .Unknown { raw: 3 }),
+    ]
+    for (raw, kind) in bidi {
+        assert BidiType07.from_u64(raw) == kind
+        assert kind.to_u64() == raw
+    }
+    let uni: Vec<(u64, UniType07)> = [
+        (0, .Group),
+        (1, .Setup),
+        (3, .Announce),
+        (2, .Unknown { raw: 2 }),
+    ]
+    for (raw, kind) in uni {
+        assert UniType07.from_u64(raw) == kind
+        assert kind.to_u64() == raw
+    }
+}
+
+test "lite-07 SETUP parameters round trip" {
+    check_msg07(Setup07 {}, "01 00")?
+    // These four match moq-net's own setup tests.
+    check_msg07(Setup07 { cost: .Some(100) }, "04 01 04 01 64")?
+    check_msg07(Setup07 { token: .Some(hex("6a7774")?.view_of().to_vec()) }, "06 01 07 03 6a7774")?
+    check_msg07(Setup07 { track_resync: true }, "03 01 08 00")?
+    check_msg07(Setup07 { handover: true }, "03 01 09 00")?
+    check_msg07(Setup07 { ietf: true }, "07 01 f049455446 00")?
+    check_msg07(Setup07 { path: .Some("") }, "03 01 02 00")?
+    // An unknown role is kept: only a client may send the parameter at all.
+    check_msg07(Setup07 { role: .Some(.Unknown { raw: 0 }) }, "04 01 03 01 00")?
+    check_msg07(
+        Setup07 {
+            probe: .Increase,
+            path: .Some("/r?a=%2F"),
+            role: .Some(.Subscriber),
+            cost: .Some(1),
+            node: .Some(128),
+            implementation: .Some("boq/1"),
+            token: .Some([0xff]),
+            track_resync: true,
+            handover: true,
+            ietf: true,
+        },
+        "2d 0a 01 01 02 02 08 2f723f613d253246 03 01 02 04 01 01 05 03 8080 00 06 05 626f712f31 07 01 ff 08 00 09 00 f049455446 00",
+    )?
+}
+
+test "lite-07 SETUP skips unknown parameters and saturates the probe level" {
+    let wire = hex("0b 03 20 02 aabb 01 01 07 04 01 05")?
+    let c = Cursor.new(wire)
+    assert decode_msg07<Setup07>(mut c)? == Setup07 { probe: .Increase, cost: .Some(5) }
+    assert c.is_empty()
+}
+
+test "malformed lite-07 SETUP parameters are refused" {
+    // Repeats, known and unknown.
+    check_msg_refused07<Setup07>("07 02 04 01 05 04 01 05", .InvalidRange)?
+    check_msg_refused07<Setup07>("07 03 20 00 21 00 20 00", .InvalidRange)?
+    // A free link, an empty token, and node IDs that are 0, marked, or not alone.
+    check_msg_refused07<Setup07>("04 01 04 01 00", .InvalidRange)?
+    check_msg_refused07<Setup07>("03 01 07 00", .InvalidRange)?
+    check_msg_refused07<Setup07>("05 01 05 02 00 00", .InvalidRange)?
+    check_msg_refused07<Setup07>("05 01 05 02 07 01", .InvalidRange)?
+    check_msg_refused07<Setup07>("04 01 05 01 07", .Truncated)?
+    check_msg_refused07<Setup07>("06 01 05 03 07 00 01", .TrailingBytes)?
+    // An integer with bytes after it, an offer with a value, and text that is not UTF-8.
+    check_msg_refused07<Setup07>("05 01 04 02 05 05", .TrailingBytes)?
+    check_msg_refused07<Setup07>("04 01 08 01 01", .TrailingBytes)?
+    check_msg_refused07<Setup07>("04 01 06 01 ff", .InvalidUtf8)?
+    // Request targets: a space, a bad escape, and a colon in a relative first segment.
+    check_msg_refused07<Setup07>("04 01 02 01 20", .InvalidRange)?
+    check_msg_refused07<Setup07>("05 01 02 02 2532", .InvalidRange)?
+    check_msg_refused07<Setup07>("06 01 02 03 613a62", .InvalidRange)?
+    // A count and a value longer than the body, and bytes after the parameters.
+    check_msg_refused07<Setup07>("01 01", .Truncated)?
+    check_msg_refused07<Setup07>("09 ffffffffffffffffff", .Truncated)?
+    check_msg_refused07<Setup07>("03 01 20 05", .Truncated)?
+    check_msg_refused07<Setup07>("02 00 00", .TrailingBytes)?
+    check_msg_refused07<Setup07>("c10000", .TooLarge)?
+
+    check_msg_unsendable07(Setup07 { cost: .Some(0) }, .InvalidRange)
+    check_msg_unsendable07(Setup07 { node: .Some(0) }, .InvalidRange)
+    check_msg_unsendable07(Setup07 { token: .Some([]) }, .InvalidRange)
+    check_msg_unsendable07(Setup07 { path: .Some("/a b") }, .InvalidRange)
+}
+
+test "lite-07 announce messages round trip" {
+    let claim = Claim07 {
+        epoch: 1,
+        cost: 3,
+        above: 0,
+        unavailable: true,
+        marked: true,
+        priority: -1,
+        chain: [7, 200],
+    }
+    check_typed07<Announce07>(
+        .Start {
+            start: AnnounceStart07 {
+                suffix: PathRef07 { base: 2, keep: 1, rest: Path.parse("cam")? },
+                identity: Identity07 { text: "id", minted: true },
+                claim: claim.clone(),
+            },
+        },
+        "00 13 02 01 03 63616d 02 6964 01 01 03 00 05 7f 02 07 80c8",
+    )?
+    check_typed07<Announce07>(.Update { id: 9, claim: move claim }, "02 0a 09 01 03 00 05 7f 02 07 80c8")?
+    check_typed07<Announce07>(.End { id: 5, lost: true }, "01 02 05 01")?
+    check_typed07<Announce07>(.Floor { route_id: 1, revision: 5 }, "03 02 01 05")?
+    check_typed07<Announce07>(.Synced { prefix_id: 128 }, "04 02 8080")?
+    check_typed07<Announce07>(.Ok, "06 00")?
+    check_typed07<Announce07>(
+        .Request {
+            request: AnnounceRequest07 {
+                more: true,
+                remove: [0, 7],
+                add: [
+                    PrefixAdd07 { prefix: Path.parse("room")?, hidden: true },
+                    PrefixAdd07 { prefix: Path.empty(), hidden: false },
+                ],
+            },
+        },
+        "05 0d 01 02 00 07 02 04 726f6f6d 01 00 00",
+    )?
+    check_typed07<Announce07>(
+        .Route {
+            route: Route07 {
+                path: [
+                    RouteHop07 { node: Node07 { relay: 7, marked: true }, session: 0 },
+                    RouteHop07 { node: Node07 { relay: 9 }, session: 3 },
+                ],
+                draining: true,
+                priority: 0,
+                cost: std.u64.MAX,
+            },
+        },
+        "07 12 02 07 01 00 09 00 03 02 80 ffffffffffffffffff",
+    )?
+    check_typed07<Announce07>(.RouteEnd { route_id: 1 }, "08 01 01")?
+    check_typed07<Announce07>(
+        .Dead { hop: RouteHop07 { node: Node07 { relay: 7 }, session: 2 }, far: Node07 { relay: 9 } },
+        "09 05 07 00 02 09 00",
+    )?
+    check_typed07<Announce07>(.Drain { node: Node07 { relay: 7 } }, "0a 02 07 00")?
+}
+
+test "a lite-07 claim's cost above the ceiling reads as the ceiling" {
+    let wire = hex("02 0f 00 00 ffffffffffffffffff 00 00 80 00")?
+    let c = Cursor.new(wire)
+    let .Update { claim, .. } = Announce07.decode(mut c)? else { fail NotFound {} }
+    assert claim.cost == MAX_VARINT
+}
+
+priv fn start07(text: str, keep: u64) -> Announce07 {
+    .Start {
+        start: AnnounceStart07 {
+            suffix: PathRef07 { keep, rest: Path.empty() },
+            identity: Identity07 { text: text.clone() },
+            claim: Claim07 { epoch: 0, cost: 1, above: 0, priority: 0, chain: [] },
+        },
+    }
+}
+
+test "malformed lite-07 announce messages are refused" {
+    check_typed_refused07<Announce07>("0b 00", .UnknownMessage { kind: 11 })?
+    check_typed_refused07<Announce07>("06 01 00", .TrailingBytes)?
+    check_typed_refused07<Announce07>("01 01 05", .Truncated)?
+    check_typed_refused07<Announce07>("06 c10000", .TooLarge)?
+    // Segments kept of no base.
+    check_typed_refused07<Announce07>("00 0d 00 01 01 78 01 61 00 01 03 00 00 80 00", .InvalidRange)?
+    // An identity past 256 bytes, refused from its length.
+    check_typed_refused07<Announce07>("00 06 00 00 01 78 8101", .TooLarge)?
+    // Counts the body cannot hold.
+    check_typed_refused07<Announce07>("05 0a 00 ffffffffffffffffff", .Truncated)?
+    check_typed_refused07<Announce07>("05 0b 00 00 ffffffffffffffffff", .Truncated)?
+
+    check_unsendable07(start07("", 0), .InvalidRange)
+    check_unsendable07(start07("a", 1), .InvalidRange)
+    let marked = Node07 { relay: 7, marked: true }
+    check_unsendable07<Announce07>(.Drain { node: marked }, .InvalidRange)
+    check_unsendable07<Announce07>(.Drain { node: Node07 { relay: 0 } }, .InvalidRange)
+    let hops = Vec.filled(33, RouteHop07 { node: Node07 { relay: 7 }, session: 0 })
+    check_unsendable07<Announce07>(
+        .Route { route: Route07 { path: move hops, priority: 0, cost: 1 } },
+        .TooManyHops,
+    )
+    check_unsendable07<Announce07>(
+        .Route { route: Route07 { path: [], priority: 0, cost: 1 } },
+        .InvalidRange,
+    )
+    check_unsendable07<Announce07>(
+        .Update {
+            id: 0,
+            claim: Claim07 { epoch: 0, cost: 1, above: 0, priority: 0, chain: Vec.filled(32, 7) },
+        },
+        .TooManyHops,
+    )
+}
+
+test "lite-07 requests carry the identity and node they pin" {
+    // The first two match moq-net's own track tests.
+    let target = Target07 { node: .Some(Node07 { relay: 5 }), ..room07()? }
+    check_msg07(Track07 { target: move target, track: "v" }, "0b 04 726f6f6d 00 00 05 00 01 76")?
+    check_msg07(Track07 { target: room07()?, track: "v" }, "0a 04 726f6f6d 00 00 00 01 76")?
+    let target = Target07 {
+        identity: .Some(Identity07 { text: "id", minted: true }),
+        node: .Some(Node07 { relay: 5, marked: true }),
+        ..room07()?
+    }
+    check_msg07(Tracks07 { target: move target }, "0b 04 726f6f6d 02 6964 01 05 01")?
+    check_msg07(
+        Datagrams07 { id: 1, target: room07()?, track: "v", priority: 1 },
+        "0c 01 04 726f6f6d 00 00 00 01 76 81",
+    )?
+    // A minted identity without text, and a Marked that is no bool.
+    check_msg_refused07<Tracks07>("04 00 00 01 00", .InvalidRange)?
+    check_msg_refused07<Tracks07>("05 00 00 00 05 02", .InvalidStatus { status: 2 })?
+    check_msg_refused07<Tracks07>("05 00 00 00 00 00", .TrailingBytes)?
+    check_msg_refused07<Track07>("05 00 00 00 00 05", .Truncated)?
+}
+
+test "lite-07 track properties round trip" {
+    check_msg07(TrackInfo07 { priority: 0 }, "06 80 00 00 00 00 00")?
+    check_msg07(
+        TrackInfo07 {
+            priority: -128,
+            max_age_ms: .Some(0),
+            timescale: .Some(1000),
+            refresh_ratio: .Some(0xffff_ffff),
+            refresh_interval_ms: .Some(1500),
+            compression: .Deflate,
+        },
+        "0c 00 01 83e8 f100000000 85dd 01",
+    )?
+    check_msg_refused07<TrackInfo07>("06 80 00 00 00 00 02", .InvalidRange)?
+    check_msg_refused07<TrackInfo07>("0a 80 00 00 f100000001 00 00", .TooLarge)?
+    check_msg_refused07<TrackInfo07>("0e 80 00 ff4000000000000000 00 00 00", .TooLarge)?
+    check_msg_refused07<TrackInfo07>("05 80 00 00 00 00", .Truncated)?
+    check_msg_refused07<TrackInfo07>("07 80 00 00 00 00 00 00", .TrailingBytes)?
+    check_msg_unsendable07(TrackInfo07 { priority: 0, timescale: .Some(0) }, .InvalidRange)
+    check_msg_unsendable07(TrackInfo07 { priority: 0, max_age_ms: .Some(std.u64.MAX) }, .TooLarge)
+
+    check_msg07(DatagramsInfo07 { priority: 0 }, "02 80 00")?
+    check_msg07(DatagramsInfo07 { priority: 127, timescale: .Some(1000) }, "03 ff 83e8")?
+    check_msg07(DatagramsUpdate07 { priority: -2 }, "01 7e")?
+}
+
+test "a lite-07 SUBSCRIBE carries every kind of anchor" {
+    let ranges: Vec<SubRange07> = [
+        SubRange07 {},
+        SubRange07 {
+            priority: 3,
+            order: .Ascending,
+            start: .Some(.Time { time: 7 }),
+            end: .Some(.Position { group: 9, frame: 4 }),
+        },
+        SubRange07 { start: .Some(.Position { group: 7, frame: 0 }), end: .Some(.Time { time: 8 }) },
+        SubRange07 { start: .Some(.Live { latest: true, max_age_ms: .Some(0) }) },
+        SubRange07 { start: .Some(.Live { latest: false, max_age_ms: .None }) },
+        SubRange07 { start: .Some(.Joined { group: 7, frame: 2, max_age_ms: .Some(127) }) },
+    ]
+    check_msg07(
+        Subscribe07 {
+            id: 1,
+            target: room07()?,
+            track: "v",
+            ranges: move ranges,
+            meta: true,
+            continues: .Some(Continues07 { id: 0, from_group: 5 }),
+        },
+        "35 01 04 726f6f6d 00 00 00 01 76 06 80 00 00 00 83 01 01 07 02 09 04 80 00 02 07 00 01 08 80 00 03 01 01 00 80 00 03 00 00 00 80 00 04 07 02 8080 00 01 00 05",
+    )?
+}
+
+test "a live anchor's min age counts only when it is zero" {
+    let wire = hex("0e 01 00 00 00 00 00 01 80 00 03 05 0b 00 00")?
+    let c = Cursor.new(wire)
+    let sub = decode_msg07<Subscribe07>(mut c)?
+    assert sub.ranges[0].start == .Some(.Live { latest: false, max_age_ms: .Some(10) })
+}
+
+test "malformed lite-07 SUBSCRIBE messages are refused" {
+    // No ranges, an unknown order, an unknown anchor, and live joins as an end.
+    check_msg_refused07<Subscribe07>("08 01 00 00 00 00 00 00 00", .InvalidRange)?
+    check_msg_refused07<Subscribe07>("0c 01 00 00 00 00 00 01 80 02 00 00 00", .InvalidStatus { status: 2 })?
+    check_msg_refused07<Subscribe07>("0c 01 00 00 00 00 00 01 80 00 05 00 00", .InvalidRange)?
+    check_msg_refused07<Subscribe07>("0e 01 00 00 00 00 00 01 80 00 00 03 00 00 00", .InvalidRange)?
+    check_msg_refused07<Subscribe07>("0f 01 00 00 00 00 00 01 80 00 00 04 00 00 00 00", .InvalidRange)?
+    check_msg_refused07<Subscribe07>("0f 01 00 00 00 00 00 ffffffffffffffffff", .Truncated)?
+    let live: Anchor07 = .Live { latest: false, max_age_ms: .None }
+    check_msg_unsendable07(
+        Subscribe07 { id: 0, target: room07()?, track: "v", ranges: [SubRange07 { end: .Some(live) }] },
+        .InvalidRange,
+    )
+    check_msg_unsendable07(
+        Subscribe07 { id: 0, target: room07()?, track: "v", ranges: [] },
+        .InvalidRange,
+    )
+}
+
+test "a lite-07 SUBSCRIBE_UPDATE edits ranges" {
+    check_msg07(SubscribeUpdate07 { remove: [], add: [], retune: [] }, "04 00 00 00 00")?
+    check_msg07(
+        SubscribeUpdate07 {
+            remove: [0, 200],
+            add: [SubRange07 { priority: 1 }],
+            retune: [Retune07 { range_id: 3, order: .Ascending, max_age_ms: .Some(9) }],
+            wanted_group: .Some(0),
+        },
+        "0f 02 00 80c8 01 81 00 00 00 01 03 80 01 0a 01",
+    )?
+    check_msg_refused07<SubscribeUpdate07>("05 00 00 00 00 00", .TrailingBytes)?
+    check_msg_refused07<SubscribeUpdate07>("03 00 00 01", .Truncated)?
+    check_msg_refused07<SubscribeUpdate07>("0b 00 00 ffffffffffffffffff", .Truncated)?
+}
+
+test "lite-07 subscribe replies round trip" {
+    // The End, Skip and Old rows match moq-net's own subscribe tests.
+    let table: Vec<(SubscribeReply07, str)> = [
+        (.End { group: 7 }, "01 01 07"),
+        (.Drop { start: 3, end: 4 }, "02 02 03 04"),
+        (.Skip { start: 3, end: 5 }, "03 02 03 05"),
+        (.Old { start: 3, end: 5, max_age_ms: 7 }, "05 03 03 05 07"),
+        (.Start { range_id: 1, start: .None, largest: .Unknown }, "04 03 01 00 00"),
+        (.Start { range_id: 1, start: .Some(0), largest: .Empty }, "04 03 01 01 01"),
+        (
+            .Start { range_id: 1, start: .Some(4), largest: .Largest { group: 3, frame: 2, ended: true } },
+            "04 06 01 05 02 03 02 01",
+        ),
+    ]
+    for (reply, text) in table { check_typed07(reply, text)? }
+    // Lite-06's Start, a type past Old, and a span that names nothing.
+    check_typed_refused07<SubscribeReply07>("00 01 04", .UnknownMessage { kind: 0 })?
+    check_typed_refused07<SubscribeReply07>("06 00", .UnknownMessage { kind: 6 })?
+    check_typed_refused07<SubscribeReply07>("02 02 03 03", .InvalidRange)?
+    check_typed_refused07<SubscribeReply07>("03 02 03 02", .InvalidRange)?
+    check_typed_refused07<SubscribeReply07>("04 03 01 00 03", .InvalidStatus { status: 3 })?
+    check_typed_refused07<SubscribeReply07>("04 06 01 05 02 03 02 02", .InvalidStatus { status: 2 })?
+    check_typed_refused07<SubscribeReply07>("05 02 03 05", .Truncated)?
+    check_unsendable07<SubscribeReply07>(.Drop { start: 3, end: 3 }, .InvalidRange)
+}
+
+test "lite-07 group headers, frame headers and GROUP_END" {
+    check_msg07(GroupHeader07 { subscribe_id: 1, group_key: 7, frame_start: 4 }, "03 01 07 04")?
+    check_msg_refused07<GroupHeader07>("02 01 07", .Truncated)?
+
+    let out = std.bytes.Bytes.new()
+    encode_frame_header07(mut out, 0, .None, .None)?
+    encode_frame_header07(mut out, 127, .Some(200), .Some(5))?
+    encode_group_end07(mut out, 3)
+    assert out.view_of().eq(hex("01 8080 80c8 05 00 03")?)
+    assert (try encode_frame_header07(mut out, std.u64.MAX, .None, .None)) == .Err(.TooLarge)
+}
+
+test "a lite-07 group clock counts unsigned deltas from the group's key" {
+    // moq-net's example: frames at 10, 12 and 12, then an end at 15.
+    let clock = GroupClock07.new(10, 0)
+    assert !clock.has_delta()
+    assert (try clock.encode_delta(11)) == .Err(.InvalidRange)
+    assert clock.encode_delta(10)? == .None
+    assert clock.has_delta()
+    assert clock.encode_delta(12)? == .Some(2)
+    assert clock.encode_delta(12)? == .Some(0)
+    assert (try clock.encode_delta(11)) == .Err(.InvalidRange)
+    assert (try clock.encode_delta(MAX_TIMESTAMP07 + 1)) == .Err(.TooLarge)
+    assert clock.encode_end(15)? == 3
+    assert (try clock.encode_end(11)) == .Err(.InvalidRange)
+
+    let clock = GroupClock07.new(10, 0)
+    assert clock.decode_delta(0)? == 10
+    assert clock.decode_delta(2)? == 12
+    assert (try clock.decode_delta(MAX_TIMESTAMP07)) == .Err(.TooLarge)
+    assert (try clock.decode_delta(std.u64.MAX)) == .Err(.TooLarge)
+    assert clock.decode_end(3)? == 15
+    // Partway into the group even the first frame has a delta.
+    let clock = GroupClock07.new(10, 1)
+    assert clock.encode_delta(12)? == .Some(2)
+}
+
+test "lite-07 goaway, probe and auth messages" {
+    check_msg07(Goaway07 { uri: "" }, "01 00")?
+    check_msg07(Goaway07 { uri: "a:b" }, "04 03 613a62")?
+    check_msg_refused07<Goaway07>("02 a001", .TooLarge)?
+    check_msg_refused07<Goaway07>("02 01 ff", .InvalidUtf8)?
+
+    check_msg07(Probe07 { bitrate: .Some(128), rtt: .None }, "03 8080 00")?
+    let out = std.bytes.Bytes.new()
+    encode_msg07(mut out, Probe07 { bitrate: .Some(0), rtt: .Some(0) })?
+    assert out.view_of().eq(hex("02 01 01")?)
+
+    check_msg07(Auth07 { token: [] }, "01 00")?
+    check_msg07(Auth07 { token: [0xff, 0] }, "03 02 ff00")?
+    check_msg_refused07<Auth07>("02 00 00", .TrailingBytes)?
+    // moq-net's own bytes.
+    check_typed07<AuthReply07>(
+        .Ok {
+            publish: [Path.parse("room/a")?, Path.parse("room-b")?],
+            subscribe: [Path.empty()],
+            expires_ms: .Some(1000),
+        },
+        "00 13 02 06 726f6f6d2f61 06 726f6f6d2d62 01 00 83e8",
+    )?
+    check_typed07<AuthReply07>(.Ok { publish: [], subscribe: [], expires_ms: .None }, "00 03 00 00 00")?
+    check_typed07<AuthReply07>(.Error { code: 0xffff_ffff, reason: "no" }, "01 08 f0ffffffff 02 6e6f")?
+    check_typed_refused07<AuthReply07>("02 00", .UnknownMessage { kind: 2 })?
+    check_typed_refused07<AuthReply07>("00 08 01 04 722f2a2a 00 00", .InvalidRange)?
+    check_typed_refused07<AuthReply07>("00 0b 00 00 ff0020000000000000", .TooLarge)?
+    check_typed_refused07<AuthReply07>("01 06 f100000000 00", .TooLarge)?
+    check_typed_refused07<AuthReply07>("01 03 02 a001", .TooLarge)?
+    check_unsendable07<AuthReply07>(
+        .Ok { publish: [Path.parse("a*")?], subscribe: [], expires_ms: .None },
+        .InvalidRange,
+    )
+    check_unsendable07<AuthReply07>(
+        .Ok { publish: [], subscribe: [], expires_ms: .Some(MAX_EXPIRES_MS + 1) },
+        .TooLarge,
+    )
+}
+
+test "lite-07 track listings round trip" {
+    // The first two match moq-net's own tracks tests.
+    check_typed07<TracksEvent07>(
+        .Added { name: "a", info: .Datagrams { info: DatagramsInfo07 { priority: 0 } } },
+        "00 06 01 01 61 02 80 00",
+    )?
+    check_typed07<TracksEvent07>(.Removed { kind: .Datagrams, name: "a" }, "01 03 01 01 61")?
+    check_typed07<TracksEvent07>(
+        .Added { name: "a", info: .Track { info: TrackInfo07 { priority: 0 } } },
+        "00 0a 00 01 61 06 80 00 00 00 00 00",
+    )?
+    check_typed07<TracksEvent07>(.Finished { kind: .Track, name: "a" }, "02 03 00 01 61")?
+    check_typed07<TracksEvent07>(.Synced, "04 00")?
+    check_typed07<TracksEvent07>(.Incomplete, "05 00")?
+    for text in ["00 03 02 01 61", "01 03 02 01 61", "02 03 02 01 61"] {
+        check_typed_refused07<TracksEvent07>(text, .InvalidRange)?
+    }
+    check_typed_refused07<TracksEvent07>("03 00", .UnknownMessage { kind: 3 })?
+    // The info's own length reaches past, or stops short of, the body.
+    check_typed_refused07<TracksEvent07>("00 06 01 01 61 03 80 00", .Truncated)?
+    check_typed_refused07<TracksEvent07>("00 06 01 01 61 01 80 00", .Truncated)?
+    check_typed_refused07<TracksEvent07>("00 07 01 01 61 02 80 00 00", .TrailingBytes)?
+}
+
+test "lite-07 datagrams" {
+    let out = std.bytes.Bytes.new()
+    encode_datagram_header07(mut out, 1, 2)
+    out.push_str("world")
+    assert out.view_of().eq(hex("00 01 02 776f726c64")?)
+    let got = decode_datagram07(out)?
+    assert got.subscribe_id == 1 && got.timestamp == 2
+    assert got.payload.eq(std.bytes.of_str("world"))
+    assert (try decode_datagram07(hex("01 01 02")?)).err() == .Some(.UnknownMessage { kind: 1 })
+    assert (try decode_datagram07(hex("00 01")?)).err() == .Some(.Truncated)
+    assert decode_datagram07(hex("00 01 02")?)?.payload.is_empty()
+}
+
+test "lite-07 messages are limited to 65535 bytes" {
+    let token = Vec.filled<u8>(65532, 7)
+    let out = std.bytes.Bytes.new()
+    // The token's own length takes 3 bytes.
+    encode_msg07(mut out, Auth07 { token: token.clone() })?
+    assert out.view_of()[..3].eq(hex("c0ffff")?)
+    token.push(7)
+    check_msg_unsendable07(Auth07 { token: move token }, .TooLarge)
+    check_msg_refused07<Auth07>("c10000", .TooLarge)?
+}
+
+priv fn w07_probe<M: Message07>(data: [u8]) -> bool {
+    let c = Cursor.new(data)
+    let result = try decode_msg07<M>(mut c)
+    assert c.pos() <= data.len()
+    if result is .Ok(message) {
+        // Whatever decodes can be sent on, and reads back.
+        let out = std.bytes.Bytes.new()
+        assert (try encode_msg07(mut out, message)).is_ok()
+        let again = Cursor.new(out)
+        assert (try decode_msg07<M>(mut again)).is_ok()
+        return true
+    }
+    false
+}
+
+priv fn w07_probe_typed<M: Typed07>(data: [u8]) -> bool {
+    let used: u64 = 0
+    let result = try Typed07.decode_wire07<M>(data, mut used)
+    assert used <= data.len()
+    if result is .Ok(message) {
+        let out = std.bytes.Bytes.new()
+        assert (try message.encode_wire07(mut out)).is_ok()
+        assert (try Typed07.decode_wire07<M>(out, mut used)).is_ok()
+        return true
+    }
+    false
+}
+
+test "random lite-07 input never traps and re-encodes when it decodes" (seed: u64) {
+    let state = (seed + 1) * 0x9e37_79b9
+    let decoded: u64 = 0
+    for _ in 0..1000u64 {
+        // A true length, then small bytes, which reach further than uniform ones.
+        let size = next_random(mut state) % 24
+        let body: Vec<u8> = [size.to_u8()]
+        for _ in 0..size {
+            let raw = next_random(mut state)
+            body.push(if raw & 0x700 == 0 { (raw & 255).to_u8() } else { (raw & 3).to_u8() })
+        }
+        let results = [
+            w07_probe<Setup07>(body),
+            w07_probe<Track07>(body),
+            w07_probe<TrackInfo07>(body),
+            w07_probe<Subscribe07>(body),
+            w07_probe<SubscribeUpdate07>(body),
+            w07_probe<GroupHeader07>(body),
+            w07_probe<Goaway07>(body),
+            w07_probe<Probe07>(body),
+            w07_probe<Auth07>(body),
+            w07_probe<Tracks07>(body),
+            w07_probe<Datagrams07>(body),
+            w07_probe<DatagramsUpdate07>(body),
+            w07_probe<DatagramsInfo07>(body),
+        ]
+        for ok in results { if ok { decoded += 1 } }
+        let _ = try decode_datagram07(body)
+        for kind in 0..12u64 {
+            let typed: Vec<u8> = [kind.to_u8()]
+            typed.append_copy(body)
+            if w07_probe_typed<Announce07>(typed) { decoded += 1 }
+            if w07_probe_typed<SubscribeReply07>(typed) { decoded += 1 }
+            if w07_probe_typed<AuthReply07>(typed) { decoded += 1 }
+            if w07_probe_typed<TracksEvent07>(typed) { decoded += 1 }
+        }
+    }
+    assert decoded > 100
+}

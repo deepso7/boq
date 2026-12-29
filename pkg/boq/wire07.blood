@@ -1,0 +1,1735 @@
+namespace boq
+
+// The moq-lite-07 wire, byte for byte as moq-net writes it.
+
+/// Longest broadcast identity.
+pub const MAX_IDENTITY_BYTES: u64 = 256
+/// Longest AUTH_ERROR reason.
+pub const MAX_REASON_BYTES: u64 = 8192
+/// Largest AUTH_OK expiry in milliseconds.
+pub const MAX_EXPIRES_MS: u64 = 0x1f_ffff_ffff_ffff
+/// Largest timestamp on a track with a timescale.
+pub const MAX_TIMESTAMP07: u64 = 0x1fff_ffff_ffff_ffff
+
+/// The first varint on a bidirectional stream.
+@derive(Copy, Eq, Show)
+pub enum BidiType07 {
+    Subscribe
+    Probe
+    Goaway
+    Track
+    Auth
+    Tracks
+    Datagrams
+    Unknown { raw: u64 }
+}
+
+pub fn BidiType07.from_u64(raw: u64) -> BidiType07 {
+    match raw {
+        2 => .Subscribe,
+        4 => .Probe,
+        5 => .Goaway,
+        6 => .Track,
+        7 => .Auth,
+        8 => .Tracks,
+        9 => .Datagrams,
+        _ => .Unknown { raw },
+    }
+}
+
+pub fn BidiType07.to_u64(value: BidiType07) -> u64 {
+    match value {
+        .Subscribe => 2,
+        .Probe => 4,
+        .Goaway => 5,
+        .Track => 6,
+        .Auth => 7,
+        .Tracks => 8,
+        .Datagrams => 9,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// The first varint on a unidirectional stream.
+@derive(Copy, Eq, Show)
+pub enum UniType07 {
+    Group
+    Setup
+    /// Everything one endpoint says about discovery and routing.
+    Announce
+    Unknown { raw: u64 }
+}
+
+pub fn UniType07.from_u64(raw: u64) -> UniType07 {
+    match raw {
+        0 => .Group,
+        1 => .Setup,
+        3 => .Announce,
+        _ => .Unknown { raw },
+    }
+}
+
+pub fn UniType07.to_u64(value: UniType07) -> u64 {
+    match value {
+        .Group => 0,
+        .Setup => 1,
+        .Announce => 3,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// Append a type varint, a length and the body. A failure leaves out unchanged.
+priv fn w07_push_typed(
+    mut out: std.bytes.Bytes,
+    kind: u64,
+    body: std.bytes.Bytes,
+) fails { CodecError } {
+    if body.len() > MAX_MESSAGE_BYTES { fail .TooLarge }
+    encode_varint07(mut out, kind)
+    encode_bytes07(mut out, body, MAX_MESSAGE_BYTES)?
+}
+
+priv fn w07_vec(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Shared fields.
+
+/// A forwarding node. A relay of 0 names no node and is refused both ways.
+@derive(Copy, Eq, Show)
+pub struct Node07 {
+    pub relay: u64
+    pub marked: bool = false
+}
+
+priv fn w07_encode_node(mut out: std.bytes.Bytes, node: Node07) fails { CodecError } {
+    if node.relay == 0 { fail .InvalidRange }
+    encode_varint07(mut out, node.relay)
+    encode_bool07(mut out, node.marked)
+}
+
+priv fn w07_decode_node(mut c: Cursor) -> Node07 fails { CodecError } {
+    let relay = decode_varint07(mut c)?
+    if relay == 0 { fail .InvalidRange }
+    Node07 { relay, marked: decode_bool07(mut c)? }
+}
+
+/// A node that holds sessions, which a marked one never does.
+priv fn w07_encode_session_node(mut out: std.bytes.Bytes, node: Node07) fails { CodecError } {
+    if node.marked { fail .InvalidRange }
+    w07_encode_node(mut out, node)?
+}
+
+priv fn w07_decode_session_node(mut c: Cursor) -> Node07 fails { CodecError } {
+    let node = w07_decode_node(mut c)?
+    if node.marked { fail .InvalidRange }
+    node
+}
+
+/// Names one continuous stream at a path: 1 to 256 bytes of UTF-8, and whether a
+/// session minted it for a route that carried none.
+@derive(Eq, Hash, Show)
+pub struct Identity07 {
+    pub text: str
+    pub minted: bool = false
+}
+
+priv fn w07_encode_identity(mut out: std.bytes.Bytes, identity: Identity07) fails { CodecError } {
+    if identity.text.is_empty() { fail .InvalidRange }
+    encode_str07(mut out, identity.text, MAX_IDENTITY_BYTES)?
+    encode_bool07(mut out, identity.minted)
+}
+
+priv fn w07_decode_identity(mut c: Cursor) -> Identity07 fails { CodecError } {
+    let text = decode_str07(mut c, MAX_IDENTITY_BYTES)?
+    let minted = decode_bool07(mut c)?
+    if text.is_empty() { fail .InvalidRange }
+    Identity07 { text: move text, minted }
+}
+
+/// What a request asks after: a broadcast, the identity it expects there, and the
+/// forwarding node whose claim it follows. None leaves the choice to the publisher.
+@derive(Eq)
+pub struct Target07 {
+    pub broadcast: Path
+    pub identity: Option<Identity07>
+    pub node: Option<Node07>
+}
+
+/// Any identity, through any node.
+pub fn Target07.any(move broadcast: Path) -> Target07 {
+    Target07 { broadcast: move broadcast, identity: .None, node: .None }
+}
+
+priv fn w07_encode_target(mut out: std.bytes.Bytes, target: Target07) fails { CodecError } {
+    encode_path07(mut out, target.broadcast)?
+    match target.identity {
+        .Some(identity) => w07_encode_identity(mut out, identity)?,
+        .None => {
+            encode_varint07(mut out, 0)
+            encode_bool07(mut out, false)
+        },
+    }
+    match target.node {
+        .Some(node) => w07_encode_node(mut out, node)?,
+        .None => encode_varint07(mut out, 0),
+    }
+}
+
+priv fn w07_decode_target(mut c: Cursor) -> Target07 fails { CodecError } {
+    let broadcast = decode_path07(mut c)?
+    let text = decode_str07(mut c, MAX_IDENTITY_BYTES)?
+    let minted = decode_bool07(mut c)?
+    let identity: Option<Identity07> = .None
+    if !text.is_empty() {
+        identity = .Some(Identity07 { text: move text, minted })
+    } else if minted {
+        fail .InvalidRange
+    }
+    let relay = decode_varint07(mut c)?
+    let node: Option<Node07> = .None
+    if relay != 0 { node = .Some(Node07 { relay, marked: decode_bool07(mut c)? }) }
+    Target07 { broadcast: move broadcast, identity: move identity, node }
+}
+
+/// None is 0 on the wire, for a track or datagram track without timestamps.
+priv fn w07_encode_timescale(mut out: std.bytes.Bytes, scale: Option<u64>) fails { CodecError } {
+    if scale is .Some(value) {
+        if value == 0 { fail .InvalidRange }
+        if value > MAX_VARINT { fail .TooLarge }
+    }
+    encode_varint07(mut out, scale ?? 0)
+}
+
+priv fn w07_decode_timescale(mut c: Cursor) -> Option<u64> fails { CodecError } {
+    let value = decode_varint07(mut c)?
+    if value > MAX_VARINT { fail .TooLarge }
+    if value == 0 { .None } else { .Some(value) }
+}
+
+// SETUP.
+
+@derive(Copy, Eq, Show)
+pub enum ProbeLevel07 {
+    None
+    /// Measures and reports bitrate or round-trip time.
+    Report
+    /// Can also pad the connection. Unknown levels read as this one.
+    Increase
+}
+
+/// The one direction a client intends to use. An unknown code means both directions,
+/// but still counts as sent, which a server never may.
+@derive(Copy, Eq, Show)
+pub enum Role07 {
+    Publisher
+    Subscriber
+    Unknown { raw: u64 }
+}
+
+/// The only message on a Setup Stream. The path and token can carry credentials, so
+/// this type has no Show.
+@derive(Eq)
+pub struct Setup07 {
+    pub probe: ProbeLevel07 = .None
+    /// Request path and query, from a client whose transport carries no URI.
+    pub path: Option<str> = .None
+    pub role: Option<Role07> = .None
+    /// The price of subscribing from the sender; None means 1, and 0 is refused.
+    pub cost: Option<u64> = .None
+    /// The sender's Node ID, never marked. This parameter was the Hop ID before lite-07.
+    pub node: Option<u64> = .None
+    pub implementation: Option<str> = .None
+    /// The client's credential, never empty.
+    pub token: Option<Vec<u8>> = .None
+    pub track_resync: bool = false
+    pub handover: bool = false
+    pub ietf: bool = false
+}
+
+priv const SETUP_PROBE: u64 = 1
+priv const SETUP_PATH: u64 = 2
+priv const SETUP_ROLE: u64 = 3
+priv const SETUP_COST: u64 = 4
+priv const SETUP_NODE: u64 = 5
+priv const SETUP_IMPLEMENTATION: u64 = 6
+priv const SETUP_TOKEN: u64 = 7
+priv const SETUP_TRACK_RESYNC: u64 = 8
+priv const SETUP_HANDOVER: u64 = 9
+priv const SETUP_IETF: u64 = 0x4945_5446
+
+priv fn w07_push_param(
+    mut out: std.bytes.Bytes,
+    mut count: u64,
+    id: u64,
+    value: [u8],
+) fails { CodecError } {
+    count += 1
+    encode_varint07(mut out, id)
+    encode_bytes07(mut out, value, MAX_MESSAGE_BYTES)?
+}
+
+priv fn w07_push_int_param(
+    mut out: std.bytes.Bytes,
+    mut count: u64,
+    id: u64,
+    value: u64,
+) fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    encode_varint07(mut body, value)
+    w07_push_param(mut out, mut count, id, body)?
+}
+
+/// A parameter value holding exactly one varint.
+priv fn w07_int_param(value: [u8]) -> u64 fails { CodecError } {
+    let c = Cursor.new(value)
+    let raw = decode_varint07(mut c)?
+    c.expect_end()?
+    raw
+}
+
+/// An extension offer has no value.
+priv fn w07_offer(value: [u8]) -> bool fails { CodecError } {
+    if !value.is_empty() { fail .TrailingBytes }
+    true
+}
+
+priv fn w07_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Accept RFC 3986 path and query bytes. Like moq-net, also accept a relative target
+/// whose first segment has no colon.
+priv fn w07_check_request_target(data: [u8]) fails { CodecError } {
+    let first_segment = true
+    for i in 0..data.len() {
+        let b = data[i]
+        let fits = match b {
+            b if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') => true,
+            '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' => true,
+            '*' | '+' | ',' | ';' | '=' | '@' => true,
+            ':' => !first_segment,
+            '/' | '?' => {
+                first_segment = false
+                true
+            },
+            '%' => data.len() - i > 2 && w07_is_hex(data[i + 1]) && w07_is_hex(data[i + 2]),
+            _ => false,
+        }
+        if !fits { fail .InvalidRange }
+    }
+}
+
+impl Message07 for Setup07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        let params = std.bytes.Bytes.new()
+        let count: u64 = 0
+        match m.probe {
+            .None => {},
+            .Report => w07_push_int_param(mut params, mut count, SETUP_PROBE, 1)?,
+            .Increase => w07_push_int_param(mut params, mut count, SETUP_PROBE, 2)?,
+        }
+        if m.path is .Some(path) {
+            let target = std.bytes.of_str(path)
+            w07_check_request_target(target)?
+            w07_push_param(mut params, mut count, SETUP_PATH, target)?
+        }
+        if m.role is .Some(role) {
+            let code: u64 = match role {
+                .Publisher => 1,
+                .Subscriber => 2,
+                .Unknown { raw } => raw,
+            }
+            w07_push_int_param(mut params, mut count, SETUP_ROLE, code)?
+        }
+        if m.cost is .Some(cost) {
+            if cost == 0 { fail .InvalidRange }
+            w07_push_int_param(mut params, mut count, SETUP_COST, cost)?
+        }
+        if m.node is .Some(relay) {
+            let node = std.bytes.Bytes.new()
+            w07_encode_node(mut node, Node07 { relay })?
+            w07_push_param(mut params, mut count, SETUP_NODE, node)?
+        }
+        if m.implementation is .Some(name) {
+            w07_push_param(mut params, mut count, SETUP_IMPLEMENTATION, std.bytes.of_str(name))?
+        }
+        if m.token is .Some(token) {
+            if token.is_empty() { fail .InvalidRange }
+            w07_push_param(mut params, mut count, SETUP_TOKEN, token)?
+        }
+        if m.track_resync { w07_push_param(mut params, mut count, SETUP_TRACK_RESYNC, [])? }
+        if m.handover { w07_push_param(mut params, mut count, SETUP_HANDOVER, [])? }
+        if m.ietf { w07_push_param(mut params, mut count, SETUP_IETF, [])? }
+        encode_varint07(mut out, count)
+        out.push_bytes(params)
+    }
+
+    /// Unknown parameters are skipped. A repeated ID is refused, unknown or not.
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let setup = Setup07 {}
+        let ids: Vec<u64> = []
+        for _ in 0..decode_varint07(mut c)? {
+            let id = decode_varint07(mut c)?
+            ids.push(id)
+            let value = decode_bytes07(mut c, MAX_MESSAGE_BYTES)?
+            match id {
+                SETUP_PROBE => {
+                    setup.probe = match w07_int_param(value)? {
+                        0 => .None,
+                        1 => .Report,
+                        _ => .Increase,
+                    }
+                },
+                SETUP_PATH => {
+                    w07_check_request_target(value)?
+                    setup.path = .Some(w07_text(value)?)
+                },
+                SETUP_ROLE => {
+                    let raw = w07_int_param(value)?
+                    setup.role = .Some(match raw {
+                        1 => .Publisher,
+                        2 => .Subscriber,
+                        _ => .Unknown { raw },
+                    })
+                },
+                SETUP_COST => {
+                    let cost = w07_int_param(value)?
+                    if cost == 0 { fail .InvalidRange }
+                    setup.cost = .Some(cost)
+                },
+                SETUP_NODE => {
+                    let field = Cursor.new(value)
+                    let node = w07_decode_session_node(mut field)?
+                    field.expect_end()?
+                    setup.node = .Some(node.relay)
+                },
+                SETUP_IMPLEMENTATION => setup.implementation = .Some(w07_text(value)?),
+                SETUP_TOKEN => {
+                    if value.is_empty() { fail .InvalidRange }
+                    setup.token = .Some(w07_vec(value))
+                },
+                SETUP_TRACK_RESYNC => setup.track_resync = w07_offer(value)?,
+                SETUP_HANDOVER => setup.handover = w07_offer(value)?,
+                SETUP_IETF => setup.ietf = w07_offer(value)?,
+                _ => {},
+            }
+        }
+        c.expect_end()?
+        // Sorted rather than hashed: the peer picks the IDs.
+        ids.sort_u64()
+        for i in 1..ids.len() {
+            if ids[i] == ids[i - 1] { fail .InvalidRange }
+        }
+        setup
+    }
+}
+
+priv fn w07_text(data: [u8]) -> str fails { CodecError } {
+    std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+// Announce Stream.
+
+/// A path suffix as it travels: the first keep segments of a base announcement's
+/// suffix, then rest. base counts back from the next Announce ID, so 1 is the latest
+/// Start; 0 names no base, and keep is then 0. Resolving it takes the stream's history.
+@derive(Eq)
+pub struct PathRef07 {
+    pub base: u64 = 0
+    pub keep: u64 = 0
+    pub rest: Path
+}
+
+/// A claim as it now stands. chain lists the relays it crossed, at most 31, none 0.
+@derive(Eq, Show)
+pub struct Claim07 {
+    pub epoch: u64
+    /// Costs above MAX_VARINT read as MAX_VARINT.
+    pub cost: u64
+    /// How many segments above the path the publisher claimed it.
+    pub above: u64
+    /// No route reaches the claim from the node that told it.
+    pub unavailable: bool = false
+    /// The way crosses a draining node.
+    pub draining: bool = false
+    /// The way crosses a marked session.
+    pub marked: bool = false
+    pub priority: i8
+    pub chain: Vec<u64>
+}
+
+/// ANNOUNCE_START: takes the stream's next Announce ID, counted from 0.
+@derive(Eq)
+pub struct AnnounceStart07 {
+    pub suffix: PathRef07
+    pub identity: Identity07
+    pub claim: Claim07
+}
+
+@derive(Eq)
+pub struct PrefixAdd07 {
+    pub prefix: Path
+    /// Also asks for paths with a segment that starts with a dot below the prefix.
+    pub hidden: bool
+}
+
+/// ANNOUNCE_REQUEST: edits the prefixes the sender wants. Each added prefix takes the
+/// next Prefix ID. The edit takes effect whole at the first message without more.
+@derive(Eq)
+pub struct AnnounceRequest07 {
+    pub more: bool = false
+    pub remove: Vec<u64>
+    pub add: Vec<PrefixAdd07>
+}
+
+@derive(Copy, Eq, Show)
+pub struct RouteHop07 {
+    pub node: Node07
+    pub session: u64
+}
+
+/// The sender's route to the node its path begins with: 1 to MAX_HOPS hops, of which
+/// only the first may be marked.
+@derive(Eq, Show)
+pub struct Route07 {
+    pub path: Vec<RouteHop07>
+    pub marked: bool = false
+    pub draining: bool = false
+    pub priority: i8
+    pub cost: u64
+}
+
+/// A message on the Announce Stream: a type varint, then a length-prefixed body.
+/// Floor, Route, RouteEnd, Dead and Drain pass only between endpoints that both sent a
+/// Node ID in SETUP; the session must refuse them otherwise.
+@derive(Eq)
+pub enum Announce07 {
+    Start { start: AnnounceStart07 }
+    /// The Announce ID is retired. lost says only the sender's way to the claim is gone.
+    End { id: u64, lost: bool }
+    Update { id: u64, claim: Claim07 }
+    /// Closes a batch of claims, complete as of the routed node's revision.
+    Floor { route_id: u64, revision: u64 }
+    /// The initial set under this Prefix ID was sent.
+    Synced { prefix_id: u64 }
+    Request { request: AnnounceRequest07 }
+    /// The peer's oldest unanswered edit takes effect here.
+    Ok
+    /// Takes the next Route ID, or replaces the route to the same node.
+    Route { route: Route07 }
+    RouteEnd { route_id: u64 }
+    /// The session hop names closed, which reached the node far.
+    Dead { hop: RouteHop07, far: Node07 }
+    /// Legacy: checked, ignored and never sent.
+    Drain { node: Node07 }
+}
+
+priv fn w07_flag(set: bool, bit: u8) -> u8 { if set { bit } else { 0 } }
+
+priv fn w07_encode_claim(mut out: std.bytes.Bytes, claim: Claim07) fails { CodecError } {
+    if claim.chain.len() >= MAX_HOPS { fail .TooManyHops }
+    encode_varint07(mut out, claim.cost)
+    encode_varint07(mut out, claim.above)
+    let flags = w07_flag(claim.unavailable, 1) | w07_flag(claim.draining, 2)
+    out.push_byte(flags | w07_flag(claim.marked, 4))
+    out.push_byte(priority_to_wire(claim.priority))
+    encode_varint07(mut out, claim.chain.len())
+    for relay in claim.chain {
+        if relay == 0 { fail .InvalidRange }
+        encode_varint07(mut out, relay)
+    }
+}
+
+priv fn w07_decode_claim(mut c: Cursor, epoch: u64) -> Claim07 fails { CodecError } {
+    let cost = std.num.min(decode_varint07(mut c)?, MAX_VARINT)
+    let above = decode_varint07(mut c)?
+    let flags = decode_u8(mut c)?
+    if flags > 7 { fail .InvalidStatus { status: flags } }
+    let priority = priority_from_wire(decode_u8(mut c)?)
+    let count = decode_varint07(mut c)?
+    if count >= MAX_HOPS { fail .TooManyHops }
+    let chain: Vec<u64> = []
+    for _ in 0..count {
+        let relay = decode_varint07(mut c)?
+        if relay == 0 { fail .InvalidRange }
+        chain.push(relay)
+    }
+    Claim07 {
+        epoch,
+        cost,
+        above,
+        unavailable: flags & 1 != 0,
+        draining: flags & 2 != 0,
+        marked: flags & 4 != 0,
+        priority,
+        chain: move chain,
+    }
+}
+
+priv fn w07_encode_route(mut out: std.bytes.Bytes, route: Route07) fails { CodecError } {
+    let count = route.path.len()
+    if count == 0 { fail .InvalidRange }
+    if count > MAX_HOPS { fail .TooManyHops }
+    encode_varint07(mut out, count)
+    for i in 0..count {
+        let hop = route.path[i]
+        if i > 0 && hop.node.marked { fail .InvalidRange }
+        w07_encode_node(mut out, hop.node)?
+        encode_varint07(mut out, hop.session)
+    }
+    out.push_byte(w07_flag(route.marked, 1) | w07_flag(route.draining, 2))
+    out.push_byte(priority_to_wire(route.priority))
+    encode_varint07(mut out, route.cost)
+}
+
+priv fn w07_decode_route(mut c: Cursor) -> Route07 fails { CodecError } {
+    let count = decode_varint07(mut c)?
+    if count == 0 { fail .InvalidRange }
+    if count > MAX_HOPS { fail .TooManyHops }
+    let path: Vec<RouteHop07> = []
+    for i in 0..count {
+        let node = w07_decode_node(mut c)?
+        if i > 0 && node.marked { fail .InvalidRange }
+        path.push(RouteHop07 { node, session: decode_varint07(mut c)? })
+    }
+    let flags = decode_u8(mut c)?
+    if flags > 3 { fail .InvalidStatus { status: flags } }
+    let priority = priority_from_wire(decode_u8(mut c)?)
+    let cost = decode_varint07(mut c)?
+    Route07 {
+        path: move path,
+        marked: flags & 1 != 0,
+        draining: flags & 2 != 0,
+        priority,
+        cost,
+    }
+}
+
+priv fn w07_encode_start(mut out: std.bytes.Bytes, start: AnnounceStart07) fails { CodecError } {
+    if start.suffix.base == 0 && start.suffix.keep != 0 { fail .InvalidRange }
+    encode_varint07(mut out, start.suffix.base)
+    encode_varint07(mut out, start.suffix.keep)
+    encode_path07(mut out, start.suffix.rest)?
+    w07_encode_identity(mut out, start.identity)?
+    encode_varint07(mut out, start.claim.epoch)
+    w07_encode_claim(mut out, start.claim)?
+}
+
+priv fn w07_decode_start(mut c: Cursor) -> AnnounceStart07 fails { CodecError } {
+    let base = decode_varint07(mut c)?
+    let keep = decode_varint07(mut c)?
+    if base == 0 && keep != 0 { fail .InvalidRange }
+    let rest = decode_path07(mut c)?
+    let identity = w07_decode_identity(mut c)?
+    let epoch = decode_varint07(mut c)?
+    let claim = w07_decode_claim(mut c, epoch)?
+    AnnounceStart07 {
+        suffix: PathRef07 { base, keep, rest: move rest },
+        identity: move identity,
+        claim: move claim,
+    }
+}
+
+priv fn w07_encode_request(
+    mut out: std.bytes.Bytes,
+    request: AnnounceRequest07,
+) fails { CodecError } {
+    encode_bool07(mut out, request.more)
+    w07_encode_ids(mut out, request.remove)
+    encode_varint07(mut out, request.add.len())
+    for add in request.add {
+        encode_path07(mut out, add.prefix)?
+        encode_bool07(mut out, add.hidden)
+    }
+}
+
+priv fn w07_decode_request(mut c: Cursor) -> AnnounceRequest07 fails { CodecError } {
+    let more = decode_bool07(mut c)?
+    let remove = w07_decode_ids(mut c)?
+    let add: Vec<PrefixAdd07> = []
+    for _ in 0..decode_varint07(mut c)? {
+        let prefix = decode_path07(mut c)?
+        add.push(PrefixAdd07 { prefix: move prefix, hidden: decode_bool07(mut c)? })
+    }
+    AnnounceRequest07 { more, remove: move remove, add: move add }
+}
+
+priv fn w07_encode_ids(mut out: std.bytes.Bytes, ids: Vec<u64>) {
+    encode_varint07(mut out, ids.len())
+    for id in ids { encode_varint07(mut out, id) }
+}
+
+/// Never preallocates: the body's bytes bound the list, whatever count it claims.
+priv fn w07_decode_ids(mut c: Cursor) -> Vec<u64> fails { CodecError } {
+    let ids: Vec<u64> = []
+    for _ in 0..decode_varint07(mut c)? { ids.push(decode_varint07(mut c)?) }
+    ids
+}
+
+/// Append a typed message. A failure leaves out unchanged.
+pub fn Announce07.encode(m: Announce07, mut out: std.bytes.Bytes) fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    let kind: u64 = match m {
+        .Start { start } => {
+            w07_encode_start(mut body, start)?
+            0
+        },
+        .End { id, lost } => {
+            encode_varint07(mut body, id)
+            encode_bool07(mut body, lost)
+            1
+        },
+        .Update { id, claim } => {
+            encode_varint07(mut body, id)
+            encode_varint07(mut body, claim.epoch)
+            w07_encode_claim(mut body, claim)?
+            2
+        },
+        .Floor { route_id, revision } => {
+            encode_varint07(mut body, route_id)
+            encode_varint07(mut body, revision)
+            3
+        },
+        .Synced { prefix_id } => {
+            encode_varint07(mut body, prefix_id)
+            4
+        },
+        .Request { request } => {
+            w07_encode_request(mut body, request)?
+            5
+        },
+        .Ok => 6,
+        .Route { route } => {
+            w07_encode_route(mut body, route)?
+            7
+        },
+        .RouteEnd { route_id } => {
+            encode_varint07(mut body, route_id)
+            8
+        },
+        .Dead { hop, far } => {
+            w07_encode_session_node(mut body, hop.node)?
+            encode_varint07(mut body, hop.session)
+            w07_encode_session_node(mut body, far)?
+            9
+        },
+        .Drain { node } => {
+            w07_encode_session_node(mut body, node)?
+            10
+        },
+    }
+    w07_push_typed(mut out, kind, body)?
+}
+
+/// Read a typed message, with the failure rules of decode_msg07.
+pub fn Announce07.decode(mut c: Cursor) -> Announce07 fails { CodecError } {
+    let probe = c
+    let kind = decode_varint07(mut probe)?
+    if kind > 10 { fail .UnknownMessage { kind } }
+    let message = Announce07.decode_payload(kind, decode_bytes07(mut probe, MAX_MESSAGE_BYTES)?)?
+    c.at = probe.at
+    message
+}
+
+/// Read a message from the type and complete body MsgDecoder07 yields.
+pub fn Announce07.decode_payload(kind: u64, body: [u8]) -> Announce07 fails { CodecError } {
+    let c = Cursor.new(body)
+    let message = w07_decode_announce(kind, mut c) catch { e => fail complete(e) }
+    c.expect_end()?
+    message
+}
+
+priv fn w07_decode_announce(kind: u64, mut c: Cursor) -> Announce07 fails { CodecError } {
+    match kind {
+        0 => .Start { start: w07_decode_start(mut c)? },
+        1 => {
+            let id = decode_varint07(mut c)?
+            .End { id, lost: decode_bool07(mut c)? }
+        },
+        2 => {
+            let id = decode_varint07(mut c)?
+            let epoch = decode_varint07(mut c)?
+            .Update { id, claim: w07_decode_claim(mut c, epoch)? }
+        },
+        3 => {
+            let route_id = decode_varint07(mut c)?
+            .Floor { route_id, revision: decode_varint07(mut c)? }
+        },
+        4 => .Synced { prefix_id: decode_varint07(mut c)? },
+        5 => .Request { request: w07_decode_request(mut c)? },
+        6 => .Ok,
+        7 => .Route { route: w07_decode_route(mut c)? },
+        8 => .RouteEnd { route_id: decode_varint07(mut c)? },
+        9 => {
+            let node = w07_decode_session_node(mut c)?
+            let session = decode_varint07(mut c)?
+            let far = w07_decode_session_node(mut c)?
+            .Dead { hop: RouteHop07 { node, session }, far }
+        },
+        10 => .Drain { node: w07_decode_session_node(mut c)? },
+        _ => fail .UnknownMessage { kind },
+    }
+}
+
+// Track Stream.
+
+/// Asks for a track's TrackInfo07.
+@derive(Eq)
+pub struct Track07 {
+    pub target: Target07
+    pub track: str
+}
+
+impl Message07 for Track07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        w07_encode_target(mut out, m.target)?
+        encode_str07(mut out, m.track, MAX_MESSAGE_BYTES)?
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let target = w07_decode_target(mut c)?
+        let track = decode_str07(mut c, MAX_MESSAGE_BYTES)?
+        c.expect_end()?
+        Track07 { target: move target, track: move track }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compression07 { None, Deflate }
+
+/// A track's fixed properties.
+@derive(Copy, Eq, Show)
+pub struct TrackInfo07 {
+    pub priority: i8
+    /// How long the publisher keeps a group once a newer one arrives; None for no limit.
+    pub max_age_ms: Option<u64> = .None
+    /// Timestamp units per second, 1 to MAX_VARINT. None means frames carry no
+    /// timestamps, and each takes its group's key.
+    pub timescale: Option<u64> = .None
+    /// When a reader asks for a new group; None never does.
+    pub refresh_ratio: Option<u32> = .None
+    pub refresh_interval_ms: Option<u64> = .None
+    pub compression: Compression07 = .None
+}
+
+impl Message07 for TrackInfo07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        out.push_byte(priority_to_wire(m.priority))
+        encode_opt07(mut out, m.max_age_ms)?
+        w07_encode_timescale(mut out, m.timescale)?
+        let ratio: Option<u64> = match m.refresh_ratio {
+            .Some(ratio) => .Some(ratio.to_u64()),
+            .None => .None,
+        }
+        encode_opt07(mut out, ratio)?
+        encode_opt07(mut out, m.refresh_interval_ms)?
+        encode_varint07(mut out, if m.compression is .Deflate { 1 } else { 0 })
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let priority = priority_from_wire(decode_u8(mut c)?)
+        let max_age_ms = decode_opt07(mut c)?
+        let timescale = w07_decode_timescale(mut c)?
+        let refresh_ratio: Option<u32> = match decode_opt07(mut c)? {
+            .Some(ratio) => {
+                if ratio > 0xffff_ffff { fail .TooLarge }
+                .Some(ratio.to_u32())
+            },
+            .None => .None,
+        }
+        let refresh_interval_ms = decode_opt07(mut c)?
+        let compression: Compression07 = match decode_varint07(mut c)? {
+            0 => .None,
+            1 => .Deflate,
+            _ => fail .InvalidRange,
+        }
+        c.expect_end()?
+        TrackInfo07 {
+            priority,
+            max_age_ms,
+            timescale,
+            refresh_ratio,
+            refresh_interval_ms,
+            compression,
+        }
+    }
+}
+
+// Subscribe Stream.
+
+/// Which pending group goes out first.
+@derive(Copy, Eq, Show)
+pub enum GroupOrder07 { Descending, Ascending }
+
+/// One end of a range. Live and Joined are starts only.
+@derive(Copy, Eq, Show)
+pub enum Anchor07 {
+    /// The group containing this time in the track's timescale, included as an end.
+    Time { time: u64 }
+    /// This exact group and frame, excluded as an end.
+    Position { group: u64, frame: u64 }
+    /// The live edge and every group within max_age_ms of it; None for no limit.
+    /// latest joins at the newest group alone, and goes with a max_age_ms of 0.
+    Live { latest: bool, max_age_ms: Option<u64> }
+    /// A live join that an earlier subscription already placed here.
+    Joined { group: u64, frame: u64, max_age_ms: Option<u64> }
+}
+
+/// A span of a track. No start is the oldest group the publisher keeps; no end follows
+/// the live edge.
+@derive(Eq, Show)
+pub struct SubRange07 {
+    pub priority: i8 = 0
+    pub order: GroupOrder07 = .Descending
+    pub start: Option<Anchor07> = .None
+    pub end: Option<Anchor07> = .None
+}
+
+/// The live subscription a Subscribe07 takes over from. Only for a peer whose SETUP
+/// offered handover.
+@derive(Copy, Eq, Show)
+pub struct Continues07 {
+    pub id: u64
+    /// The first group the subscriber also counts from the old subscription's streams.
+    pub from_group: u64
+}
+
+/// Request a track's groups. The ranges take Range IDs from 0 in order.
+@derive(Eq)
+pub struct Subscribe07 {
+    pub id: u64
+    pub target: Target07
+    pub track: str
+    /// Never empty.
+    pub ranges: Vec<SubRange07>
+    /// Deliver each frame as its header alone.
+    pub meta: bool = false
+    pub continues: Option<Continues07> = .None
+}
+
+priv fn w07_encode_policy(mut out: std.bytes.Bytes, priority: i8, order: GroupOrder07) {
+    out.push_byte(priority_to_wire(priority))
+    encode_bool07(mut out, order is .Ascending)
+}
+
+priv fn w07_decode_order(mut c: Cursor) -> GroupOrder07 fails { CodecError } {
+    if decode_bool07(mut c)? { .Ascending } else { .Descending }
+}
+
+priv fn w07_encode_anchor(
+    mut out: std.bytes.Bytes,
+    anchor: Option<Anchor07>,
+    is_end: bool,
+) fails { CodecError } {
+    let .Some(point) = anchor else {
+        encode_varint07(mut out, 0)
+        return
+    }
+    match point {
+        .Time { time } => {
+            encode_varint07(mut out, 1)
+            encode_varint07(mut out, time)
+        },
+        .Position { group, frame } => {
+            encode_varint07(mut out, 2)
+            encode_varint07(mut out, group)
+            encode_varint07(mut out, frame)
+        },
+        .Live { latest, max_age_ms } => {
+            if is_end { fail .InvalidRange }
+            encode_varint07(mut out, 3)
+            encode_bool07(mut out, latest)
+            encode_opt07(mut out, max_age_ms)?
+        },
+        .Joined { group, frame, max_age_ms } => {
+            if is_end { fail .InvalidRange }
+            encode_varint07(mut out, 4)
+            encode_varint07(mut out, group)
+            encode_varint07(mut out, frame)
+            encode_opt07(mut out, max_age_ms)?
+        },
+    }
+}
+
+priv fn w07_decode_anchor(mut c: Cursor, is_end: bool) -> Option<Anchor07> fails { CodecError } {
+    let kind = decode_varint07(mut c)?
+    if kind > (if is_end { 2 } else { 4 }) { fail .InvalidRange }
+    let anchor: Anchor07 = match kind {
+        0 => return .None,
+        1 => .Time { time: decode_varint07(mut c)? },
+        2 => {
+            let group = decode_varint07(mut c)?
+            .Position { group, frame: decode_varint07(mut c)? }
+        },
+        3 => {
+            // The retired Min Age. Only a value of 0 ms still means anything.
+            let latest = decode_opt07(mut c)? == .Some(0)
+            .Live { latest, max_age_ms: decode_opt07(mut c)? }
+        },
+        _ => {
+            let group = decode_varint07(mut c)?
+            let frame = decode_varint07(mut c)?
+            .Joined { group, frame, max_age_ms: decode_opt07(mut c)? }
+        },
+    }
+    .Some(anchor)
+}
+
+priv fn w07_encode_ranges(mut out: std.bytes.Bytes, ranges: Vec<SubRange07>) fails { CodecError } {
+    encode_varint07(mut out, ranges.len())
+    for range in ranges {
+        w07_encode_policy(mut out, range.priority, range.order)
+        w07_encode_anchor(mut out, range.start, false)?
+        w07_encode_anchor(mut out, range.end, true)?
+    }
+}
+
+priv fn w07_decode_ranges(mut c: Cursor) -> Vec<SubRange07> fails { CodecError } {
+    let ranges: Vec<SubRange07> = []
+    for _ in 0..decode_varint07(mut c)? {
+        let priority = priority_from_wire(decode_u8(mut c)?)
+        let order = w07_decode_order(mut c)?
+        let start = w07_decode_anchor(mut c, false)?
+        let end = w07_decode_anchor(mut c, true)?
+        ranges.push(SubRange07 { priority, order, start, end })
+    }
+    ranges
+}
+
+impl Message07 for Subscribe07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        if m.ranges.is_empty() { fail .InvalidRange }
+        encode_varint07(mut out, m.id)
+        w07_encode_target(mut out, m.target)?
+        encode_str07(mut out, m.track, MAX_MESSAGE_BYTES)?
+        w07_encode_ranges(mut out, m.ranges)?
+        encode_bool07(mut out, m.meta)
+        if m.continues is .Some(old) {
+            encode_varint07(mut out, old.id)
+            encode_varint07(mut out, old.from_group)
+        }
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let id = decode_varint07(mut c)?
+        let target = w07_decode_target(mut c)?
+        let track = decode_str07(mut c, MAX_MESSAGE_BYTES)?
+        let ranges = w07_decode_ranges(mut c)?
+        if ranges.is_empty() { fail .InvalidRange }
+        let meta = decode_bool07(mut c)?
+        let continues: Option<Continues07> = .None
+        if !c.is_empty() {
+            let old = decode_varint07(mut c)?
+            continues = .Some(Continues07 { id: old, from_group: decode_varint07(mut c)? })
+        }
+        c.expect_end()?
+        Subscribe07 {
+            id,
+            target: move target,
+            track: move track,
+            ranges: move ranges,
+            meta,
+            continues,
+        }
+    }
+}
+
+/// Gives a live range a new policy, and a live join a new max age, without moving its
+/// start. max_age_ms is None for any other range.
+@derive(Copy, Eq, Show)
+pub struct Retune07 {
+    pub range_id: u64
+    pub priority: i8 = 0
+    pub order: GroupOrder07 = .Descending
+    pub max_age_ms: Option<u64> = .None
+}
+
+/// Edits a live subscription's ranges: remove, then retune, then add, each added range
+/// taking the next Range ID. Whether the Range IDs are live is for the session to check.
+@derive(Eq, Show)
+pub struct SubscribeUpdate07 {
+    pub remove: Vec<u64>
+    pub add: Vec<SubRange07>
+    pub retune: Vec<Retune07>
+    /// Asks for this group or a later one.
+    pub wanted_group: Option<u64> = .None
+}
+
+impl Message07 for SubscribeUpdate07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        w07_encode_ids(mut out, m.remove)
+        w07_encode_ranges(mut out, m.add)?
+        encode_varint07(mut out, m.retune.len())
+        for retune in m.retune {
+            encode_varint07(mut out, retune.range_id)
+            w07_encode_policy(mut out, retune.priority, retune.order)
+            encode_opt07(mut out, retune.max_age_ms)?
+        }
+        encode_opt07(mut out, m.wanted_group)?
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let remove = w07_decode_ids(mut c)?
+        let add = w07_decode_ranges(mut c)?
+        let retune: Vec<Retune07> = []
+        for _ in 0..decode_varint07(mut c)? {
+            let range_id = decode_varint07(mut c)?
+            let priority = priority_from_wire(decode_u8(mut c)?)
+            let order = w07_decode_order(mut c)?
+            retune.push(Retune07 { range_id, priority, order, max_age_ms: decode_opt07(mut c)? })
+        }
+        let wanted_group = decode_opt07(mut c)?
+        c.expect_end()?
+        SubscribeUpdate07 { remove: move remove, add: move add, retune: move retune, wanted_group }
+    }
+}
+
+/// What the publisher knows of the track's newest position.
+@derive(Copy, Eq, Show)
+pub enum Edge07 {
+    Unknown
+    /// The track has no group yet.
+    Empty
+    /// The newest group and its last frame so far. ended says no frame follows it.
+    Largest { group: u64, frame: u64, ended: bool }
+}
+
+/// A publisher's answer on a subscribe stream: a type varint, then a length-prefixed
+/// body. Spans hold at least one group, and end is excluded.
+@derive(Copy, Eq, Show)
+pub enum SubscribeReply07 {
+    /// The track ends before this group.
+    End { group: u64 }
+    /// This subscription will not deliver these groups, which says nothing about others.
+    Drop { start: u64, end: u64 }
+    /// No group will ever start here.
+    Skip { start: u64, end: u64 }
+    /// Where the range's delivery starts, or None when no group is there.
+    Start { range_id: u64, start: Option<u64>, largest: Edge07 }
+    /// These groups went stale under max_age_ms.
+    Old { start: u64, end: u64, max_age_ms: u64 }
+}
+
+@derive(Copy)
+priv struct W07Span { start: u64, end: u64 }
+
+priv fn w07_encode_span(mut out: std.bytes.Bytes, start: u64, end: u64) fails { CodecError } {
+    if start >= end { fail .InvalidRange }
+    encode_varint07(mut out, start)
+    encode_varint07(mut out, end)
+}
+
+priv fn w07_decode_span(mut c: Cursor) -> W07Span fails { CodecError } {
+    let start = decode_varint07(mut c)?
+    let end = decode_varint07(mut c)?
+    if start >= end { fail .InvalidRange }
+    W07Span { start, end }
+}
+
+/// Append a typed reply. A failure leaves out unchanged.
+pub fn SubscribeReply07.encode(
+    reply: SubscribeReply07,
+    mut out: std.bytes.Bytes,
+) fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    let kind: u64 = match reply {
+        .End { group } => {
+            encode_varint07(mut body, group)
+            1
+        },
+        .Drop { start, end } => {
+            w07_encode_span(mut body, start, end)?
+            2
+        },
+        .Skip { start, end } => {
+            w07_encode_span(mut body, start, end)?
+            3
+        },
+        .Start { range_id, start, largest } => {
+            encode_varint07(mut body, range_id)
+            encode_opt07(mut body, start)?
+            match largest {
+                .Unknown => body.push_byte(0),
+                .Empty => body.push_byte(1),
+                .Largest { group, frame, ended } => {
+                    body.push_byte(2)
+                    encode_varint07(mut body, group)
+                    encode_varint07(mut body, frame)
+                    encode_bool07(mut body, ended)
+                },
+            }
+            4
+        },
+        .Old { start, end, max_age_ms } => {
+            w07_encode_span(mut body, start, end)?
+            encode_varint07(mut body, max_age_ms)
+            5
+        },
+    }
+    w07_push_typed(mut out, kind, body)?
+}
+
+/// Read a typed reply, with the failure rules of decode_msg07.
+pub fn SubscribeReply07.decode(mut c: Cursor) -> SubscribeReply07 fails { CodecError } {
+    let probe = c
+    let kind = decode_varint07(mut probe)?
+    if kind == 0 || kind > 5 { fail .UnknownMessage { kind } }
+    let body = decode_bytes07(mut probe, MAX_MESSAGE_BYTES)?
+    let reply = SubscribeReply07.decode_payload(kind, body)?
+    c.at = probe.at
+    reply
+}
+
+/// Read a reply from the type and complete body MsgDecoder07 yields.
+pub fn SubscribeReply07.decode_payload(
+    kind: u64,
+    body: [u8],
+) -> SubscribeReply07 fails { CodecError } {
+    let c = Cursor.new(body)
+    let reply = w07_decode_reply(kind, mut c) catch { e => fail complete(e) }
+    c.expect_end()?
+    reply
+}
+
+priv fn w07_decode_reply(kind: u64, mut c: Cursor) -> SubscribeReply07 fails { CodecError } {
+    match kind {
+        1 => .End { group: decode_varint07(mut c)? },
+        2 => {
+            let W07Span { start, end } = w07_decode_span(mut c)?
+            .Drop { start, end }
+        },
+        3 => {
+            let W07Span { start, end } = w07_decode_span(mut c)?
+            .Skip { start, end }
+        },
+        4 => {
+            let range_id = decode_varint07(mut c)?
+            let start = decode_opt07(mut c)?
+            .Start { range_id, start, largest: w07_decode_edge(mut c)? }
+        },
+        5 => {
+            let W07Span { start, end } = w07_decode_span(mut c)?
+            .Old { start, end, max_age_ms: decode_varint07(mut c)? }
+        },
+        _ => fail .UnknownMessage { kind },
+    }
+}
+
+priv fn w07_decode_edge(mut c: Cursor) -> Edge07 fails { CodecError } {
+    let status = decode_u8(mut c)?
+    match status {
+        0 => .Unknown,
+        1 => .Empty,
+        2 => {
+            let group = decode_varint07(mut c)?
+            let frame = decode_varint07(mut c)?
+            .Largest { group, frame, ended: decode_bool07(mut c)? }
+        },
+        _ => fail .InvalidStatus { status },
+    }
+}
+
+// Group Stream.
+
+/// Opens a group stream. frame_start is the index of the stream's first frame.
+@derive(Copy, Eq, Show)
+pub struct GroupHeader07 {
+    pub subscribe_id: u64
+    pub group_key: u64
+    pub frame_start: u64 = 0
+}
+
+impl Message07 for GroupHeader07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        encode_varint07(mut out, m.subscribe_id)
+        encode_varint07(mut out, m.group_key)
+        encode_varint07(mut out, m.frame_start)
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let subscribe_id = decode_varint07(mut c)?
+        let group_key = decode_varint07(mut c)?
+        let frame_start = decode_varint07(mut c)?
+        c.expect_end()?
+        GroupHeader07 { subscribe_id, group_key, frame_start }
+    }
+}
+
+/// Append a frame header; size payload bytes follow it, or none on a metadata
+/// subscription. delta is GroupClock07.encode_delta on a track with a timescale, else
+/// None. inflated is the decompressed size on a compressed track, else None.
+pub fn encode_frame_header07(
+    mut out: std.bytes.Bytes,
+    size: u64,
+    delta: Option<u64>,
+    inflated: Option<u64>,
+) fails { CodecError } {
+    // 0 is GROUP_END, so the size travels plus one.
+    encode_opt07(mut out, .Some(size))?
+    if delta is .Some(value) { encode_varint07(mut out, value) }
+    if inflated is .Some(value) { encode_varint07(mut out, value) }
+}
+
+/// Append GROUP_END, which says the group is whole. FIN follows it. A bare FIN instead
+/// closes the group incomplete. delta is GroupClock07.encode_end.
+pub fn encode_group_end07(mut out: std.bytes.Bytes, delta: u64) {
+    encode_varint07(mut out, 0)
+    encode_varint07(mut out, delta)
+}
+
+/// The times one group stream counts from. A group starts at its key, which is frame
+/// 0's timestamp, so frame 0 carries no delta. Every other frame carries an unsigned
+/// delta from the one before, or from the key when it opens the stream.
+@derive(Copy, Eq, Show)
+pub struct GroupClock07 {
+    priv prev: u64
+    priv implicit: bool
+}
+
+pub fn GroupClock07.new(group_key: u64, frame_start: u64) -> GroupClock07 {
+    GroupClock07 { prev: group_key, implicit: frame_start == 0 }
+}
+
+/// Whether the next frame carries a delta.
+pub fn GroupClock07.has_delta(c: GroupClock07) -> bool { !c.implicit }
+
+/// The delta of the next frame, None for frame 0. Fails InvalidRange when time runs
+/// backwards or frame 0 is not at the group's key.
+pub fn GroupClock07.encode_delta(
+    mut c: GroupClock07,
+    timestamp: u64,
+) -> Option<u64> fails { CodecError } {
+    if timestamp > MAX_TIMESTAMP07 { fail .TooLarge }
+    if timestamp < c.prev || (c.implicit && timestamp != c.prev) { fail .InvalidRange }
+    let delta: Option<u64> = if c.implicit { .None } else { .Some(timestamp - c.prev) }
+    c = GroupClock07 { prev: timestamp, implicit: false }
+    delta
+}
+
+/// The timestamp of the next frame. Pass 0 when has_delta is false.
+pub fn GroupClock07.decode_delta(mut c: GroupClock07, delta: u64) -> u64 fails { CodecError } {
+    let timestamp = c.decode_end(delta)?
+    if timestamp > MAX_TIMESTAMP07 { fail .TooLarge }
+    c = GroupClock07 { prev: timestamp, implicit: false }
+    timestamp
+}
+
+/// GROUP_END's delta for a group whose content stands until end.
+pub fn GroupClock07.encode_end(c: GroupClock07, end: u64) -> u64 fails { CodecError } {
+    if end < c.prev { fail .InvalidRange }
+    end - c.prev
+}
+
+pub fn GroupClock07.decode_end(c: GroupClock07, delta: u64) -> u64 fails { CodecError } {
+    if delta > std.u64.MAX - c.prev { fail .TooLarge }
+    c.prev + delta
+}
+
+// Goaway, Probe and Auth streams.
+
+/// Ask the peer to leave, optionally for another URI. The URI can carry credentials,
+/// so this type has no Show.
+@derive(Eq)
+pub struct Goaway07 {
+    pub uri: str
+}
+
+impl Message07 for Goaway07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        encode_str07(mut out, m.uri, MAX_GOAWAY_URI_BYTES)?
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let uri = decode_str07(mut c, MAX_GOAWAY_URI_BYTES)?
+        c.expect_end()?
+        Goaway07 { uri: move uri }
+    }
+}
+
+/// A bitrate and round-trip time, or a target bitrate from the subscriber. The wire
+/// has no known 0, so Some(0) goes out as 1.
+@derive(Copy, Eq, Show)
+pub struct Probe07 {
+    pub bitrate: Option<u64>
+    pub rtt: Option<u64>
+}
+
+priv fn w07_encode_known(mut out: std.bytes.Bytes, value: Option<u64>) {
+    let raw = match value {
+        .Some(v) => std.num.max(v, 1),
+        .None => 0,
+    }
+    encode_varint07(mut out, raw)
+}
+
+priv fn w07_decode_known(mut c: Cursor) -> Option<u64> fails { CodecError } {
+    let raw = decode_varint07(mut c)?
+    if raw == 0 { .None } else { .Some(raw) }
+}
+
+impl Message07 for Probe07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        w07_encode_known(mut out, m.bitrate)
+        w07_encode_known(mut out, m.rtt)
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let bitrate = w07_decode_known(mut c)?
+        let rtt = w07_decode_known(mut c)?
+        c.expect_end()?
+        Probe07 { bitrate, rtt }
+    }
+}
+
+/// Presents a token. An empty one stands for the connection's own credential. No Show,
+/// so a token never reaches a log.
+@derive(Eq)
+pub struct Auth07 {
+    pub token: Vec<u8>
+}
+
+impl Message07 for Auth07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        encode_bytes07(mut out, m.token, MAX_MESSAGE_BYTES)?
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let token = w07_vec(decode_bytes07(mut c, MAX_MESSAGE_BYTES)?)
+        c.expect_end()?
+        Auth07 { token: move token }
+    }
+}
+
+/// The acceptor's answer: a type varint, then a length-prefixed body.
+@derive(Eq)
+pub enum AuthReply07 {
+    /// The prefixes the presenter may publish under and subscribe to, as listed: they
+    /// may overlap. The empty prefix covers every path and an empty list none. An
+    /// expires_ms of None never lapses, and Some(0) goes out as 1.
+    Ok { publish: Vec<Path>, subscribe: Vec<Path>, expires_ms: Option<u64> }
+    /// Refuses or revokes the token with a session error code.
+    Error { code: u32, reason: str }
+}
+
+/// A grant takes no wildcard, so a star is refused rather than read as a name.
+priv fn w07_check_grant(prefix: Path) fails { CodecError } {
+    if prefix.as_str().contains("*") { fail .InvalidRange }
+}
+
+priv fn w07_encode_grants(mut out: std.bytes.Bytes, grants: Vec<Path>) fails { CodecError } {
+    encode_varint07(mut out, grants.len())
+    for prefix in grants {
+        w07_check_grant(prefix)?
+        encode_path07(mut out, prefix)?
+    }
+}
+
+priv fn w07_decode_grants(mut c: Cursor) -> Vec<Path> fails { CodecError } {
+    let grants: Vec<Path> = []
+    for _ in 0..decode_varint07(mut c)? {
+        let prefix = decode_path07(mut c)?
+        w07_check_grant(prefix)?
+        grants.push(move prefix)
+    }
+    grants
+}
+
+/// Append a typed reply. A failure leaves out unchanged.
+pub fn AuthReply07.encode(reply: AuthReply07, mut out: std.bytes.Bytes) fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    let kind: u64 = match reply {
+        .Ok { publish, subscribe, expires_ms } => {
+            w07_encode_grants(mut body, publish)?
+            w07_encode_grants(mut body, subscribe)?
+            if (expires_ms ?? 0) > MAX_EXPIRES_MS { fail .TooLarge }
+            w07_encode_known(mut body, expires_ms)
+            0
+        },
+        .Error { code, reason } => {
+            encode_varint07(mut body, code.to_u64())
+            encode_str07(mut body, reason, MAX_REASON_BYTES)?
+            1
+        },
+    }
+    w07_push_typed(mut out, kind, body)?
+}
+
+/// Read a typed reply, with the failure rules of decode_msg07.
+pub fn AuthReply07.decode(mut c: Cursor) -> AuthReply07 fails { CodecError } {
+    let probe = c
+    let kind = decode_varint07(mut probe)?
+    if kind > 1 { fail .UnknownMessage { kind } }
+    let body = decode_bytes07(mut probe, MAX_MESSAGE_BYTES)?
+    let reply = AuthReply07.decode_payload(kind, body)?
+    c.at = probe.at
+    reply
+}
+
+/// Read a reply from the type and complete body MsgDecoder07 yields.
+pub fn AuthReply07.decode_payload(kind: u64, body: [u8]) -> AuthReply07 fails { CodecError } {
+    let c = Cursor.new(body)
+    let reply = w07_decode_auth(kind, mut c) catch { e => fail complete(e) }
+    c.expect_end()?
+    reply
+}
+
+priv fn w07_decode_auth(kind: u64, mut c: Cursor) -> AuthReply07 fails { CodecError } {
+    match kind {
+        0 => {
+            let publish = w07_decode_grants(mut c)?
+            let subscribe = w07_decode_grants(mut c)?
+            let expires_ms = w07_decode_known(mut c)?
+            if (expires_ms ?? 0) > MAX_EXPIRES_MS { fail .TooLarge }
+            .Ok { publish: move publish, subscribe: move subscribe, expires_ms }
+        },
+        1 => {
+            let code = decode_varint07(mut c)?
+            if code > 0xffff_ffff { fail .TooLarge }
+            .Error { code: code.to_u32(), reason: decode_str07(mut c, MAX_REASON_BYTES)? }
+        },
+        _ => fail .UnknownMessage { kind },
+    }
+}
+
+// Datagrams Stream and QUIC datagrams.
+
+/// Subscribe to a datagram track, live from now.
+@derive(Eq)
+pub struct Datagrams07 {
+    /// Shares its numbering with Subscribe07.id.
+    pub id: u64
+    pub target: Target07
+    pub track: str
+    pub priority: i8
+}
+
+impl Message07 for Datagrams07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        encode_varint07(mut out, m.id)
+        w07_encode_target(mut out, m.target)?
+        encode_str07(mut out, m.track, MAX_MESSAGE_BYTES)?
+        out.push_byte(priority_to_wire(m.priority))
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let id = decode_varint07(mut c)?
+        let target = w07_decode_target(mut c)?
+        let track = decode_str07(mut c, MAX_MESSAGE_BYTES)?
+        let priority = priority_from_wire(decode_u8(mut c)?)
+        c.expect_end()?
+        Datagrams07 { id, target: move target, track: move track, priority }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DatagramsUpdate07 {
+    pub priority: i8
+}
+
+impl Message07 for DatagramsUpdate07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        out.push_byte(priority_to_wire(m.priority))
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let priority = priority_from_wire(decode_u8(mut c)?)
+        c.expect_end()?
+        DatagramsUpdate07 { priority }
+    }
+}
+
+/// The publisher's answer to Datagrams07. See TrackInfo07.timescale.
+@derive(Copy, Eq, Show)
+pub struct DatagramsInfo07 {
+    pub priority: i8
+    pub timescale: Option<u64> = .None
+}
+
+impl Message07 for DatagramsInfo07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        out.push_byte(priority_to_wire(m.priority))
+        w07_encode_timescale(mut out, m.timescale)?
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let priority = priority_from_wire(decode_u8(mut c)?)
+        let timescale = w07_decode_timescale(mut c)?
+        c.expect_end()?
+        DatagramsInfo07 { priority, timescale }
+    }
+}
+
+/// One QUIC datagram. The payload runs to the datagram's end.
+@derive(Copy)
+pub struct Datagram07 {
+    pub subscribe_id: u64
+    pub timestamp: u64
+    pub payload: [u8]
+}
+
+/// Append a QUIC datagram's header. The payload follows it bare.
+pub fn encode_datagram_header07(mut out: std.bytes.Bytes, subscribe_id: u64, timestamp: u64) {
+    encode_varint07(mut out, 0)
+    encode_varint07(mut out, subscribe_id)
+    encode_varint07(mut out, timestamp)
+}
+
+/// Read a whole QUIC datagram. Discard one that fails; the session goes on.
+pub fn decode_datagram07(data: [u8]) -> Datagram07 from { data } fails { CodecError } {
+    let c = Cursor.new(data)
+    let kind = decode_varint07(mut c) catch { e => fail complete(e) }
+    if kind != 0 { fail .UnknownMessage { kind } }
+    let subscribe_id = decode_varint07(mut c) catch { e => fail complete(e) }
+    let timestamp = decode_varint07(mut c) catch { e => fail complete(e) }
+    Datagram07 { subscribe_id, timestamp, payload: data[c.pos()..] }
+}
+
+// Tracks Stream.
+
+/// List a broadcast's tracks.
+@derive(Eq)
+pub struct Tracks07 {
+    pub target: Target07
+}
+
+impl Message07 for Tracks07 {
+    fn encode_body07(m: Self, mut out: std.bytes.Bytes) fails { CodecError } {
+        w07_encode_target(mut out, m.target)?
+    }
+
+    fn decode_body07(body: [u8]) -> Self fails { CodecError } {
+        let c = Cursor.new(body)
+        let target = w07_decode_target(mut c)?
+        c.expect_end()?
+        Tracks07 { target: move target }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackKind07 { Track, Datagrams }
+
+/// A listed track's kind and properties.
+@derive(Copy, Eq, Show)
+pub enum Listed07 {
+    Track { info: TrackInfo07 }
+    Datagrams { info: DatagramsInfo07 }
+}
+
+/// The publisher's side of a Tracks Stream: a type varint, then a length-prefixed body.
+/// A name is listed at most once per kind.
+@derive(Eq, Show)
+pub enum TracksEvent07 {
+    Added { name: str, info: Listed07 }
+    /// No longer listed, though not finished.
+    Removed { kind: TrackKind07, name: str }
+    Finished { kind: TrackKind07, name: str }
+    /// The listing is complete.
+    Synced
+    /// Keep the listed names until the next Synced. Only when both SETUPs offered
+    /// track_resync.
+    Incomplete
+}
+
+priv fn w07_encode_listed_name(mut out: std.bytes.Bytes, kind: TrackKind07, name: str) fails { CodecError } {
+    encode_varint07(mut out, if kind is .Datagrams { 1 } else { 0 })
+    encode_str07(mut out, name, MAX_MESSAGE_BYTES)?
+}
+
+priv fn w07_decode_kind(mut c: Cursor) -> TrackKind07 fails { CodecError } {
+    match decode_varint07(mut c)? {
+        0 => .Track,
+        1 => .Datagrams,
+        _ => fail .InvalidRange,
+    }
+}
+
+/// Append a typed event. A failure leaves out unchanged.
+pub fn TracksEvent07.encode(event: TracksEvent07, mut out: std.bytes.Bytes) fails { CodecError } {
+    let body = std.bytes.Bytes.new()
+    let kind: u64 = match event {
+        .Added { name, info } => {
+            // The info keeps the length prefix it has as a message of its own.
+            match info {
+                .Track { info: track } => {
+                    w07_encode_listed_name(mut body, .Track, name)?
+                    encode_msg07(mut body, track)?
+                },
+                .Datagrams { info: datagrams } => {
+                    w07_encode_listed_name(mut body, .Datagrams, name)?
+                    encode_msg07(mut body, datagrams)?
+                },
+            }
+            0
+        },
+        .Removed { kind, name } => {
+            w07_encode_listed_name(mut body, kind, name)?
+            1
+        },
+        .Finished { kind, name } => {
+            w07_encode_listed_name(mut body, kind, name)?
+            2
+        },
+        .Synced => 4,
+        .Incomplete => 5,
+    }
+    w07_push_typed(mut out, kind, body)?
+}
+
+/// Read a typed event, with the failure rules of decode_msg07.
+pub fn TracksEvent07.decode(mut c: Cursor) -> TracksEvent07 fails { CodecError } {
+    let probe = c
+    let kind = decode_varint07(mut probe)?
+    if kind == 3 || kind > 5 { fail .UnknownMessage { kind } }
+    let body = decode_bytes07(mut probe, MAX_MESSAGE_BYTES)?
+    let event = TracksEvent07.decode_payload(kind, body)?
+    c.at = probe.at
+    event
+}
+
+/// Read an event from the type and complete body MsgDecoder07 yields.
+pub fn TracksEvent07.decode_payload(kind: u64, body: [u8]) -> TracksEvent07 fails { CodecError } {
+    let c = Cursor.new(body)
+    let event = w07_decode_event(kind, mut c) catch { e => fail complete(e) }
+    c.expect_end()?
+    event
+}
+
+priv fn w07_decode_event(kind: u64, mut c: Cursor) -> TracksEvent07 fails { CodecError } {
+    match kind {
+        0 => {
+            let listed = w07_decode_kind(mut c)?
+            let name = decode_str07(mut c, MAX_MESSAGE_BYTES)?
+            let info: Listed07 = match listed {
+                .Track => .Track { info: decode_msg07<TrackInfo07>(mut c)? },
+                .Datagrams => .Datagrams { info: decode_msg07<DatagramsInfo07>(mut c)? },
+            }
+            .Added { name: move name, info }
+        },
+        1 => {
+            let listed = w07_decode_kind(mut c)?
+            .Removed { kind: listed, name: decode_str07(mut c, MAX_MESSAGE_BYTES)? }
+        },
+        2 => {
+            let listed = w07_decode_kind(mut c)?
+            .Finished { kind: listed, name: decode_str07(mut c, MAX_MESSAGE_BYTES)? }
+        },
+        4 => .Synced,
+        5 => .Incomplete,
+        _ => fail .UnknownMessage { kind },
+    }
+}
