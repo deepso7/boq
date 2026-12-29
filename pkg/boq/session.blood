@@ -34,6 +34,15 @@ priv enum BidiKind {
     /// We subscribe.
     RecvSub
     Goaway
+    /// Lite-07 only, from here on. The first two are unidirectional.
+    SendSetup
+    SendAnnounce
+    /// The peer asks for a track's info.
+    ServeTrack
+    /// We ask.
+    AskTrack
+    /// The peer presents a token.
+    ServeAuth
 }
 
 priv struct Bidi {
@@ -44,6 +53,8 @@ priv struct Bidi {
     kind: BidiKind
     typ: StreamTypeDecoder
     msgs: FrameMsgDecoder
+    typ07: StreamTypeDecoder07
+    msgs07: MsgDecoder07
     /// Whether the peer's opening message arrived.
     asked: bool = false
     out: std.bytes.Bytes
@@ -64,7 +75,14 @@ priv struct Bidi {
     told: Set<BroadcastId>
     /// What a Watch has heard is active: full path to hops.
     heard: std.SecureMap<str, Vec<u64>>
+    /// What an AskTrack asks about.
+    track: Option<TrackId> = .None
+    /// The track a ServeTrack was asked for, in the broadcast at prefix.
+    name: str = ""
 }
+
+/// Whether we alone write on a stream.
+priv fn sess_is_uni(b: Bidi) -> bool { b.kind == .SendSetup || b.kind == .SendAnnounce }
 
 priv fn sess_unsent(b: Bidi) -> u64 { b.out.len() - b.out_at }
 
@@ -93,6 +111,11 @@ priv struct Writer {
     /// Whether the current frame's size is written, or in head.
     sized: bool = false
     blocked: bool = false
+    /// Set on lite-07, whose frames may carry times.
+    clock: Option<GroupClock07> = .None
+    timed: bool = false
+    /// Whether GROUP_END is written, or in head.
+    ended: bool = false
 }
 
 priv struct Finished {
@@ -129,6 +152,13 @@ priv struct Serve {
     writers: Vec<Writer> = []
     /// When it was last scheduled, to take turns among equal priorities.
     turn: u64 = 0
+    lite07: bool = false
+    /// The live ranges of a lite-07 subscription. opts sums them up.
+    ranges: Vec<Range07> = []
+    next_range: u64 = 0
+    /// A lite-07 peer sends no more updates, but still wants what it asked for.
+    peer_fin: bool = false
+    end_sent: bool = false
 }
 
 @derive(Copy, Eq)
@@ -152,11 +182,24 @@ priv struct Recv {
     confirmed: bool = false
     /// The options last sent.
     opts: SubscribeUpdate
+    /// The one live range of a lite-07 subscription.
+    range_id: u64 = 0
+    next_range: u64 = 1
+    /// SUBSCRIBE_START arrived.
+    started: bool = false
+    /// Where a lite-07 publisher started, and the newest position it knew.
+    first: Option<u64> = .None
+    edge: Option<Position> = .None
+    /// The key a lite-07 publisher ended the track before.
+    last: Option<u64> = .None
+    /// No group before this key is still to come, except late ones.
+    reach: u64 = 0
 }
 
 /// An already decoded length and the remainder of its read.
 priv struct PendingFrame {
     size: u64
+    timestamp: Option<u64> = .None
     tail: std.bytes.Bytes
     fin: bool
 }
@@ -167,6 +210,8 @@ priv struct HeldGroup {
     track: TrackId
     tail: std.bytes.Bytes
     fin: bool
+    /// How to read the frames isn't known yet.
+    needs_info: bool = false
 }
 
 /// A unidirectional stream of the peer's.
@@ -177,6 +222,8 @@ priv struct Rx {
     typ: StreamTypeDecoder
     typed: bool = false
     dec: GroupStreamDecoder
+    /// In place of typ and dec on lite-07.
+    l7: Rx07
     sub: Option<u64> = .None
     group: Option<GroupId> = .None
     key: u64 = 0
@@ -214,6 +261,12 @@ priv struct Session {
     acts: Vec<Act> = []
     /// Streams reported writable, which may mean the peer stopped them.
     checks: Vec<u64> = []
+    ann: Ann07
+    /// The peer's SETUP, and whether its stream was seen.
+    setup: Option<Setup07> = .None
+    setup_seen: bool = false
+    /// What a lite-07 peer said of its tracks.
+    infos: Vec<KnownInfo07> = []
 }
 
 priv fn sess_bidi(s: Session, key: u64) -> Option<u64> {
@@ -283,7 +336,7 @@ priv fn sess_shared_recv(s: Session, track: TrackId) -> Option<u64> {
 priv fn sess_heard(s: Session) -> u64 {
     let total: u64 = 0
     for b in s.bidis { total += b.heard.len() }
-    total
+    total + s.ann.heard.len()
 }
 
 /// Ends the connection. It is over for good, whatever the peer still sends.
@@ -297,7 +350,7 @@ priv fn sess_refuse(mut s: Session, code: SessionCode) {
 /// Gives up a bidirectional stream, or its place in the queue.
 priv fn sess_drop_bidi(mut s: Session, i: u64, code: StreamCode) {
     if s.bidis[i].stream is .Some(stream) {
-        s.acts.push(.Abandon { stream, code })
+        s.acts.push(if sess_is_uni(s.bidis[i]) { .Reset { stream, code } } else { .Abandon { stream, code } })
         s.acts.push(.Forget(stream))
     }
     let removed = try s.bidis.remove(i)
@@ -353,6 +406,7 @@ priv fn sess_drop_serve(mut s: Session, mut o: Origin, vi: u64, ended: bool) -> 
 }
 
 priv fn sess_in_range(v: Serve, key: u64) -> bool {
+    if v.lite07 { return l7_wants(v.ranges, key) }
     key >= (v.opts.start ?? v.floor) && key <= (v.opts.end ?? std.u64.MAX)
 }
 
