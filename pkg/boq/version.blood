@@ -1,12 +1,15 @@
 namespace boq
 
 pub const MAX_VARINT: u64 = 0x3fff_ffff_ffff_ffff
+pub const ALPN_LITE_07: str = "moq-lite-07"
 pub const ALPN_LITE_04: str = "moq-lite-04"
-/// Legacy negotiation name. The MVP offers only ALPN_LITE_04.
+/// Legacy negotiation name.
 pub const ALPN_LITE: str = "moql"
 
 @derive(Copy, Eq, Show)
-pub enum Version { Lite04 }
+pub enum Version { Lite04, Lite07 }
+
+pub fn Version.is_lite07(v: Version) -> bool { v == .Lite07 }
 
 @derive(Copy, Eq, Show)
 pub struct InvalidCode { pub code: u64 }

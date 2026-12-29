@@ -19,6 +19,7 @@ pub enum CodecError {
     UnknownMessage { kind: u64 }
     /// A body holds bytes after its last field.
     TrailingBytes
+    UnsupportedVersion
 }
 
 /// A read position in borrowed bytes. A failed read leaves it in place.
