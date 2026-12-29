@@ -303,7 +303,7 @@ priv fn check_network(scenario: Scenario)
     let limits = boq.io.DEFAULT_LIMITS
     if scenario == .Credit { limits.uni_streams = 4 }
     if scenario == .Backlog { limits.uni_streams = 256 }
-    let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_limits(limits)
+    let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_protocol(.Lite04).with_limits(limits)
     let options = boq.io.RelayOptions { hop_id: 77 }
     // Exercise a 1.5 MiB transport backlog with a 2 MiB history ceiling.
     if scenario == .Backlog { options.node.max_finished_bytes = 1_572_864 }

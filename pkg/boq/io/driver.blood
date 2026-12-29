@@ -119,6 +119,7 @@ pub fn Relay.local_address(r: Relay) -> std.sys.SocketAddr { r.link.local_addres
 pub fn Relay.waker(mut r: Relay) -> bquic.io.Waker fails { bquic.io.Error } { r.link.waker()? }
 pub fn Relay.conn_count(r: Relay) -> u64 { r.link.conn_count() }
 pub fn Relay.origin_bytes(r: Relay) -> u64 { r.node.origin().total_bytes() }
+pub fn Relay.peer_setup(r: Relay, conn: u64) -> Option<view boq.Setup07> { r.node.peer_setup(conn) }
 pub fn Relay.take_events(mut r: Relay) -> Vec<boq.NodeEvent> { r.node.take_events() }
 
 /// Runs one turn. False means that shutdown has left no more events.
@@ -183,6 +184,7 @@ pub fn Client.connect(address: str, move config: MoqClientConfig, options: Clien
     let settings = options.node
     settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
+    node.set_setup(0, config.path, config.token)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect(address, move config)?, move node, options.keepalive)
 }
@@ -192,6 +194,7 @@ pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: 
     let settings = options.node
     settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
+    node.set_setup(0, config.path, config.token)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive)
 }
@@ -215,6 +218,7 @@ pub fn Client.is_closed(c: Client) -> bool { c.closed }
 pub fn Client.is_drained(c: Client) -> bool { c.node.is_drained() }
 pub fn Client.stats(c: Client) -> bquic.Stats { c.link.stats() }
 pub fn Client.stream_count(c: Client) -> u64 { c.link.stream_count() }
+pub fn Client.peer_setup(c: Client) -> Option<view boq.Setup07> { c.node.peer_setup(0) }
 pub fn Client.take_events(mut c: Client) -> Vec<boq.NodeEvent> {
     // No transport event resumes a group that waited for this.
     if c.node.has_held_group() { c.runnable = true }
@@ -334,6 +338,11 @@ pub fn Client.ensure_track(mut c: Client, broadcast: boq.BroadcastId, name: str)
     c.node.ensure_track(broadcast, name)?
 }
 
+pub fn Client.set_track_info(mut c: Client, track: boq.TrackId, info: boq.TrackInfo) fails { boq.OriginError } {
+    c.runnable = true
+    c.node.set_track_info(track, info)?
+}
+
 pub fn Client.begin_group(mut c: Client, track: boq.TrackId, key: u64) -> boq.GroupId needs { std.sys.Clock } fails { boq.OriginError } {
     c.runnable = true
     c.node.begin_group(track, key, instant())?
@@ -342,6 +351,11 @@ pub fn Client.begin_group(mut c: Client, track: boq.TrackId, key: u64) -> boq.Gr
 pub fn Client.publish_frame(mut c: Client, group: boq.GroupId, payload: [u8]) -> u64 fails { boq.OriginError } {
     c.runnable = true
     c.node.publish_frame(group, payload)?
+}
+
+pub fn Client.publish_frame_at(mut c: Client, group: boq.GroupId, payload: [u8], timestamp: u64) -> u64 fails { boq.OriginError } {
+    c.runnable = true
+    c.node.publish_frame_at(group, payload, timestamp)?
 }
 
 pub fn Client.finish_group(mut c: Client, group: boq.GroupId) fails { boq.OriginError } {

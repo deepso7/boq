@@ -37,8 +37,8 @@ pub enum ProtocolPref {
     Lite04
 }
 
-/// Switch to .Auto once the session engine supports Lite-07.
-pub const DEFAULT_PROTOCOL_PREF: ProtocolPref = .Lite04
+/// Prefer Lite-07 and fall back to Lite-04 when the peer only supports Lite-04.
+pub const DEFAULT_PROTOCOL_PREF: ProtocolPref = .Auto
 
 pub fn default_alpns() -> Vec<str> { DEFAULT_PROTOCOL_PREF.alpns() }
 

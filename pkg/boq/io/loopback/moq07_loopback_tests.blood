@@ -1,0 +1,611 @@
+/// Real-QUIC loopback tests for moq-lite-07, default ALPN auto-negotiation,
+/// Setup07 path/token forwarding, and cross-version 07 <-> 04 relay bridging.
+namespace boq.io.loopback
+
+priv fn check_deadline(until: u64) needs { std.sys.Clock } fails { Failed } {
+    if std.sys.Clock.now() >= until { fail Failed { why: "MoQ-07 loopback deadline" } }
+}
+
+priv fn step_relay_until(mut relay: boq.io.Relay, stop: std.sync.WaitFlag, until: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } {
+    while !stop.is_set() {
+        if std.sys.Clock.now() >= until || (try relay.step(std.time.seconds(1))) != .Ok(true) {
+            return false
+        }
+        let _ = relay.take_events()
+    }
+    true
+}
+
+priv fn connect_peer(at: std.sys.SocketAddr, pem: TestPem, pref: Option<boq.io.ProtocolPref>, limits: bquic.Limits) -> boq.io.Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failed } {
+    let config = client_config(pem)?.with_limits(limits)
+    if pref is .Some(p) { config = config.with_protocol(p) }
+    boq.io.Client.connect_addr(at, NAME, move config, boq.io.ClientOptions {}) catch { e => fail Failed { why: "$e" } }
+}
+
+priv fn poll_pair(until: u64, mut source: boq.io.Client, mut sink: boq.io.Client) -> Vec<boq.NodeEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    loop {
+        check_deadline(until)?
+        if !source.is_closed() { assert source.step(std.time.nanos(0))? }
+        assert sink.step(std.time.nanos(100_000))?
+        let batch = sink.take_events()
+        if !batch.is_empty() { return batch }
+    }
+}
+
+priv fn poll_trio(until: u64, mut source: boq.io.Client, mut other: boq.io.Client, mut sink: boq.io.Client) -> Vec<boq.NodeEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    loop {
+        check_deadline(until)?
+        if !source.is_closed() { assert source.step(std.time.nanos(0))? }
+        if !other.is_closed() { assert other.step(std.time.nanos(0))? }
+        assert sink.step(std.time.nanos(100_000))?
+        let batch = sink.take_events()
+        if !batch.is_empty() { return batch }
+    }
+}
+
+priv fn wait_announced(until: u64, mut source: boq.io.Client, mut sink: boq.io.Client, expected_path: boq.Path, expected_active: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    loop {
+        for e in poll_pair(until, mut source, mut sink)? {
+            if e is .Announced { path, active, hops, .. } && path == expected_path && active == expected_active {
+                if expected_active { assert hops == [77] }
+                return
+            }
+        }
+    }
+}
+
+priv fn wait_track_ended(until: u64, mut source: boq.io.Client, mut sink: boq.io.Client, sub: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    loop {
+        for e in poll_pair(until, mut source, mut sink)? {
+            if e is .TrackEnded { conn: 0, sub_id } && sub_id == sub { return }
+        }
+    }
+}
+
+priv fn wait_track_ended_trio(until: u64, mut source: boq.io.Client, mut other: boq.io.Client, mut sink: boq.io.Client, sub: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    loop {
+        for e in poll_trio(until, mut source, mut other, mut sink)? {
+            if e is .TrackEnded { conn: 0, sub_id } && sub_id == sub { return }
+        }
+    }
+}
+
+/// Receives one complete group, verifying exact frame bytes and optional per-frame timestamps.
+/// Also observes SubscribeOk if `expect_ok` is true (which in Lite-07 may arrive before or during
+/// the first group on independent streams).
+priv fn receive_checked_group(
+    until: u64,
+    mut source: boq.io.Client,
+    mut sink: boq.io.Client,
+    sub: u64,
+    key: u64,
+    expected_frames: Vec<Vec<u8>>,
+    expected_timestamps: Option<Vec<u64>>,
+    expect_ok: bool,
+    expected_ok_start: Option<u64>,
+) -> boq.GroupId needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    let ok = !expect_ok
+    let group: Option<boq.GroupId> = .None
+    let frames: u64 = 0
+    let ended = false
+    while !ok || !ended {
+        for e in poll_pair(until, mut source, mut sink)? {
+            match e {
+                .SubscribeOk { sub_id, start, .. } => {
+                    assert !ok && sub_id == sub && start == expected_ok_start
+                    ok = true
+                }
+                .GroupStarted { sub_id, group_id, key: got, .. } => {
+                    assert group.is_none() && sub_id == sub && got == key
+                    group = .Some(group_id)
+                }
+                .FrameReceived { sub_id, group_id, frame_idx, size, .. } => {
+                    assert sub_id == sub && group == .Some(group_id) && frame_idx == frames && frames < expected_frames.len()
+                    assert size == expected_frames[frames].len()
+                    let bytes = sink.origin().frame_slice(group_id, frame_idx, 0, size) ?? fail Failed { why: "missing frame" }
+                    assert bytes.eq(expected_frames[frames])
+                    let g = sink.origin().group(group_id) ?? fail Failed { why: "missing group" }
+                    match expected_timestamps {
+                        .Some(ts) => assert g.frames[frame_idx].timestamp == .Some(ts[frame_idx])
+                        .None => assert g.frames[frame_idx].timestamp.is_none()
+                    }
+                    frames += 1
+                }
+                .GroupEnded { sub_id, group_id, .. } => {
+                    assert !ended && frames == expected_frames.len() && sub_id == sub && group == .Some(group_id)
+                    ended = true
+                }
+                _ => fail Failed { why: "unexpected event for group $key" }
+            }
+        }
+    }
+    group ?? fail Failed { why: "no group received" }
+}
+
+priv fn receive_checked_group_trio(
+    until: u64,
+    mut source: boq.io.Client,
+    mut other: boq.io.Client,
+    mut sink: boq.io.Client,
+    sub: u64,
+    key: u64,
+    expected_frames: Vec<Vec<u8>>,
+    expected_timestamps: Option<Vec<u64>>,
+    expect_ok: bool,
+    expected_ok_start: Option<u64>,
+) -> boq.GroupId needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failed, bquic.io.Error } {
+    let ok = !expect_ok
+    let group: Option<boq.GroupId> = .None
+    let frames: u64 = 0
+    let ended = false
+    while !ok || !ended {
+        for e in poll_trio(until, mut source, mut other, mut sink)? {
+            match e {
+                .SubscribeOk { sub_id, start, .. } => {
+                    assert !ok && sub_id == sub && start == expected_ok_start
+                    ok = true
+                }
+                .GroupStarted { sub_id, group_id, key: got, .. } => {
+                    assert group.is_none() && sub_id == sub && got == key
+                    group = .Some(group_id)
+                }
+                .FrameReceived { sub_id, group_id, frame_idx, size, .. } => {
+                    assert sub_id == sub && group == .Some(group_id) && frame_idx == frames && frames < expected_frames.len()
+                    assert size == expected_frames[frames].len()
+                    let bytes = sink.origin().frame_slice(group_id, frame_idx, 0, size) ?? fail Failed { why: "missing frame" }
+                    assert bytes.eq(expected_frames[frames])
+                    let g = sink.origin().group(group_id) ?? fail Failed { why: "missing group" }
+                    match expected_timestamps {
+                        .Some(ts) => assert g.frames[frame_idx].timestamp == .Some(ts[frame_idx])
+                        .None => assert g.frames[frame_idx].timestamp.is_none()
+                    }
+                    frames += 1
+                }
+                .GroupEnded { sub_id, group_id, .. } => {
+                    assert !ended && frames == expected_frames.len() && sub_id == sub && group == .Some(group_id)
+                    ended = true
+                }
+                _ => fail Failed { why: "unexpected event for group $key" }
+            }
+        }
+    }
+    group ?? fail Failed { why: "no group received" }
+}
+
+// 1. Default ALPN auto-negotiation
+
+test "MoQ-07: default relay and client negotiate Lite-07 and fall back to Lite-04" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let until = std.sys.Clock.now() + 20_000_000_000
+
+        // Default (.Auto) relay: default client gets Lite-07, Lite-04-only client gets Lite-04.
+        let auto_config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+        let auto_relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move auto_config, boq.io.RelayOptions {})?
+        defer auto_relay.close()
+        let auto_at = auto_relay.local_address()
+        let auto_waker = auto_relay.waker()?
+        defer auto_waker.release()
+        let auto_stop = std.sync.WaitFlag.new()
+        defer auto_stop.close()
+        scope {
+            let clients = fork {
+                defer {
+                    auto_stop.notify_all()
+                    auto_waker.wake()
+                }
+                let default_client = connect_peer(auto_at, pem, .None, boq.io.DEFAULT_LIMITS)?
+                defer default_client.close()
+                let v07 = default_client.version()
+                let legacy_client = connect_peer(auto_at, pem, .Some(.Lite04), boq.io.DEFAULT_LIMITS)?
+                defer legacy_client.close()
+                let v04 = legacy_client.version()
+                (v07, v04)
+            }
+            let served = step_relay_until(mut auto_relay, auto_stop, until)
+            let (v07, v04) = clients.join()?
+            assert served && v07 == .Lite07 && v04 == .Lite04
+        }
+        auto_relay.shutdown(std.time.seconds(2))?
+
+        // Lite-04-only relay + default (.Auto) client falls back to Lite-04.
+        let legacy_config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_protocol(.Lite04)
+        let legacy_relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move legacy_config, boq.io.RelayOptions {})?
+        defer legacy_relay.close()
+        let legacy_at = legacy_relay.local_address()
+        let legacy_waker = legacy_relay.waker()?
+        defer legacy_waker.release()
+        let legacy_stop = std.sync.WaitFlag.new()
+        defer legacy_stop.close()
+        scope {
+            let client = fork {
+                defer {
+                    legacy_stop.notify_all()
+                    legacy_waker.wake()
+                }
+                let c = connect_peer(legacy_at, pem, .None, boq.io.DEFAULT_LIMITS)?
+                defer c.close()
+                c.version()
+            }
+            let served = step_relay_until(mut legacy_relay, legacy_stop, until)
+            let negotiated = client.join()?
+            assert served && negotiated == .Lite04
+        }
+        legacy_relay.shutdown(std.time.seconds(2))?
+    }
+}
+
+// 2. Lite-07 end-to-end pub -> relay -> sub + timed/untimed + late join + track end
+
+priv fn publish_timed_group(mut source: boq.io.Client, track: boq.TrackId, key: u64, frames: Vec<Vec<u8>>, timestamps: Vec<u64>)
+    needs { std.sys.Clock } fails { boq.OriginError } {
+    let g = source.begin_group(track, key)?
+    for i in 0..frames.len() {
+        assert source.publish_frame_at(g, frames[i], timestamps[i])? == i
+    }
+    source.finish_group(g)?
+}
+
+priv fn publish_untimed_group(mut source: boq.io.Client, track: boq.TrackId, key: u64, frames: Vec<Vec<u8>>)
+    needs { std.sys.Clock } fails { boq.OriginError } {
+    let g = source.begin_group(track, key)?
+    for i in 0..frames.len() {
+        assert source.publish_frame(g, frames[i])? == i
+    }
+    source.finish_group(g)?
+}
+
+priv fn exercise_l7_e2e(at: std.sys.SocketAddr, pem: TestPem, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.OriginError, boq.NodeError, boq.PathError } {
+    let source = connect_peer(at, pem, .None, boq.io.DEFAULT_LIMITS)?
+    defer source.close()
+    let sink_a = connect_peer(at, pem, .None, boq.io.DEFAULT_LIMITS)?
+    defer sink_a.close()
+    assert source.version() == .Lite07 && sink_a.version() == .Lite07
+
+    let path = boq.Path.parse("live/av")?
+    let broadcast = source.publish_broadcast(path)?
+    let timed = source.ensure_track(broadcast, "video")?
+    source.set_track_info(timed, boq.TrackInfo { timescale: 1000, priority: 5 })?
+    let plain = source.ensure_track(broadcast, "notes")?
+
+    let _ = sink_a.watch_announcements(boq.Path.empty())?
+    wait_announced(until, mut source, mut sink_a, path, true)?
+
+    // Timed track: sparse-key multi-frame groups + late join + track end.
+    let sub_a = sink_a.subscribe(path, "video", 2, 60_000, .None, .None)?
+    let f1000: Vec<Vec<u8>> = [std.bytes.of_str("v1000-0"), std.bytes.of_str("v1000-1"), std.bytes.of_str("v1000-2")]
+    let t1000: Vec<u64> = [1000, 1033, 1066]
+    publish_timed_group(mut source, timed, 1000, f1000, t1000)?
+    let g1000 = receive_checked_group(until, mut source, mut sink_a, sub_a, 1000, f1000, .Some(t1000), true, .Some(1000))?
+    let got_group = sink_a.origin().group(g1000) ?? fail Failed { why: "missing timed group" }
+    let got_track = sink_a.origin().track(got_group.track) ?? fail Failed { why: "missing timed track" }
+    assert got_track.info.timescale == 1000 && got_track.info.priority == 5
+
+    let f5000: Vec<Vec<u8>> = [std.bytes.of_str("v5000-0"), std.bytes.of_str("v5000-1")]
+    let t5000: Vec<u64> = [5000, 5040]
+    publish_timed_group(mut source, timed, 5000, f5000, t5000)?
+    let _ = receive_checked_group(until, mut source, mut sink_a, sub_a, 5000, f5000, .Some(t5000.clone()), false, .None)?
+
+    // Late joiner starts at latest group (5000) and then receives 9000 alongside sink_a.
+    let sink_b = connect_peer(at, pem, .None, boq.io.DEFAULT_LIMITS)?
+    defer sink_b.close()
+    assert sink_b.version() == .Lite07
+    let sub_b = sink_b.subscribe(path, "video", 2, 60_000, .None, .None)?
+    let g_late = receive_checked_group_trio(until, mut source, mut sink_a, mut sink_b, sub_b, 5000, f5000, .Some(t5000), true, .Some(5000))?
+    let late_group = sink_b.origin().group(g_late) ?? fail Failed { why: "missing late group" }
+    let late_track = sink_b.origin().track(late_group.track) ?? fail Failed { why: "missing late track" }
+    assert late_track.info.timescale == 1000 && late_track.info.priority == 5
+
+    let f9000: Vec<Vec<u8>> = [std.bytes.of_str("v9000-0"), std.bytes.of_str("v9000-1")]
+    let t9000: Vec<u64> = [9000, 9033]
+    publish_timed_group(mut source, timed, 9000, f9000, t9000)?
+    let _ = receive_checked_group_trio(until, mut source, mut sink_b, mut sink_a, sub_a, 9000, f9000, .Some(t9000.clone()), false, .None)?
+    let _ = receive_checked_group_trio(until, mut source, mut sink_a, mut sink_b, sub_b, 9000, f9000, .Some(t9000), false, .None)?
+
+    source.end_track(timed)?
+    wait_track_ended_trio(until, mut source, mut sink_b, mut sink_a, sub_a)?
+    wait_track_ended_trio(until, mut source, mut sink_a, mut sink_b, sub_b)?
+
+    // Untimed track: sparse-key multi-frame groups + late join + track end.
+    let plain_a = sink_a.subscribe(path, "notes", 1, 60_000, .None, .None)?
+    let p10: Vec<Vec<u8>> = [std.bytes.of_str("note-10-a"), std.bytes.of_str("note-10-b")]
+    publish_untimed_group(mut source, plain, 10, p10)?
+    let g10 = receive_checked_group_trio(until, mut source, mut sink_b, mut sink_a, plain_a, 10, p10, .None, true, .Some(10))?
+    let plain_group = sink_a.origin().group(g10) ?? fail Failed { why: "missing untimed group" }
+    let plain_track = sink_a.origin().track(plain_group.track) ?? fail Failed { why: "missing untimed track" }
+    assert plain_track.info.timescale == 0
+
+    let p40: Vec<Vec<u8>> = [std.bytes.of_str("note-40-a"), std.bytes.of_str("note-40-b")]
+    publish_untimed_group(mut source, plain, 40, p40)?
+    let _ = receive_checked_group_trio(until, mut source, mut sink_b, mut sink_a, plain_a, 40, p40, .None, false, .None)?
+
+    let plain_b = sink_b.subscribe(path, "notes", 1, 60_000, .None, .None)?
+    let _ = receive_checked_group_trio(until, mut source, mut sink_a, mut sink_b, plain_b, 40, p40, .None, true, .Some(40))?
+
+    source.end_track(plain)?
+    wait_track_ended_trio(until, mut source, mut sink_b, mut sink_a, plain_a)?
+    wait_track_ended_trio(until, mut source, mut sink_a, mut sink_b, plain_b)?
+
+    source.unpublish_broadcast(broadcast)?
+    source.shutdown(std.time.seconds(2))?
+}
+
+test "MoQ-07: end-to-end timed and untimed tracks with late join and track end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+        let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions { hop_id: 77 })?
+        defer relay.close()
+        let at = relay.local_address()
+        let until = std.sys.Clock.now() + 20_000_000_000
+        let waker = relay.waker()?
+        defer waker.release()
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        scope {
+            let clients = fork {
+                defer {
+                    stop.notify_all()
+                    waker.wake()
+                }
+                try { exercise_l7_e2e(at, pem, until)? } catch {
+                    Failed { why } => fail Failed { why }
+                    _ => fail Failed { why: "MoQ-07 e2e failed" }
+                }
+            }
+            let served = step_relay_until(mut relay, stop, until)
+            clients.join()?
+            assert served
+        }
+        relay.shutdown(std.time.seconds(2))?
+    }
+}
+
+// 3. Cross-version bridging over real QUIC (07 -> 04 and 04 -> 07)
+
+priv fn bridge_frames(key: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for size in [0u64, 1, 63, 64, 5_000] {
+        let frame: Vec<u8> = [((i * 31 + key + size) & 255).to_u8() for i in 0..size]
+        out.push(move frame)
+    }
+    out
+}
+
+priv fn exercise_cross_version(at: std.sys.SocketAddr, pem: TestPem, until: u64, pub_pref: boq.io.ProtocolPref, sub_pref: boq.io.ProtocolPref)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.OriginError, boq.NodeError, boq.PathError } {
+    let source = connect_peer(at, pem, .Some(pub_pref), boq.io.DEFAULT_LIMITS)?
+    defer source.close()
+    let sink = connect_peer(at, pem, .Some(sub_pref), boq.io.DEFAULT_LIMITS)?
+    defer sink.close()
+    let expect_pub: boq.Version = if pub_pref == .Lite07 { .Lite07 } else { .Lite04 }
+    let expect_sub: boq.Version = if sub_pref == .Lite07 { .Lite07 } else { .Lite04 }
+    assert source.version() == expect_pub && sink.version() == expect_sub
+
+    let path = boq.Path.parse("bridge/demo")?
+    let broadcast = source.publish_broadcast(path)?
+    let track = source.ensure_track(broadcast, "data")?
+
+    let _ = sink.watch_announcements(boq.Path.empty())?
+    wait_announced(until, mut source, mut sink, path, true)?
+
+    let sub = sink.subscribe(path, "data", 1, 60_000, .None, .None)?
+    let need_ok = true
+    if expect_sub == .Lite04 {
+        let batch = poll_pair(until, mut source, mut sink)?
+        assert batch == [.SubscribeOk { conn: 0, sub_id: sub, priority: 1, max_age_ms: 60_000, start: .None, end: .None }]
+        need_ok = false
+    }
+
+    let keys: Vec<u64> = [3, 4, 70_000]
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let frames = bridge_frames(key)
+        publish_untimed_group(mut source, track, key, frames)?
+        let expect_ok = need_ok && i == 0
+        let ok_start: Option<u64> = if expect_ok { .Some(key) } else { .None }
+        let _ = receive_checked_group(until, mut source, mut sink, sub, key, frames, .None, expect_ok, ok_start)?
+    }
+
+    source.end_track(track)?
+    wait_track_ended(until, mut source, mut sink, sub)?
+
+    source.unpublish_broadcast(broadcast)?
+    wait_announced(until, mut source, mut sink, path, false)?
+    source.shutdown(std.time.seconds(2))?
+}
+
+priv fn check_cross_version(pub_pref: boq.io.ProtocolPref, sub_pref: boq.io.ProtocolPref)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.io.ConfigError, tls.CertWriteError } {
+    let pem = new_pem()?
+    let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+    let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions { hop_id: 77 })?
+    defer relay.close()
+    let at = relay.local_address()
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let waker = relay.waker()?
+    defer waker.release()
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    scope {
+        let clients = fork {
+            defer {
+                stop.notify_all()
+                waker.wake()
+            }
+            try { exercise_cross_version(at, pem, until, pub_pref, sub_pref)? } catch {
+                Failed { why } => fail Failed { why }
+                _ => fail Failed { why: "cross-version bridge failed" }
+            }
+        }
+        let served = step_relay_until(mut relay, stop, until)
+        clients.join()?
+        assert served
+    }
+    relay.shutdown(std.time.seconds(2))?
+}
+
+test "MoQ-07: Lite-07 publisher bridges to Lite-04 subscriber through default relay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_cross_version(.Lite07, .Lite04)? }
+}
+
+test "MoQ-07: Lite-04 publisher bridges to Lite-07 subscriber through default relay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_cross_version(.Lite04, .Lite07)? }
+}
+
+// 4. uni_streams: 4 x 256 groups over Lite-07
+
+priv fn exercise_l7_credit(at: std.sys.SocketAddr, pem: TestPem, limits: bquic.Limits, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native }
+    fails { Failed, bquic.io.Error, boq.OriginError, boq.NodeError, boq.PathError } {
+    let source = connect_peer(at, pem, .None, limits)?
+    defer source.close()
+    let sink = connect_peer(at, pem, .None, limits)?
+    defer sink.close()
+    assert source.version() == .Lite07 && sink.version() == .Lite07
+
+    let path = boq.Path.parse("credit/l7")?
+    let broadcast = source.publish_broadcast(path)?
+    let track = source.ensure_track(broadcast, "frames")?
+
+    let _ = sink.watch_announcements(boq.Path.empty())?
+    wait_announced(until, mut source, mut sink, path, true)?
+
+    let sub = sink.subscribe(path, "frames", 1, 60_000, .None, .None)?
+    let first_frames: Vec<Vec<u8>> = [std.bytes.of_str("g-0"), [0, 255, 1]]
+    publish_untimed_group(mut source, track, 1000, first_frames)?
+    let _ = receive_checked_group(until, mut source, mut sink, sub, 1000, first_frames, .None, true, .Some(1000))?
+    let sink_baseline = sink.stream_count()
+    let source_baseline = source.stream_count()
+
+    for i in 1..256u64 {
+        let key = 1000 + i * 4000
+        let frames: Vec<Vec<u8>> = [std.bytes.of_str("g-$i"), [0, 255, 1]]
+        publish_untimed_group(mut source, track, key, frames)?
+        let _ = receive_checked_group(until, mut source, mut sink, sub, key, frames, .None, false, .None)?
+        assert sink.stream_count() <= sink_baseline
+    }
+
+    source.end_track(track)?
+    wait_track_ended(until, mut source, mut sink, sub)?
+    assert source.is_drained()
+    // Wait until the subscription and any finished group streams settle.
+    while source.stream_count() >= source_baseline || sink.stream_count() >= sink_baseline {
+        check_deadline(until)?
+        assert source.step(std.time.nanos(100_000))?
+        assert sink.step(std.time.nanos(0))?
+    }
+    assert source.stream_count() <= 2 && sink.stream_count() <= 2
+    source.unpublish_broadcast(broadcast)?
+    source.shutdown(std.time.seconds(2))?
+}
+
+test "MoQ-07: 256 groups through uni_streams limit of 4 with zero leaked streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let limits = bquic.Limits { uni_streams: 4, ..boq.io.DEFAULT_LIMITS }
+        let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_limits(limits)
+        let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions { hop_id: 77 })?
+        defer relay.close()
+        let at = relay.local_address()
+        let until = std.sys.Clock.now() + 25_000_000_000
+        let waker = relay.waker()?
+        defer waker.release()
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        scope {
+            let clients = fork {
+                defer {
+                    stop.notify_all()
+                    waker.wake()
+                }
+                try { exercise_l7_credit(at, pem, limits, until)? } catch {
+                    Failed { why } => fail Failed { why }
+                    _ => fail Failed { why: "MoQ-07 credit test failed" }
+                }
+            }
+            let served = step_relay_until(mut relay, stop, until)
+            clients.join()?
+            assert served
+        }
+        relay.shutdown(std.time.seconds(2))?
+    }
+}
+
+// 5. Setup07 path and token forwarding
+
+test "MoQ-07: Setup07 path and token are forwarded to relay peer_setup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        let pem = new_pem()?
+        let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+        let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions {})?
+        defer relay.close()
+        let at = relay.local_address()
+        let until = std.sys.Clock.now() + 20_000_000_000
+        let waker = relay.waker()?
+        defer waker.release()
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        let saw_setup = std.sync.WaitFlag.new()
+        defer saw_setup.close()
+        scope {
+            let client = fork {
+                defer {
+                    stop.notify_all()
+                    waker.wake()
+                }
+                let path = boq.Path.parse("live/room") catch { e => fail Failed { why: "$e" } }
+                let cfg = client_config(pem)?.with_path(move path).with_token("secret-token")
+                let c = boq.io.Client.connect_addr(at, NAME, move cfg, boq.io.ClientOptions {}) catch { e => fail Failed { why: "$e" } }
+                defer c.close()
+                let version = c.version()
+                let server_impl: Option<str> = .None
+                let server_has_client_fields = false
+                while server_impl.is_none() || !saw_setup.is_set() {
+                    check_deadline(until)?
+                    let _ = c.step(std.time.nanos(100_000)) catch { e => fail Failed { why: "$e" } }
+                    if server_impl.is_none() && c.peer_setup() is .Some(s) {
+                        server_impl = s.implementation.clone()
+                        server_has_client_fields = s.path.is_some() || s.token.is_some()
+                    }
+                }
+                (version, server_impl, server_has_client_fields)
+            }
+            let got_path: Option<str> = .None
+            let got_token: Option<Vec<u8>> = .None
+            let got_impl: Option<str> = .None
+            let served = true
+            while !stop.is_set() {
+                if std.sys.Clock.now() >= until || (try relay.step(std.time.seconds(1))) != .Ok(true) {
+                    served = false
+                    break
+                }
+                let _ = relay.take_events()
+                if got_path.is_none() && relay.peer_setup(1) is .Some(s) {
+                    got_path = s.path.clone()
+                    got_token = s.token.clone()
+                    got_impl = s.implementation.clone()
+                    saw_setup.notify_all()
+                }
+            }
+            let (version, server_impl, server_has_client_fields) = client.join()?
+            assert served && version == .Lite07
+            assert got_path == .Some("/live/room")
+            assert got_token == .Some(std.bytes.of_str("secret-token"))
+            assert got_impl == .Some("boq")
+            assert server_impl == .Some("boq") && !server_has_client_fields
+        }
+        relay.shutdown(std.time.seconds(2))?
+    }
+}

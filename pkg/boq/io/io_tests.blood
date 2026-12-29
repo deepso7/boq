@@ -40,6 +40,8 @@ test "certificates and keys are read from files, and bad ones are refused" {
 }
 
 test "protocol preferences select supported ALPN names in order" {
+    assert DEFAULT_PROTOCOL_PREF == .Auto
+    assert default_alpns() == ["moq-lite-07", "moq-lite-04"]
     assert ProtocolPref.Auto.alpns() == ["moq-lite-07", "moq-lite-04"]
     assert ProtocolPref.Lite07.alpns() == ["moq-lite-07"]
     assert ProtocolPref.Lite04.alpns() == ["moq-lite-04"]
