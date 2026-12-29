@@ -109,6 +109,12 @@ from `.repos/moq`, `MOQ_REPO` or a fresh clone. `KEEP_LOGS=1` keeps the logs of 
 
 ## Benchmarks (`boq` vs `moq-relay`)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks-mito-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/benchmarks-mito-light.png">
+  <img alt="boq vs moq-relay Linux benchmarks (6-run average)" src="docs/benchmarks-mito-light.png">
+</picture>
+
 With identical Rust clients, `boq relay` sustained the same paced fanout with **43–59% less relay CPU time**
 and **about half the peak RSS**. Unpaced, `moq-relay` delivered more throughput, especially at eight subscribers.
 `boq relay` currently runs on one thread via `bquic.io.listen`. `moq-relay` uses multithreaded Tokio across all eight vCPUs.
