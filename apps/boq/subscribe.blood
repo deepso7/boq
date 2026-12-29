@@ -222,7 +222,7 @@ pub fn subscribe(args: SubscribeArgs)
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native }
     fails { Failure } {
     let path = parse_path(args.broadcast)?
-    let c = connect(args.addr, args.ca, args.sni)?
+    let c = connect(args.addr, args.ca, args.sni, args.version, args.path, args.token)?
     defer c.close()
     let signals = watch_signals()?
     defer unwatch_signals(move signals)
@@ -262,7 +262,7 @@ pub fn announced(args: AnnouncedArgs)
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native }
     fails { Failure } {
     let prefix = parse_path(args.prefix)?
-    let c = connect(args.addr, args.ca, args.sni)?
+    let c = connect(args.addr, args.ca, args.sni, args.version, args.path, args.token)?
     defer c.close()
     let signals = watch_signals()?
     defer unwatch_signals(move signals)

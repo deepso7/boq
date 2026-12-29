@@ -39,10 +39,27 @@ test "certificates and keys are read from files, and bad ones are refused" {
     }
 }
 
-test "only moq-lite-04 is supported" {
+test "protocol preferences select supported ALPN names in order" {
+    assert ProtocolPref.Auto.alpns() == ["moq-lite-07", "moq-lite-04"]
+    assert ProtocolPref.Lite07.alpns() == ["moq-lite-07"]
+    assert ProtocolPref.Lite04.alpns() == ["moq-lite-04"]
+    assert alpn_to_version("moq-lite-07") == .Some(.Lite07)
     assert alpn_to_version("moq-lite-04") == .Some(.Lite04)
     assert alpn_to_version("moql") == .None
-    assert MoqClientConfig {}.into_bquic().alpn == ["moq-lite-04"]
+    assert alpn_to_version("moq-lite-06") == .None
+}
+
+test "session setup stays separate from transport configuration" {
+    let c = MoqClientConfig {}
+    assert c.path == boq.Path.empty() && c.token == .None
+    assert c.alpn == DEFAULT_PROTOCOL_PREF.alpns()
+    let setup = c.with_protocol(.Lite07).with_path(boq.Path.parse("room/a")?).with_token("secret")
+    assert setup.path.as_str() == "room/a" && setup.token == .Some("secret")
+    assert setup.into_bquic().alpn == ["moq-lite-07"]
+    let server = MoqServerConfig { identities: [] }.with_protocol(.Auto)
+    assert server.alpn == all_alpns()
+    let MoqServerConfig { identities, .. } = server
+    identities.drain_with { move identity => identity.wipe() }
 }
 
 test "errors and codes are translated" {
