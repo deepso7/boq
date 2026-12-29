@@ -22,6 +22,8 @@ pub struct NodeConfig {
     pub origin_limits: OriginLimits = OriginLimits {}
     /// Groups in flight per connection. Additional groups wait for a writer.
     pub max_active_writers: u64 = 16
+    /// Stop admitting media at this connection-wide occupancy. Drivers reserve space for control.
+    pub media_send_cap: u64 = std.u64.MAX
     pub write_chunk_bytes: u64 = 16_384
     /// What one connection may read, and write of groups, per pump.
     pub peer_tick_budget: u64 = 65_536
@@ -121,7 +123,7 @@ pub fn Node.is_drained(n: Node) -> bool {
             if sess_unsent(b) > 0 || (b.fin && !b.tx_done) { return false }
         }
         for v in s.serves {
-            if !v.queue.is_empty() || !v.writers.is_empty() || node_can_finish(n, v) { return false }
+            if !v.queue.is_empty() || !v.writers.is_empty() || node_finish_pending(n, v) { return false }
         }
     }
     true
@@ -139,11 +141,20 @@ pub fn Node.on_connected(mut n: Node, conn: u64, version: Version, _now: std.tim
     }
 }
 
+pub fn Node.at_stream_limit(n: Node, conn: u64) -> bool {
+    let .Some(si) = n.index.get_cloned(conn) else { return false }
+    node_stream_limit(n, si)
+}
+
+priv fn node_stream_limit(n: Node, si: u64) -> bool {
+    n.sessions[si].bidis.len() + n.sessions[si].rxs.len() >= n.config.limits.max_streams
+}
+
 /// The peer opened a stream.
 pub fn Node.on_opened(mut n: Node, conn: u64, stream: u64, dir: Dir, _now: std.time.Instant) {
     let .Some(si) = n.index.get_cloned(conn) else { return }
     if n.sessions[si].lost { return }
-    if n.sessions[si].bidis.len() + n.sessions[si].rxs.len() >= n.config.limits.max_streams {
+    if node_stream_limit(n, si) {
         n.sessions[si].acts.push(if dir is .Uni { .Stop { stream, code: .TooFarBehind } } else { .Abandon { stream, code: .Internal } })
         n.sessions[si].acts.push(.Forget(stream))
         return
@@ -228,6 +239,7 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
 /// more could be done at once: poll for events without waiting, and pump again.
 pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instant) -> bool {
     for si in 0..n.sessions.len() {
+        n.sessions[si].ack_retry = std.u64.MAX
         sess_refresh_finished(mut n.sessions[si], mut l)
         node_act(mut n, mut l, si)
         if !n.sessions[si].lost { node_read(mut n, mut l, si, now, n.config.peer_tick_budget) }
@@ -241,6 +253,7 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         node_open(mut n, mut l, si)
         node_flush(mut n, mut l, si)
         node_send(mut n, mut l, si)
+        if n.sessions[si].media_blocked { n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000) }
         node_priorities(mut n.sessions[si], mut l)
         node_act(mut n, mut l, si)
     }
@@ -272,9 +285,9 @@ priv fn node_has_work(n: Node, s: Session) -> bool {
         if node_rx_ready(n, r) { return true }
     }
     for v in s.serves {
-        if node_can_finish(n, v) || node_is_served(s, v) { return true }
+        if (s.ack_retry == std.u64.MAX && node_finish_pending(n, v)) || node_is_served(s, v) { return true }
     }
-    sess_pick(s, n.origin, n.config.max_active_writers).is_some()
+    !s.media_blocked && sess_pick(s, n.origin, n.config.max_active_writers).is_some()
 }
 
 /// When to pump next even if nothing happens, for groups that get too old and
@@ -288,6 +301,7 @@ pub fn Node.next_deadline(n: Node, now: std.time.Instant) -> Option<std.time.Ins
             for item in v.queue { best = std.num.min(best, sess_expiry(item, limit) ?? std.u64.MAX) }
             for w in v.writers { best = std.num.min(best, sess_expiry(w.item, limit) ?? std.u64.MAX) }
         }
+        best = std.num.min(best, s.ack_retry)
         best = std.num.min(best, s.finished_deadline)
         for r in s.recvs {
             if r.state is .Draining(until) && !node_receiving(s, r.id) { best = std.num.min(best, until) }
@@ -1043,7 +1057,12 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
     if !n.sessions[si].serves[vi].ok_sent && (local || demand == .Live || demand == .Ended) {
         node_acknowledge(mut n, si, vi)
     }
-    if node_can_finish(n, n.sessions[si].serves[vi]) {
+    if node_finish_pending(n, n.sessions[si].serves[vi]) {
+        // ACKs need not produce a Writable event.
+        if !node_can_finish(n.sessions[si], key) {
+            n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000)
+            return
+        }
         n.sessions[si].serves[vi].finishing = true
         if sess_bidi(n.sessions[si], key) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
     } else if node_is_served(n.sessions[si], n.sessions[si].serves[vi]) {
@@ -1058,13 +1077,14 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
     }
 }
 
-/// Whether a subscription can have its FIN: nothing will be added, and every
-/// group has at least named itself on a stream.
-priv fn node_can_finish(n: Node, v: Serve) -> bool {
-    if v.finishing || !v.ok_sent || !v.queue.is_empty() { return false }
-    for w in v.writers {
-        if w.frame == 0 && !w.sized && w.head_at < w.head.len() { return false }
-    }
+/// The high-priority control FIN must not overtake a queued group header.
+priv fn node_can_finish(s: Session, bidi: u64) -> bool {
+    for f in s.finished { if f.bidi == bidi && f.charge > 0 { return false } }
+    true
+}
+
+priv fn node_finish_pending(n: Node, v: Serve) -> bool {
+    if v.finishing || !v.ok_sent || !v.queue.is_empty() || !v.writers.is_empty() { return false }
     let .Some(t) = n.origin.track(v.track) else { return false }
     t.ended || node_past_end(n, v, t.latest_key)
 }
@@ -1097,7 +1117,7 @@ priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         if node_rx_ready(n, r) { streams.push(r.stream) }
     }
     // The last to arrive is likely the newest group.
-    streams.reverse()
+    if n.config.role == .Relay { streams.reverse() }
     for stream in streams { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
 }
 
@@ -1616,7 +1636,12 @@ priv fn node_flush<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
 
 /// Writes groups, a chunk at a time, always of the most urgent one.
 priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    n.sessions[si].media_blocked = false
     let left = n.config.peer_tick_budget
+    if n.config.media_send_cap != std.u64.MAX {
+        let room = n.config.media_send_cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
+        left = std.num.min(left, room)
+    }
     while left > 0 && !n.sessions[si].lost {
         let .Some(pick) = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers) else { return }
         n.turn += 1
@@ -1628,6 +1653,9 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
         }
         let max = std.num.min(left, n.config.write_chunk_bytes)
         left -= node_write_group(mut n, mut l, si, pick.serve, wi, max)
+    }
+    if n.config.media_send_cap != std.u64.MAX && sess_pick(n.sessions[si], n.origin, n.config.max_active_writers).is_some() {
+        n.sessions[si].media_blocked = l.conn_send_buffered(n.sessions[si].conn) >= n.config.media_send_cap
     }
 }
 
@@ -1753,7 +1781,7 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
     total
 }
 
-/// Keep a reset handle only while the transport still holds group data.
+/// Keep a reset handle only until the transport acknowledges FIN.
 priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, wi: u64) {
     let (stream, item) = (n.sessions[si].serves[vi].writers[wi].stream, n.sessions[si].serves[vi].writers[wi].item)
     sess_unpin(mut n.origin, item.group)
@@ -1761,8 +1789,8 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
     assert removed.is_ok()
     let conn = n.sessions[si].conn
     l.finish(conn, stream)
-    let charge = l.send_buffered(conn, stream)
-    if charge == 0 {
+    let .Some(charge) = l.send_buffered(conn, stream) else {
+        n.sessions[si].serves[vi].priority_changed = true
         l.forget(conn, stream)
         return
     }

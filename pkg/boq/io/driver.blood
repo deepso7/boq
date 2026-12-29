@@ -4,6 +4,46 @@ namespace boq.io
 // Bound each turn even when a busy socket never runs out of events.
 priv const EVENT_BATCH: u64 = 64
 
+@derive(Copy)
+priv struct ReadBatch {
+    pending: bool = false
+    media: bool = false
+}
+
+priv fn batch_before_open(batch: ReadBatch, node: boq.Node, conn: u64, dir: boq.Dir) -> bool {
+    // Opened makes a bidi readable even before its first Readable event.
+    (batch.media && dir == .Bidi) || (batch.pending && node.at_stream_limit(conn))
+}
+
+priv fn ReadBatch.opened<L: boq.Link + ?Discard>(mut batch: ReadBatch, mut node: boq.Node, mut link: L, conn: u64, id: u64, dir: boq.Dir, now: std.time.Instant) {
+    if batch_before_open(batch, node, conn, dir) {
+        let _ = node.pump(mut link, now)
+        batch = ReadBatch {}
+    }
+    node.on_opened(conn, id, dir, now)
+    if dir == .Bidi { batch.pending = true }
+}
+
+priv fn batch_before_read(mut batch: ReadBatch, id: u64) -> bool {
+    // QUIC stream ID bit 1 distinguishes uni media from bidi control.
+    let media = (id & 2) != 0
+    let flush = batch.media && !media
+    batch.media = media
+    batch.pending = true
+    flush
+}
+
+priv fn ReadBatch.readable<L: boq.Link + ?Discard>(mut batch: ReadBatch, mut node: boq.Node, mut link: L, conn: u64, id: u64, now: std.time.Instant) {
+    if batch_before_read(mut batch, id) { let _ = node.pump(mut link, now) }
+    node.on_readable(conn, id, now)
+}
+
+priv fn media_cap(config: boq.NodeConfig, limits: bquic.Limits) -> u64 {
+    let capacity = limits.connection_send_buffer
+    let reserve = std.num.min(262_144u64, capacity / 4)
+    std.num.min(config.media_send_cap, capacity - reserve)
+}
+
 pub struct RelayOptions {
     /// Forward each incoming stream as data arrives. A publisher may finish
     /// its last stream first, leaving earlier streams waiting for payload.
@@ -68,6 +108,7 @@ pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerCo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let config = options.node
     if options.hop_id != 0 { config.hop_id = options.hop_id }
+    config.media_send_cap = media_cap(config, server_config.limits)
     let link = ServerLink.listen(address, move server_config)?
     errdefer link.close()
     let node = new_node(config, .Relay)?
@@ -87,6 +128,7 @@ pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
     let until = time_limit(max_wait)
     if r.runnable { let _ = r.node.pump(mut r.link, instant()) }
     let wait = poll_wait(r.node, r.runnable, until)
+    let batch = ReadBatch {}
     for _ in 0..EVENT_BATCH {
         let event = r.link.next_within(wait) catch {
             bquic.io.Error.Timeout => break
@@ -99,8 +141,8 @@ pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
                 break
             }
             .Some(.Connected { conn, version }) => r.node.on_connected(conn, version, now)
-            .Some(.Opened { conn, id, dir }) => r.node.on_opened(conn, id, dir, now)
-            .Some(.Readable { conn, id }) => r.node.on_readable(conn, id, now)
+            .Some(.Opened { conn, id, dir }) => batch.opened(mut r.node, mut r.link, conn, id, dir, now)
+            .Some(.Readable { conn, id }) => batch.readable(mut r.node, mut r.link, conn, id, now)
             .Some(.Writable { conn, id }) => r.node.on_writable(conn, id, now)
             .Some(.StreamsAvailable { conn, dir }) => r.node.on_streams_available(conn, dir, now)
             .Some(.Closed { conn, .. }) => {
@@ -139,6 +181,7 @@ pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 pub fn Client.connect(address: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
+    settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect(address, move config)?, move node, options.keepalive)
@@ -147,6 +190,7 @@ pub fn Client.connect(address: str, move config: MoqClientConfig, options: Clien
 pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
+    settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive)
@@ -212,6 +256,7 @@ pub fn Client.step(mut c: Client, max_wait: std.time.Duration) -> bool
     if c.keepalive.ns > 0 { until = std.num.min(until, c.next_ping.ns) }
     let wait = poll_wait(c.node, c.runnable, until)
     let traffic = false
+    let batch = ReadBatch {}
     for _ in 0..EVENT_BATCH {
         let event = c.link.next_within(wait) catch {
             bquic.io.Error.Timeout => break
@@ -224,8 +269,8 @@ pub fn Client.step(mut c: Client, max_wait: std.time.Duration) -> bool
                 c.closed = drain_reads(mut c.node, mut c.link, now)
                 return !c.closed
             }
-            .Some(.Opened { id, dir }) => c.node.on_opened(0, id, dir, now)
-            .Some(.Readable(id)) => c.node.on_readable(0, id, now)
+            .Some(.Opened { id, dir }) => batch.opened(mut c.node, mut c.link, 0, id, dir, now)
+            .Some(.Readable(id)) => batch.readable(mut c.node, mut c.link, 0, id, now)
             .Some(.Writable(id)) => c.node.on_writable(0, id, now)
             .Some(.StreamsAvailable(dir)) => c.node.on_streams_available(0, dir, now)
             .Some(.Wake) => break

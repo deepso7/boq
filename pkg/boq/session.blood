@@ -96,7 +96,9 @@ priv struct Writer {
 }
 
 priv struct Finished {
+    delivered: bool = false
     charge: u64
+    evicted: bool = false
     retired: Option<u64> = .None
     stream: u64
     bidi: u64
@@ -192,6 +194,8 @@ priv struct Session {
     /// FIN transfers ownership of the payload to QUIC, not necessarily to the peer.
     /// Keep reset handles in completion order, even across subscription turnover.
     finished: Vec<Finished> = []
+    media_blocked: bool = false
+    ack_retry: u64 = std.u64.MAX
     finished_bytes: u64 = 0
     finished_deadline: u64 = std.u64.MAX
     displaced: bool = false
@@ -308,6 +312,7 @@ priv fn sess_unpin(mut o: Origin, group: GroupId) {
 priv fn sess_drop_writer(mut s: Session, mut o: Origin, vi: u64, wi: u64, code: StreamCode) {
     let stream = s.serves[vi].writers[wi].stream
     sess_unpin(mut o, s.serves[vi].writers[wi].item.group)
+    s.serves[vi].priority_changed = true
     let removed = try s.serves[vi].writers.swap_remove(wi)
     assert removed.is_ok()
     s.acts.push(.Reset { stream, code })
@@ -393,19 +398,23 @@ priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, mut l: L) {
     let total = 0u64
     let delivered = false
     for f in mut s.finished {
-        f.charge = l.send_buffered(s.conn, f.stream)
-        if f.charge == 0 {
+        if l.send_buffered(s.conn, f.stream) is .Some(bytes) {
+            f.charge = bytes
+            total += bytes
+        } else {
+            f.delivered = true
+            for v in mut s.serves { if v.bidi == f.bidi { v.priority_changed = true } }
             l.forget(s.conn, f.stream)
             delivered = true
         }
-        total += f.charge
     }
-    if delivered { s.finished.retain { f => f.charge > 0 } }
+    if delivered { s.finished.retain { f => !f.delivered } }
     s.finished_bytes = total
 }
 
 priv fn sess_drop_finished(mut s: Session, i: u64, code: StreamCode) {
     let stream = s.finished[i].stream
+    if sess_serve(s, s.finished[i].bidi) is .Some(vi) { s.serves[vi].priority_changed = true }
     s.finished_bytes -= s.finished[i].charge
     s.acts.push(.Reset { stream, code })
     s.acts.push(.Forget(stream))
@@ -417,7 +426,8 @@ priv fn sess_evictions(mut s: Session, o: Origin) {
     for v in mut s.serves { v.sent.retain { group => o.group(group).is_some() } }
     for f in mut s.finished {
         if o.group(f.item.group).is_some() { continue }
-        f.retired = .Some(0)
+        if f.evicted { continue }
+        f.evicted = true
         s.finished_deadline = 0
     }
 }
@@ -429,6 +439,11 @@ priv fn sess_expire_finished(mut s: Session, now: u64) {
     s.finished_deadline = std.u64.MAX
     let i = 0u64
     while i < s.finished.len() {
+        // Evictions can happen outside pump, where there is no clock.
+        if s.finished[i].evicted {
+            let grace = now.saturating_add(20_000_000)
+            s.finished[i].retired = .Some(std.num.min(grace, s.finished[i].retired ?? std.u64.MAX))
+        }
         let at = sess_finished_expiry(s.finished[i])
         if at <= now {
             sess_drop_finished(mut s, i, .Old)

@@ -178,9 +178,12 @@ impl boq.Link for ClientLink {
         let s = open_client_stream(l, conn, id)?
         l.client.writable(s) catch { error => fail link_error(error) }
     }
-    fn send_buffered(l: Self, conn: u64, id: u64) -> u64 {
-        let .Ok(s) = try client_stream(l, conn, id) else { return 0 }
-        l.client.send_buffered(s) ?? 0
+    fn conn_send_buffered(l: Self, conn: u64) -> u64 {
+        if conn == 0 { l.client.stats().send_buffered } else { 0 }
+    }
+    fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
+        let .Ok(s) = try client_stream(l, conn, id) else { return .None }
+        l.client.send_buffered(s)
     }
     fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64) {
         if (try client_stream(l, conn, id)) is .Ok(s) { l.client.set_priority(s, priority) }

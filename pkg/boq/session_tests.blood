@@ -133,11 +133,13 @@ test "session completes a group that ends after the track" {
     s.nodes[0].end_track(track)?
     sim_run(mut s)?
     assert sim_frames(s, 1, sub).is_empty()
-    sim_wait(mut s, 100)?
+    sim_wait(mut s, 300)?
+    assert !s.nodes[0].is_drained()
+    assert !s.link.conns[0].streams[0].halves[0].fin
     s.link.conns[0].paused = false
     sim_run(mut s)?
     assert sim_frames(s, 1, sub) == ["3:last"]
-    sim_wait(mut s, 200)?
+    sim_wait(mut s, 250)?
     assert sim_when(s, 1, { e => e is .TrackEnded { .. } })? > sim_when(s, 1, { e => e is .GroupEnded { .. } })?
 }
 
@@ -187,7 +189,7 @@ test "session refuses streams it doesn't know and lives on" {
     let _ = sim_say(mut s, 9, conn, .Uni, "\x07", false)?
     let _ = sim_say(mut s, 9, conn, .Uni, wire_group(5, 1, ["x"])?, false)?
     sim_run(mut s)?
-    assert [c.code for c in s.link.stops] == [0x30, 0x30, 0x30, 0x33, 0x30]
+    assert [c.code for c in s.link.stops] == [0x30, 0x30, 0x30, 0x30, 0x33]
     let ask = sim_say(mut s, 9, conn, .Bidi, wire_subscribe(0, "a", VIDEO)?, false)?
     sim_run(mut s)?
     let (reply, _) = sim_hear(mut s, 9, conn, ask)?
@@ -562,8 +564,8 @@ test "too old incoming group reports its decoded key without a group handle" {
     let s = sim_new([NodeConfig { origin_limits: OriginLimits { max_groups_per_track: 1 } }])
     let conn = sim_connect(mut s, 0, 9)
     let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
-    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 7, ["old"])?, true)?
     let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 8, ["new"])?, true)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 7, ["old"])?, true)?
     sim_run(mut s)?
     assert sim_frames(s, 0, sub) == ["8:new"]
     assert s.logs[0].contains(.SubscribeDrop { conn, sub_id: sub, start: 7, end: 7, code: 0x34 })
@@ -873,6 +875,12 @@ test "equal priority subscriptions share the top rank despite different backlogs
     assert priorities.len() == 6
     assert priorities[4] == base && priorities[5] == base
     for i in 0..4 { assert priorities[i] < priorities[i + 1] }
+    let older = s.nodes[0].sessions[0].finished[3].stream
+    sess_drop_finished(mut s.nodes[0].sessions[0], 4, .Cancelled)
+    sim_run(mut s)?
+    s.link.at = 0
+    let i = fl_find(s.link, 0, older)?
+    assert s.link.conns[0].streams[i].halves[0].priority == base
 }
 
 test "finished byte budget keeps one oversized group until a newer group finishes" {
@@ -892,4 +900,58 @@ test "finished byte budget keeps one oversized group until a newer group finishe
     assert sim_resets(s, 0, 0) == [0x34]
     assert s.nodes[0].sessions[0].finished.len() == 1
     assert s.nodes[0].sessions[0].finished[0].item.key == 2
+}
+
+test "client reads batched groups in arrival order" {
+    let s = sim_new([NodeConfig {}])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 7, ["old"])?, true)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 8, ["new"])?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, sub) == ["7:old", "8:new"]
+}
+
+test "finished streams retain their reset handle until FIN is acknowledged" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, track, 1, ["x"])?
+    sim_run(mut s)?
+    let id = s.nodes[0].sessions[0].finished[0].stream
+    s.link.at = 0
+    let i = fl_find(s.link, 0, id)?
+    s.link.conns[0].streams[i].halves[0].data.clear()
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].finished.len() == 1
+    assert s.nodes[0].sessions[0].finished_bytes == 0
+    assert s.link.conns[0].streams[i].known[0]
+    s.link.conns[0].streams[i].halves[0].ended = true
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].finished.is_empty()
+    assert !s.link.conns[0].streams[i].known[0]
+}
+
+test "a stalled media writer leaves room for another subscription reply" {
+    let s = sim_pair()
+    s.link.conns[0].connection_window = 65_536
+    s.nodes[0].config.media_send_cap = 49_152
+    let a = sim_publish(mut s, 0, "a")?
+    let _ = sim_publish(mut s, 0, "b")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, a, 1, ["x".repeat(65_536)])?
+    sim_run(mut s)?
+    s.link.at = 0
+    assert s.link.conn_send_buffered(0) == 49_152
+    let b = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .SubscribeOk { sub_id, .. } && sub_id == b }) == 1
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .FrameReceived { size: 65_536, .. } }) == 1
 }

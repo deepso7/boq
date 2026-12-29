@@ -71,3 +71,32 @@ test "client trust defaults to system roots and forwards certificate hashes" {
     let config = MoqClientConfig {}.with_trust(.CertificateHashes([hash])).into_bquic()
     assert config.trust is .CertificateHashes(hashes) && hashes == [hash]
 }
+
+test "batch pumps media before subsequent control from either initiator" {
+    let batch = ReadBatch {}
+    assert !batch_before_read(mut batch, 0)
+    assert !batch_before_read(mut batch, 2)
+    assert !batch_before_read(mut batch, 7)
+    assert batch_before_read(mut batch, 1)
+    assert !batch_before_read(mut batch, 4)
+    assert !batch_before_read(mut batch, 3)
+    assert batch_before_read(mut batch, 8)
+}
+
+test "small connections reserve control space" {
+    let limits = bquic.Limits { connection_send_buffer: 65_536, ..DEFAULT_LIMITS }
+    assert media_cap(boq.NodeConfig {}, limits) == 49_152
+}
+
+test "pending reads get a turn before an open at the stream limit" {
+    let node = boq.Node.new(boq.NodeConfig { limits: boq.ResourceLimits { max_streams: 1 } }, [0; 32])
+    let now = std.time.Instant { ns: 0 }
+    node.on_connected(0, .Lite04, now)
+    let batch = ReadBatch {}
+    node.on_opened(0, 2, .Uni, now)
+    assert !batch_before_open(batch, node, 0, .Uni)
+    assert !batch_before_read(mut batch, 2)
+    assert batch_before_open(batch, node, 0, .Uni)
+    assert !batch_before_open(batch, node, 1, .Uni)
+    assert batch_before_open(batch, node, 1, .Bidi)
+}

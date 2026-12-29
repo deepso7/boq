@@ -48,6 +48,7 @@ priv struct FlConn {
     refused: Vec<(u64, Dir)> = []
     /// Unread bytes that a stream holds.
     window: u64 = 65_536
+    connection_window: u64 = std.u64.MAX
     /// Unidirectional streams that arrive are not reported or read.
     paused: bool = false
     closed: bool = false
@@ -69,6 +70,7 @@ priv enum FlEvent {
 priv struct FlCut { by: u64, conn: u64, stream: u64, code: u64 }
 
 priv struct FakeLink {
+    acked: bool = false
     /// Who calls.
     at: u64
     conns: Vec<FlConn>
@@ -142,6 +144,7 @@ impl Link for FakeLink {
         out.push_bytes(l.conns[conn].streams[i].halves[1 - end].data.view_of()[..len])
         l.conns[conn].streams[i].halves[1 - end].data.consume(len)
         let fin = len == have && l.conns[conn].streams[i].halves[1 - end].fin
+        if len > 0 || fin { l.acked = true }
         if fin { l.conns[conn].streams[i].halves[1 - end].ended = true }
         if len == 0 && !fin && l.conns[conn].closed { fail .Closed }
         Got { len, fin }
@@ -166,12 +169,21 @@ impl Link for FakeLink {
             fail .StreamStopped(code)
         }
         if l.conns[conn].streams[i].halves[end].fin || fl_over(l.conns[conn].streams[i].halves[end]) { return 0 }
-        l.conns[conn].window.saturating_sub(l.conns[conn].streams[i].halves[end].data.len())
+        let room = l.conns[conn].window.saturating_sub(l.conns[conn].streams[i].halves[end].data.len())
+        if l.conns[conn].connection_window == std.u64.MAX { return room }
+        std.num.min(room, l.conns[conn].connection_window.saturating_sub(l.conn_send_buffered(conn)))
     }
-    fn send_buffered(l: Self, conn: u64, id: u64) -> u64 {
+    fn conn_send_buffered(l: Self, conn: u64) -> u64 {
         let .Ok(end) = try fl_end(l, conn) else { return 0 }
-        let .Ok(i) = try fl_find(l, conn, id) else { return 0 }
-        l.conns[conn].streams[i].halves[end].data.len()
+        let total = 0u64
+        for stream in l.conns[conn].streams { total += stream.halves[end].data.len() }
+        total
+    }
+    fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
+        let .Ok(end) = try fl_end(l, conn) else { return .None }
+        let .Ok(i) = try fl_find(l, conn, id) else { return .None }
+        if fl_over(l.conns[conn].streams[i].halves[end]) { return .None }
+        .Some(l.conns[conn].streams[i].halves[end].data.len())
     }
     fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64) {
         let .Ok(end) = try fl_end(l, conn) else { return }
@@ -332,7 +344,9 @@ priv fn sim_run(mut s: Sim) fails { NotFound } {
                 sim_deliver(mut s, conn, to, e)
             }
         }
-        if !busy { return }
+        // A read releases transport bytes, as if an ACK reached the sender.
+        if !busy && !s.link.acked { return }
+        s.link.acked = false
     }
     fail NotFound {}
 }

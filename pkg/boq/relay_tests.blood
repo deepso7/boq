@@ -496,6 +496,9 @@ test "relay eviction resets undelivered finished streams" {
         let _ = sim_group(mut s, 1, track, key, ["x"])?
         sim_run(mut s)?
     }
+    sim_wait(mut s, 19)?
+    assert sim_resets(s, 0, 1).is_empty()
+    sim_wait(mut s, 1)?
     assert sim_resets(s, 0, 1) == [0x34, 0x34]
     s.link.conns[1].paused = false
     sim_run(mut s)?
