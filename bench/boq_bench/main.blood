@@ -1,0 +1,233 @@
+/// Loopback throughput and one-way latency over moq-lite-04.
+namespace boq_bench
+
+@derive(cli.Command)
+pub struct Publish {
+    @cli.Command(positional: true)
+    pub addr: str
+    pub ca: str
+    @cli.Command(default: "localhost")
+    pub sni: str
+    @cli.Command(default: "bench")
+    pub broadcast: str
+    @cli.Command(default: "data")
+    pub track: str
+    pub send_buffer: Option<u64>
+    pub max_window: Option<u64>
+    pub groups: u64
+    pub frames: u64
+    pub bytes: u64
+    @cli.Command(default: "0")
+    pub interval_us: u64
+    @cli.Command(default: "500")
+    pub start_delay_ms: u64
+}
+
+@derive(cli.Command)
+pub struct Subscribe {
+    @cli.Command(positional: true)
+    pub addr: str
+    pub ca: str
+    @cli.Command(default: "localhost")
+    pub sni: str
+    @cli.Command(default: "bench")
+    pub broadcast: str
+    @cli.Command(default: "data")
+    pub track: str
+    pub send_buffer: Option<u64>
+    pub max_window: Option<u64>
+    @cli.Command(default: "32")
+    pub inbox_mib: u64
+    pub expected_frames: u64
+    @cli.Command(default: "60")
+    pub timeout_s: u64
+}
+
+@derive(cli.Command)
+@cli.Command(name: "boq-bench")
+pub enum Command {
+    Publish(Publish)
+    Subscribe(Subscribe)
+}
+
+priv struct Failure { why: str }
+
+priv fn connect(addr: str, ca: str, sni: str, send_buffer: Option<u64>, max_window: Option<u64>, inbox_mib: u64) -> boq.io.Client
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failure } {
+    let at = std.sys.SocketAddr.parse(addr) catch { _ => fail Failure { why: "expected ip:port" } }
+    let roots = boq.io.load_trust_store(ca) catch { e => fail Failure { why: "CA: $e" } }
+    let config = boq.io.MoqClientConfig {}.with_roots(move roots)
+    if send_buffer is .Some(n) { config.limits.send_buffer = n }
+    if max_window is .Some(n) { config.limits.max_window = n }
+    let options = boq.io.ClientOptions {}
+    options.node.origin_limits.max_track_bytes = inbox_mib << 20
+    boq.io.Client.connect_addr(at, sni, move config, options) catch { e => fail Failure { why: "connect: $e" } }
+}
+
+priv fn pump(mut c: boq.io.Client, ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failure, bquic.io.Error } {
+    if !c.step(std.time.nanos(ns))? { fail Failure { why: "relay disconnected" } }
+    let _ = c.take_events()
+}
+
+priv fn wait_until(mut c: boq.io.Client, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failure, bquic.io.Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        pump(mut c, deadline - now)?
+    }
+}
+
+priv fn drain(mut c: boq.io.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { Failure, bquic.io.Error } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    pump(mut c, 0)?
+    while !c.is_drained() {
+        if std.sys.Clock.now() >= deadline { fail Failure { why: "drain timed out" } }
+        pump(mut c, 100_000)?
+    }
+}
+
+priv fn stats(groups: u64, frames: u64, bytes: u64, ns: u64) -> str {
+    let ms = ns.to_f64() / 1_000_000.0
+    let rate = if ns == 0 { 0.0 } else { bytes.to_f64() * 1000.0 / ns.to_f64() }
+    "groups=$groups frames=$frames bytes=$bytes elapsed_ms=${std.text.fmt_f64_fixed(ms, 3)} mbps=${std.text.fmt_f64_fixed(rate, 2)}"
+}
+
+priv fn publish(a: Publish)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, bquic.io.Native }
+    fails { Failure, bquic.io.Error } {
+    if a.groups == 0 || a.frames == 0 || a.bytes < 8 || a.bytes > (boq.OriginLimits {}.max_frame_bytes) {
+        fail Failure { why: "expected positive groups and frames, and 8..16777216 bytes" }
+    }
+    let c = connect(a.addr, a.ca, a.sni, a.send_buffer, a.max_window, 32)?
+    defer c.close()
+    let path = boq.Path.parse(a.broadcast) catch { e => fail Failure { why: "$e" } }
+    let broadcast = c.publish_broadcast(path) catch { e => fail Failure { why: "$e" } }
+    let track = c.ensure_track(broadcast, a.track) catch { e => fail Failure { why: "$e" } }
+    let payload = std.bytes.Bytes.new()
+    payload.resize(a.bytes, 0x42)
+    wait_until(mut c, std.sys.Clock.now() + a.start_delay_ms * 1_000_000)?
+    let start = std.time.Instant { ns: std.sys.Clock.now() }
+    let deadline = start.ns
+    let buffer = a.send_buffer ?? boq.io.DEFAULT_LIMITS.send_buffer
+    let window = a.max_window ?? boq.io.DEFAULT_LIMITS.max_window
+    for key in 0..a.groups {
+        let group = c.begin_group(track, key) catch { e => fail Failure { why: "$e" } }
+        for _ in 0..a.frames {
+            if a.interval_us > 0 { wait_until(mut c, deadline)? }
+            payload.put_u64_be(0, std.sys.Clock.wall().ns.to_u64())
+            let _ = c.publish_frame(group, payload.view_of()) catch { e => fail Failure { why: "$e" } }
+            if a.interval_us > 0 {
+                pump(mut c, 0)?
+                deadline += a.interval_us * 1000
+            }
+        }
+        c.finish_group(group) catch { e => fail Failure { why: "$e" } }
+        // Hand the group to QUIC before a later group can evict it from the origin.
+        drain(mut c)?
+        // A short group can fit in a single QUIC stream buffer. In that case
+        // engine drain alone lets arbitrarily many streams race the relay.
+        if a.interval_us == 0 && a.frames * a.bytes <= std.num.max(buffer, window) {
+            let until = std.sys.Clock.now() + 30_000_000_000
+            // Leave room for one packet whose ACK the peer may delay.
+            let outstanding = std.num.min(c.stats().datagram_size, a.frames * a.bytes + 64)
+            while c.stats().in_flight > outstanding {
+                if std.sys.Clock.now() >= until { fail Failure { why: "QUIC stalled" } }
+                pump(mut c, 0)?
+            }
+        }
+    }
+    c.end_track(track) catch { e => fail Failure { why: "$e" } }
+    drain(mut c)?
+    let elapsed = std.sys.Clock.now() - start.ns
+    wait_until(mut c, std.sys.Clock.now() + 300_000_000)?
+    c.unpublish_broadcast(broadcast) catch { e => fail Failure { why: "$e" } }
+    c.shutdown(std.time.seconds(5))?
+    let frames = a.groups * a.frames
+    std.sys.Stdio.write_out("PUB ${stats(a.groups, frames, frames * a.bytes, elapsed)}\n") catch { e => fail Failure { why: "stdout: $e" } }
+}
+
+priv fn percentile(samples: Vec<u64>, p: u64) -> str {
+    if samples.is_empty() { return "0.0" }
+    let ns = samples[(samples.len() * p - 1) / 100]
+    std.text.fmt_f64_fixed(ns.to_f64() / 1000.0, 1)
+}
+
+priv fn subscribe(a: Subscribe)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, bquic.io.Native }
+    fails { Failure, bquic.io.Error } {
+    if a.expected_frames == 0 { fail Failure { why: "expected a positive frame count" } }
+    let c = connect(a.addr, a.ca, a.sni, a.send_buffer, a.max_window, a.inbox_mib)?
+    defer c.close()
+    let path = boq.Path.parse(a.broadcast) catch { e => fail Failure { why: "$e" } }
+    let _ = c.watch_announcements(path) catch { e => fail Failure { why: "$e" } }
+    let subscribed = false
+    let samples = Vec.with_capacity<u64>(std.num.min<u64>(a.expected_frames, 16_777_216))
+    let groups = 0u64
+    let bytes = 0u64
+    let first = 0u64
+    let last = 0u64
+    let deadline = std.sys.Clock.now() + a.timeout_s * 1_000_000_000
+    while samples.len() < a.expected_frames {
+        let now = std.sys.Clock.now()
+        if now >= deadline || c.is_closed() {
+            break
+        }
+        let _ = c.step(std.time.nanos(deadline - now))?
+        for e in c.take_events() {
+            match e {
+                .Announced { path: announced, active: true, .. } => {
+                    if !subscribed && announced == path {
+                        let _ = c.subscribe(path, a.track, 0, 9_007_199_254_740_991, .None, .None) catch { e => fail Failure { why: "$e" } }
+                        subscribed = true
+                    }
+                }
+                .GroupEnded { group_id, .. } => c.release_group(group_id)
+                .GroupStarted { .. } => { groups += 1 }
+                .FrameReceived { group_id, frame_idx, size, .. } => {
+                    let recv = std.sys.Clock.wall().ns.to_u64()
+                    let data = c.origin().frame_slice(group_id, frame_idx, 0, size) ?? fail Failure { why: "evicted frame" }
+                    if size < 8 { fail Failure { why: "short frame" } }
+                    let sent = std.bytes.load_u64_be(data, 0)
+                    last = std.sys.Clock.now()
+                    if samples.is_empty() { first = last }
+                    samples.push(recv - std.num.min(recv, sent))
+                    c.release_through(group_id, frame_idx)
+                    bytes += size
+                    if samples.len() == a.expected_frames { break }
+                }
+                _ => {}
+            }
+        }
+    }
+    samples.sort_unstable()
+    let summary = stats(groups, samples.len(), bytes, last - first)
+    std.sys.Stdio.write_out("SUB $summary p50_us=${percentile(samples, 50)} p95_us=${percentile(samples, 95)} p99_us=${percentile(samples, 99)}\n") catch { e => fail Failure { why: "stdout: $e" } }
+    if samples.len() != a.expected_frames {
+        fail Failure { why: "received ${samples.len()}/${a.expected_frames} frames in $groups groups" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
+        try {
+            let cmd = cli.parse<Command>(std.os.args()) catch { u => return cli.report(u) }
+            match cmd {
+                .Publish(a) => publish(a)?
+                .Subscribe(a) => subscribe(a)?
+            }
+            0
+        } catch {
+            Failure { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                1
+            }
+        }
+    }
+}

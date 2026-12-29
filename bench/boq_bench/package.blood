@@ -1,0 +1,21 @@
+Package {
+    name: "boq_bench"
+    entry: "boq_bench.main"
+    caps: [.Fs, .Net, .Clock, .Random, .Env, .Stdio, .Process, .Scheduler]
+    deps: [
+        Dep { name: "boq" }
+        Dep { name: "boq.io", caps: [.Fs, .Net, .Clock, .Random] }
+        Dep {
+            name: "bquic"
+            source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.2.1", path: "pkg/bquic" }
+            caps: [.Fs]
+        }
+        Dep {
+            name: "bquic.io"
+            source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.2.1", path: "pkg/bquic/io" }
+            caps: [.Fs, .Net, .Clock, .Random]
+            allow_ffi: true
+        }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}
