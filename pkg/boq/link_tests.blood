@@ -28,6 +28,8 @@ impl Link for DummyLink {
         if l.stopped is .Some(code) { fail .StreamStopped(code) }
         1
     }
+    fn send_buffered(_l: Self, _conn: u64, _id: u64) -> u64 { 0 }
+    fn set_priority(mut _l: Self, _conn: u64, _id: u64, _priority: i64) {}
     fn finish(mut _l: Self, _conn: u64, _id: u64) {}
     fn reset(mut _l: Self, _conn: u64, _id: u64, _code: StreamCode) {}
     fn stop(mut l: Self, _conn: u64, _id: u64, code: StreamCode) { l.stopped = (try code.to_u64()).ok() }

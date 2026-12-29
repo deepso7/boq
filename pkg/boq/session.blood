@@ -97,8 +97,6 @@ priv struct Writer {
 
 priv struct Finished {
     charge: u64
-    grace_until: u64
-    evicted: bool = false
     retired: Option<u64> = .None
     stream: u64
     bidi: u64
@@ -114,6 +112,7 @@ priv struct Serve {
     /// Whether the origin counts it. It refuses to once a track has ended.
     counted: bool
     opts: SubscribeUpdate
+    priority_changed: bool = false
     /// Without a start, delivery begins at the latest group there was.
     floor: u64 = 0
     ok_sent: bool = false
@@ -388,10 +387,26 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
     }
 }
 
+/// ACKs arrive only between pumps. Refresh once before expiry or cancellation,
+/// then account for new streams as they finish during this turn.
+priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, mut l: L) {
+    let total = 0u64
+    let delivered = false
+    for f in mut s.finished {
+        f.charge = l.send_buffered(s.conn, f.stream)
+        if f.charge == 0 {
+            l.forget(s.conn, f.stream)
+            delivered = true
+        }
+        total += f.charge
+    }
+    if delivered { s.finished.retain { f => f.charge > 0 } }
+    s.finished_bytes = total
+}
+
 priv fn sess_drop_finished(mut s: Session, i: u64, code: StreamCode) {
     let stream = s.finished[i].stream
     s.finished_bytes -= s.finished[i].charge
-    // Reset is a no-op once QUIC has acknowledged the stream.
     s.acts.push(.Reset { stream, code })
     s.acts.push(.Forget(stream))
     let removed = try s.finished.remove(i)
@@ -402,8 +417,8 @@ priv fn sess_evictions(mut s: Session, o: Origin) {
     for v in mut s.serves { v.sent.retain { group => o.group(group).is_some() } }
     for f in mut s.finished {
         if o.group(f.item.group).is_some() { continue }
-        f.evicted = true
-        s.finished_deadline = std.num.min(s.finished_deadline, f.grace_until)
+        f.retired = .Some(0)
+        s.finished_deadline = 0
     }
 }
 
@@ -437,8 +452,7 @@ priv fn sess_update_finished(mut finished: Vec<Finished>, mut deadline: u64, bid
 }
 
 priv fn sess_finished_expiry(f: Finished) -> u64 {
-    let at = std.num.min(sess_expiry(f.item, f.limit) ?? std.u64.MAX, f.retired ?? std.u64.MAX)
-    if f.evicted { std.num.min(at, f.grace_until) } else { at }
+    std.num.min(sess_expiry(f.item, f.limit) ?? std.u64.MAX, f.retired ?? std.u64.MAX)
 }
 
 priv fn sess_writer_count(s: Session) -> u64 {

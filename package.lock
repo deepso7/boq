@@ -4,9 +4,9 @@ Lock {
       name: "bquic"
       url: "https://github.com/deepso7/bquic"
       version: "0.1.0"
-      ref: "refs/tags/v0.2.1"
-      commit: "eba929661946700420ec8ab12336a774aee95dc5"
-      hash: "blake3:64124fad72d3fddd83d39b85e6029d90330e1d3d9476e616c71b16ab02afe9c6"
+      ref: "refs/tags/v0.3.0"
+      commit: "c21ece52d68b16ff1de9fddc1dc55bc1a3cdc3e0"
+      hash: "blake3:898b8ef136a3fdd4be0c528512c11398eebc68209322c5a329a949c3193e2347"
       path: "pkg/bquic"
       deps: ["tls"]
       caps: [.Fs]
@@ -15,9 +15,9 @@ Lock {
       name: "bquic.io"
       url: "https://github.com/deepso7/bquic"
       version: "0.1.0"
-      ref: "refs/tags/v0.2.1"
-      commit: "eba929661946700420ec8ab12336a774aee95dc5"
-      hash: "blake3:f72ad82898ca8a4f0b0ccd206db3a626752f80f1110015539c5d9d29aed4e907"
+      ref: "refs/tags/v0.3.0"
+      commit: "c21ece52d68b16ff1de9fddc1dc55bc1a3cdc3e0"
+      hash: "blake3:218dceaa135d1589e58f4117510a873a8ba93ad53bbe58defaf149445c59ca53"
       path: "pkg/bquic/io"
       deps: ["bquic", "tls"]
       caps: [.Clock, .Fs, .Net, .Random]

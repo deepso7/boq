@@ -10,7 +10,8 @@ pub const DEFAULT_LIMITS: bquic.Limits = bquic.Limits {
     connection_window: 4_194_304
     bidi_streams: 100
     uni_streams: DEFAULT_UNI_STREAMS
-    send_buffer: 65_536
+    stream_send_buffer: 65_536
+    connection_send_buffer: 4_194_304
     max_window: 0
     message_buffer: 0
 }
@@ -30,8 +31,8 @@ pub enum ConfigError {
 pub struct MoqClientConfig {
     /// Most preferred first. Connecting fails if the server picks one that `alpn_to_version` doesn't know.
     pub alpn: Vec<str> = [boq.ALPN_LITE_04]
-    /// The certificates that the server's must lead to. `.None` takes the system's.
-    pub roots: Option<tls.TrustStore> = .None
+    /// System roots, a private trust store, or WebTransport certificate hashes.
+    pub trust: bquic.io.Trust = .System
     /// How long connecting may take.
     pub timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
     /// How long nothing may arrive before the connection ends.
@@ -39,8 +40,8 @@ pub struct MoqClientConfig {
     pub limits: bquic.Limits = DEFAULT_LIMITS
 }
 
-pub fn MoqClientConfig.with_roots(move c: MoqClientConfig, move roots: tls.TrustStore) -> MoqClientConfig {
-    c.roots = .Some(move roots)
+pub fn MoqClientConfig.with_trust(move c: MoqClientConfig, move trust: bquic.io.Trust) -> MoqClientConfig {
+    c.trust = move trust
     c
 }
 
@@ -55,8 +56,8 @@ pub fn MoqClientConfig.with_limits(move c: MoqClientConfig, limits: bquic.Limits
 }
 
 pub fn MoqClientConfig.into_bquic(move c: MoqClientConfig) -> bquic.io.ClientConfig {
-    let MoqClientConfig { alpn, roots, timeout, idle_timeout, limits } = c
-    bquic.io.ClientConfig { alpn, roots, timeout, idle_timeout, limits }
+    let MoqClientConfig { alpn, trust, timeout, idle_timeout, limits } = c
+    bquic.io.ClientConfig { alpn, trust, timeout, idle_timeout, limits }
 }
 
 /// How to serve. It holds private keys, so it has to be used, by `ServerLink.listen` or `into_bquic`.

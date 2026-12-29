@@ -200,6 +200,13 @@ impl boq.Link for ServerLink {
         let s = open_server_stream(l, conn, id)?
         l.server.writable(s) catch { error => fail link_error(error) }
     }
+    fn send_buffered(l: Self, conn: u64, id: u64) -> u64 {
+        let .Ok(s) = try server_stream(l, conn, id) else { return 0 }
+        l.server.send_buffered(s) ?? 0
+    }
+    fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64) {
+        if (try server_stream(l, conn, id)) is .Ok(s) { l.server.set_priority(s, priority) }
+    }
     fn finish(mut l: Self, conn: u64, id: u64) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.finish(s) } }
     fn reset(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.reset(s, stream_code(code)) } }
     fn stop(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.stop(s, stream_code(code)) } }

@@ -33,6 +33,6 @@ implementations are unaudited.
    Verify interoperability in both directions against moq-dev/moq.
 
 On a clean checkout, run `blood pkg fetch` to fetch both QUIC packages
-directly from the `v0.2.1` Git tag of `deepso7/bquic`.
+directly from the `v0.3.0` Git tag of `deepso7/bquic`.
 Verify with `blood pkg lock`, `blood check`, `blood lint`, `blood test` and
 `blood build apps/boq -o /tmp/boq-smoke`.

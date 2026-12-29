@@ -357,8 +357,7 @@ priv fn quiet_watcher(at: std.sys.SocketAddr, pem: TestPem, stop: std.sync.WaitF
         waker.wake()
     }
     let config = client_config(pem)?
-    config.idle_timeout = std.time.nanos(500_000_000)
-    let options = boq.io.ClientOptions { keepalive: std.time.nanos(50_000_000) }
+    let options = boq.io.ClientOptions {}
     let c = boq.io.Client.connect_addr(at, NAME, move config, options) catch { e => fail Failed { why: "$e" } }
     defer c.close()
     let _ = c.watch_announcements(boq.Path.empty()) catch { e => fail Failed { why: "$e" } }
@@ -382,6 +381,7 @@ test "MoQ: keepalive sustains a quiet watch until the relay wakes and closes" {
     provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } {
         let pem = new_pem()?
         let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+        config.idle_timeout = std.time.nanos(500_000_000)
         let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions {})?
         defer relay.close()
         let at = relay.local_address()

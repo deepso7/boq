@@ -56,3 +56,18 @@ test "errors and codes are translated" {
     assert stream_code(.Other { code: std.u64.MAX }) == 0
     assert session_code(.Other { code: std.u64.MAX }) == 1
 }
+
+test "negotiated idle timeout caps enabled pings only" {
+    let idle = std.time.seconds(6)
+    assert ping_interval(std.time.seconds(10), idle) == std.time.seconds(2)
+    assert ping_interval(std.time.seconds(1), idle) == std.time.seconds(1)
+    assert ping_interval(std.time.seconds(0), idle).ns == 0
+    assert ping_interval(idle, std.time.seconds(0)) == idle
+}
+
+test "client trust defaults to system roots and forwards certificate hashes" {
+    assert MoqClientConfig {}.into_bquic().trust is .System
+    let hash: [u8; 32] = [42; 32]
+    let config = MoqClientConfig {}.with_trust(.CertificateHashes([hash])).into_bquic()
+    assert config.trust is .CertificateHashes(hashes) && hashes == [hash]
+}

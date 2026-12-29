@@ -6,6 +6,7 @@ namespace boq
 
 /// One direction of a stream.
 priv struct FlHalf {
+    priority: i64 = 0
     /// Written and not read yet.
     data: std.bytes.Bytes
     fin: bool = false
@@ -166,6 +167,16 @@ impl Link for FakeLink {
         }
         if l.conns[conn].streams[i].halves[end].fin || fl_over(l.conns[conn].streams[i].halves[end]) { return 0 }
         l.conns[conn].window.saturating_sub(l.conns[conn].streams[i].halves[end].data.len())
+    }
+    fn send_buffered(l: Self, conn: u64, id: u64) -> u64 {
+        let .Ok(end) = try fl_end(l, conn) else { return 0 }
+        let .Ok(i) = try fl_find(l, conn, id) else { return 0 }
+        l.conns[conn].streams[i].halves[end].data.len()
+    }
+    fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64) {
+        let .Ok(end) = try fl_end(l, conn) else { return }
+        let .Ok(i) = try fl_find(l, conn, id) else { return }
+        l.conns[conn].streams[i].halves[end].priority = priority
     }
     fn finish(mut l: Self, conn: u64, id: u64) {
         let .Ok(end) = try fl_end(l, conn) else { return }

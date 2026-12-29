@@ -1,17 +1,20 @@
 /// One task owns a driver. Other tasks can interrupt its wait with a waker.
 namespace boq.io
 
+// Bound each turn even when a busy socket never runs out of events.
+priv const EVENT_BATCH: u64 = 64
+
 pub struct RelayOptions {
     /// Forward each incoming stream as data arrives. A publisher may finish
     /// its last stream first, leaving earlier streams waiting for payload.
-    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS, eviction_grace_ns: 20_000_000 }
+    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS }
     /// Overrides node.hop_id. If both are zero, listen picks a random identity.
     pub hop_id: u64 = 0
 }
 
 pub struct ClientOptions {
     pub node: boq.NodeConfig = boq.NodeConfig {}
-    /// Ping after this long without traffic. Zero disables pings.
+    /// Ping after this long without traffic, capped at one third of the negotiated idle timeout. Zero disables pings.
     pub keepalive: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
 }
 
@@ -64,7 +67,6 @@ priv fn drain_reads<L: boq.Link + ?Discard>(mut node: boq.Node, mut link: L, now
 pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerConfig, options: RelayOptions) -> Relay
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let config = options.node
-    config.send_buffer_bytes = server_config.limits.send_buffer
     if options.hop_id != 0 { config.hop_id = options.hop_id }
     let link = ServerLink.listen(address, move server_config)?
     errdefer link.close()
@@ -83,27 +85,36 @@ pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
     if r.stopped { return false }
     let until = time_limit(max_wait)
-    let more = r.node.pump(mut r.link, instant())
-    let wait = poll_wait(r.node, more || r.runnable, until)
-    let event = r.link.next_within(wait) catch {
-        bquic.io.Error.Timeout => .Some(.Wake)
-        e => fail e
+    if r.runnable { let _ = r.node.pump(mut r.link, instant()) }
+    let wait = poll_wait(r.node, r.runnable, until)
+    for _ in 0..EVENT_BATCH {
+        let event = r.link.next_within(wait) catch {
+            bquic.io.Error.Timeout => break
+            e => fail e
+        }
+        let now = instant()
+        match event {
+            .None => {
+                r.stopped = true
+                break
+            }
+            .Some(.Connected { conn, version }) => r.node.on_connected(conn, version, now)
+            .Some(.Opened { conn, id, dir }) => r.node.on_opened(conn, id, dir, now)
+            .Some(.Readable { conn, id }) => r.node.on_readable(conn, id, now)
+            .Some(.Writable { conn, id }) => r.node.on_writable(conn, id, now)
+            .Some(.StreamsAvailable { conn, dir }) => r.node.on_streams_available(conn, dir, now)
+            .Some(.Closed { conn, .. }) => {
+                let _ = drain_reads(mut r.node, mut r.link, now)
+                r.node.on_closed(mut r.link, conn, now)
+                r.link.cleanup_conn(conn)
+                break
+            }
+            .Some(.Wake) => break
+        }
+        r.runnable = true
+        wait = std.time.nanos(0)
     }
     let now = instant()
-    match event {
-        .None => { r.stopped = true }
-        .Some(.Connected { conn, version }) => r.node.on_connected(conn, version, now)
-        .Some(.Opened { conn, id, dir }) => r.node.on_opened(conn, id, dir, now)
-        .Some(.Readable { conn, id }) => r.node.on_readable(conn, id, now)
-        .Some(.Writable { conn, id }) => r.node.on_writable(conn, id, now)
-        .Some(.StreamsAvailable { conn, dir }) => r.node.on_streams_available(conn, dir, now)
-        .Some(.Closed { conn, .. }) => {
-            let _ = drain_reads(mut r.node, mut r.link, now)
-            r.node.on_closed(mut r.link, conn, now)
-            r.link.cleanup_conn(conn)
-        }
-        .Some(.Wake) => {}
-    }
     r.runnable = r.node.pump(mut r.link, now)
     !r.stopped
 }
@@ -128,7 +139,6 @@ pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 pub fn Client.connect(address: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
-    settings.send_buffer_bytes = config.limits.send_buffer
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect(address, move config)?, move node, options.keepalive)
@@ -137,14 +147,19 @@ pub fn Client.connect(address: str, move config: MoqClientConfig, options: Clien
 pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
-    settings.send_buffer_bytes = config.limits.send_buffer
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive)
 }
 
-priv fn start_client(move link: ClientLink, move node: boq.Node, keepalive: std.time.Duration) -> Client needs { std.sys.Clock } {
+priv fn ping_interval(requested: std.time.Duration, idle: std.time.Duration) -> std.time.Duration {
+    if requested.ns <= 0 || idle.ns <= 0 { return requested }
+    std.time.Duration { ns: std.num.min(requested.ns, idle.ns / 3) }
+}
+
+priv fn start_client(move link: ClientLink, move node: boq.Node, requested: std.time.Duration) -> Client needs { std.sys.Clock } {
     let now = instant()
+    let keepalive = ping_interval(requested, link.idle_timeout())
     node.on_connected(0, link.version(), now)
     let runnable = node.pump(mut link, now)
     Client { link, node, runnable, keepalive, next_ping: std.time.Instant { ns: time_limit(keepalive) } }
@@ -193,28 +208,35 @@ pub fn Client.step(mut c: Client, max_wait: std.time.Duration) -> bool
         return !c.closed
     }
     let until = time_limit(max_wait)
-    let more = c.node.pump(mut c.link, instant())
+    if c.runnable { let _ = c.node.pump(mut c.link, instant()) }
     if c.keepalive.ns > 0 { until = std.num.min(until, c.next_ping.ns) }
-    let wait = poll_wait(c.node, more || c.runnable, until)
-    let event = c.link.next_within(wait) catch {
-        bquic.io.Error.Timeout => .Some(.Wake)
-        e => fail e
+    let wait = poll_wait(c.node, c.runnable, until)
+    let traffic = false
+    for _ in 0..EVENT_BATCH {
+        let event = c.link.next_within(wait) catch {
+            bquic.io.Error.Timeout => break
+            e => fail e
+        }
+        let now = instant()
+        match event {
+            .None | .Some(.Closed(_)) => {
+                c.pending_close = true
+                c.closed = drain_reads(mut c.node, mut c.link, now)
+                return !c.closed
+            }
+            .Some(.Opened { id, dir }) => c.node.on_opened(0, id, dir, now)
+            .Some(.Readable(id)) => c.node.on_readable(0, id, now)
+            .Some(.Writable(id)) => c.node.on_writable(0, id, now)
+            .Some(.StreamsAvailable(dir)) => c.node.on_streams_available(0, dir, now)
+            .Some(.Wake) => break
+        }
+        c.runnable = true
+        traffic = true
+        wait = std.time.nanos(0)
     }
     let now = instant()
-    match event {
-        .None | .Some(.Closed(_)) => {
-            c.pending_close = true
-            c.closed = drain_reads(mut c.node, mut c.link, now)
-            return !c.closed
-        }
-        .Some(.Opened { id, dir }) => c.node.on_opened(0, id, dir, now)
-        .Some(.Readable(id)) => c.node.on_readable(0, id, now)
-        .Some(.Writable(id)) => c.node.on_writable(0, id, now)
-        .Some(.StreamsAvailable(dir)) => c.node.on_streams_available(0, dir, now)
-        .Some(.Wake) => {}
-    }
     if c.keepalive.ns > 0 {
-        if !(event is .Some(.Wake)) {
+        if traffic {
             c.next_ping.ns = time_limit(c.keepalive)
         } else if now.ns >= c.next_ping.ns {
             c.link.ping()
@@ -248,41 +270,51 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
 }
 
 pub fn Client.publish_broadcast(mut c: Client, path: boq.Path) -> boq.BroadcastId fails { boq.OriginError } {
+    c.runnable = true
     c.node.publish_broadcast(path)?
 }
 
 pub fn Client.unpublish_broadcast(mut c: Client, id: boq.BroadcastId) fails { boq.OriginError } {
+    c.runnable = true
     c.node.unpublish_broadcast(id)?
 }
 
 pub fn Client.ensure_track(mut c: Client, broadcast: boq.BroadcastId, name: str) -> boq.TrackId fails { boq.OriginError } {
+    c.runnable = true
     c.node.ensure_track(broadcast, name)?
 }
 
 pub fn Client.begin_group(mut c: Client, track: boq.TrackId, key: u64) -> boq.GroupId needs { std.sys.Clock } fails { boq.OriginError } {
+    c.runnable = true
     c.node.begin_group(track, key, instant())?
 }
 
 pub fn Client.publish_frame(mut c: Client, group: boq.GroupId, payload: [u8]) -> u64 fails { boq.OriginError } {
+    c.runnable = true
     c.node.publish_frame(group, payload)?
 }
 
 pub fn Client.finish_group(mut c: Client, group: boq.GroupId) fails { boq.OriginError } {
+    c.runnable = true
     c.node.finish_group(group)?
 }
 
 pub fn Client.end_track(mut c: Client, track: boq.TrackId) fails { boq.OriginError } {
+    c.runnable = true
     c.node.end_track(track)?
 }
 
 pub fn Client.subscribe(mut c: Client, broadcast: boq.Path, track: str, priority: i8, max_age_ms: u64, start: Option<u64>, end: Option<u64>) -> u64 fails { boq.NodeError } {
+    c.runnable = true
     c.node.subscribe(0, broadcast, track, priority, max_age_ms, start, end)?
 }
 
 pub fn Client.unsubscribe(mut c: Client, sub_id: u64) {
+    c.runnable = true
     c.node.unsubscribe(0, sub_id)
 }
 
 pub fn Client.watch_announcements(mut c: Client, prefix: boq.Path) -> u64 fails { boq.NodeError } {
+    c.runnable = true
     c.node.watch_announcements(0, prefix)?
 }

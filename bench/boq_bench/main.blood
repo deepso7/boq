@@ -56,8 +56,8 @@ priv fn connect(addr: str, ca: str, sni: str, send_buffer: Option<u64>, max_wind
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failure } {
     let at = std.sys.SocketAddr.parse(addr) catch { _ => fail Failure { why: "expected ip:port" } }
     let roots = boq.io.load_trust_store(ca) catch { e => fail Failure { why: "CA: $e" } }
-    let config = boq.io.MoqClientConfig {}.with_roots(move roots)
-    if send_buffer is .Some(n) { config.limits.send_buffer = n }
+    let config = boq.io.MoqClientConfig {}.with_trust(.Roots(move roots))
+    if send_buffer is .Some(n) { config.limits.stream_send_buffer = n }
     if max_window is .Some(n) { config.limits.max_window = n }
     let options = boq.io.ClientOptions {}
     options.node.origin_limits.max_track_bytes = inbox_mib << 20
@@ -111,7 +111,7 @@ priv fn publish(a: Publish)
     wait_until(mut c, std.sys.Clock.now() + a.start_delay_ms * 1_000_000)?
     let start = std.time.Instant { ns: std.sys.Clock.now() }
     let deadline = start.ns
-    let buffer = a.send_buffer ?? boq.io.DEFAULT_LIMITS.send_buffer
+    let buffer = a.send_buffer ?? boq.io.DEFAULT_LIMITS.stream_send_buffer
     let window = a.max_window ?? boq.io.DEFAULT_LIMITS.max_window
     for key in 0..a.groups {
         let group = c.begin_group(track, key) catch { e => fail Failure { why: "$e" } }

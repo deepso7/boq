@@ -27,11 +27,9 @@ pub struct NodeConfig {
     pub peer_tick_budget: u64 = 65_536
     /// Maximum finished media streams per connection awaiting delivery.
     pub stale_window: u64 = 512
-    /// Estimated transport backlog. Charge at most one send buffer per FIN.
+    /// Unacknowledged byte budget for finished media streams per connection.
+    /// The last remaining stream may exceed this budget.
     pub max_finished_bytes: u64 = 3_145_728
-    pub send_buffer_bytes: u64 = 65_536
-    /// Time after FIN to allow delivery if cache pressure immediately evicts a group.
-    pub eviction_grace_ns: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -230,6 +228,7 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
 /// more could be done at once: poll for events without waiting, and pump again.
 pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instant) -> bool {
     for si in 0..n.sessions.len() {
+        sess_refresh_finished(mut n.sessions[si], mut l)
         node_act(mut n, mut l, si)
         if !n.sessions[si].lost { node_read(mut n, mut l, si, now, n.config.peer_tick_budget) }
     }
@@ -241,7 +240,8 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         node_check(mut n, mut l, si)
         node_open(mut n, mut l, si)
         node_flush(mut n, mut l, si)
-        node_send(mut n, mut l, si, now.ns)
+        node_send(mut n, mut l, si)
+        node_priorities(mut n.sessions[si], mut l)
         node_act(mut n, mut l, si)
     }
     node_evictions(mut n)
@@ -911,6 +911,7 @@ priv fn node_offer_cached(n: Node, mut v: Serve, now: std.time.Instant) {
 priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, now: std.time.Instant) {
     let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
     let track = n.sessions[si].serves[vi].track
+    if n.sessions[si].serves[vi].opts.priority != opts.priority { n.sessions[si].serves[vi].priority_changed = true }
     n.sessions[si].serves[vi].opts = opts
     let .Ok(v) = try n.sessions[si].serves.remove(vi) else { return }
     let keep: Vec<Item> = []
@@ -1047,7 +1048,7 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
         if sess_bidi(n.sessions[si], key) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
     } else if node_is_served(n.sessions[si], n.sessions[si].serves[vi]) {
         for f in mut n.sessions[si].finished {
-            if f.bidi != key { continue }
+            if f.bidi != key || f.retired.is_some() { continue }
             let until = now.ns.saturating_add(DRAIN_GRACE_NS)
             f.retired = .Some(until)
             n.sessions[si].finished_deadline = std.num.min(n.sessions[si].finished_deadline, until)
@@ -1587,6 +1588,7 @@ priv fn node_flush<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
         if n.sessions[si].lost { return }
         let .Some(bi) = sess_bidi(n.sessions[si], key) else { continue }
         let .Some(stream) = n.sessions[si].bidis[bi].stream else { continue }
+        l.set_priority(n.sessions[si].conn, stream, std.i64.MAX)
         let at = n.sessions[si].bidis[bi].out_at
         let size = sess_unsent(n.sessions[si].bidis[bi])
         if size > 0 {
@@ -1613,7 +1615,7 @@ priv fn node_flush<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
 }
 
 /// Writes groups, a chunk at a time, always of the most urgent one.
-priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: u64) {
+priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
     let left = n.config.peer_tick_budget
     while left > 0 && !n.sessions[si].lost {
         let .Some(pick) = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers) else { return }
@@ -1625,7 +1627,25 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: u64) 
             wi = opened
         }
         let max = std.num.min(left, n.config.write_chunk_bytes)
-        left -= node_write_group(mut n, mut l, si, pick.serve, wi, max, now)
+        left -= node_write_group(mut n, mut l, si, pick.serve, wi, max)
+    }
+}
+
+/// Rank only the streams still in flight. This preserves the full 62-bit
+/// key order without packing a key and an eight-bit priority into an i64.
+priv fn node_priorities<L: Link + ?Discard>(mut s: Session, mut l: L) {
+    for vi in 0..s.serves.len() {
+        if !s.serves[vi].priority_changed { continue }
+        s.serves[vi].priority_changed = false
+        let streams: Vec<(u64, u64)> = []
+        for w in s.serves[vi].writers { streams.push((w.item.key, w.stream)) }
+        for f in s.finished { if f.bidi == s.serves[vi].bidi { streams.push((f.item.key, f.stream)) } }
+        streams.sort()
+        let base = s.serves[vi].opts.priority.to_i64() * (1i64 << 55)
+        // Equal-priority subscriptions share the same top rank regardless of backlog.
+        for i in 0..streams.len() {
+            l.set_priority(s.conn, streams[i].1, base - (streams.len() - 1 - i).to_i64())
+        }
     }
 }
 
@@ -1656,6 +1676,7 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
         l.forget(n.sessions[si].conn, stream)
         return .None
     }
+    n.sessions[si].serves[vi].priority_changed = true
     n.sessions[si].serves[vi].sent.push(item.group)
     n.sessions[si].serves[vi].writers.push(Writer { stream, item, head: move head })
     .Some(n.sessions[si].serves[vi].writers.len() - 1)
@@ -1663,7 +1684,7 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
 
 /// Writes at most max bytes of a group, and returns how many. Unless it reaches
 /// max, the writer is blocked, waiting for data, or gone.
-priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, wi: u64, max: u64, now: u64) -> u64 {
+priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, wi: u64, max: u64) -> u64 {
     let conn = n.sessions[si].conn
     let stream = n.sessions[si].serves[vi].writers[wi].stream
     let group = n.sessions[si].serves[vi].writers[wi].item.group
@@ -1693,7 +1714,7 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
         }
         let (frame, offset) = (n.sessions[si].serves[vi].writers[wi].frame, n.sessions[si].serves[vi].writers[wi].offset)
         if frame >= count {
-            if state == .Complete { node_finish_group(mut n, si, vi, wi, now) }
+            if state == .Complete { node_finish_group(mut n, mut l, si, vi, wi) }
             return total
         }
         let span = if n.origin.group(group) is .Some(g) { g.frames[frame] } else { return total }
@@ -1732,23 +1753,27 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
     total
 }
 
-/// Ends a group's stream, and keeps it in reach for a while.
-priv fn node_finish_group(mut n: Node, si: u64, vi: u64, wi: u64, now: u64) {
+/// Keep a reset handle only while the transport still holds group data.
+priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: u64, wi: u64) {
     let (stream, item) = (n.sessions[si].serves[vi].writers[wi].stream, n.sessions[si].serves[vi].writers[wi].item)
     sess_unpin(mut n.origin, item.group)
     let removed = try n.sessions[si].serves[vi].writers.swap_remove(wi)
     assert removed.is_ok()
-    n.sessions[si].acts.push(.Finish(stream))
+    let conn = n.sessions[si].conn
+    l.finish(conn, stream)
+    let charge = l.send_buffered(conn, stream)
+    if charge == 0 {
+        l.forget(conn, stream)
+        return
+    }
     let bidi = n.sessions[si].serves[vi].bidi
     let limit = sess_age_limit(n.sessions[si].serves[vi])
     if item.superseded.is_none() { n.sessions[si].serves[vi].latest_fin = .Some(stream) }
-    let size = if n.origin.group(item.group) is .Some(g) { g.bytes.len() + 8 * g.frames.len() + 24 } else { 0u64 }
-    let charge = std.num.min(n.config.send_buffer_bytes, size)
     n.sessions[si].finished_bytes += charge
     if sess_expiry(item, limit) is .Some(at) {
         n.sessions[si].finished_deadline = std.num.min(n.sessions[si].finished_deadline, at)
     }
-    n.sessions[si].finished.push(Finished { stream, bidi, item, limit, charge, grace_until: now.saturating_add(n.config.eviction_grace_ns) })
+    n.sessions[si].finished.push(Finished { stream, bidi, item, limit, charge })
     while n.sessions[si].finished.len() > n.config.stale_window
         || (n.sessions[si].finished.len() > 1 && n.sessions[si].finished_bytes > n.config.max_finished_bytes) {
         let old = n.sessions[si].finished[0].item.group

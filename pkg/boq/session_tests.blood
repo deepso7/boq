@@ -376,7 +376,7 @@ test "session update changes what a subscription gets" {
     assert s.nodes[0].sessions[0].serves[0].opts.priority == 9
 }
 
-test "session forgets finished streams once they leave the window" {
+test "session forgets delivered streams before they leave the window" {
     let s = sim_new([NodeConfig { stale_window: 2 }, NodeConfig {}])
     let _ = sim_connect(mut s, 0, 1)
     let track = sim_publish(mut s, 0, "a")?
@@ -386,8 +386,10 @@ test "session forgets finished streams once they leave the window" {
         let _ = sim_group(mut s, 0, track, key, ["x"])?
         sim_run(mut s)?
     }
-    // The request and two groups.
-    assert fl_known(s.link, 0, 0) == 3 && fl_known(s.link, 0, 1) == 1
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].finished.is_empty()
+    assert sim_resets(s, 0, 0).is_empty()
+    assert fl_known(s.link, 0, 0) == 1 && fl_known(s.link, 0, 1) == 1
 }
 
 test "session resets a finished stream whose group got stale before it arrived" {
@@ -635,26 +637,27 @@ test "writer budget is shared across subscriptions even with spare stream credit
     assert sim_resets(s, 0, 0) == [0x34]
 }
 
-test "evicted FIN gets its delivery grace but negotiated age takes precedence" {
-    for age in [10u64, NO_AGE_LIMIT_MS] {
-        let limits = OriginLimits { max_track_bytes: 25 }
-        let s = sim_new([NodeConfig { origin_limits: limits, eviction_grace_ns: 20_000_000 }, NodeConfig {}])
-        let _ = sim_connect(mut s, 0, 1)
-        let track = sim_publish(mut s, 0, "a")?
-        let _ = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { max_age_ms: age, ..VIDEO })?
-        sim_run(mut s)?
-        s.link.conns[0].paused = true
-        for key in 1..=2u64 {
-            let _ = sim_group(mut s, 0, track, key, ["x"])?
-            sim_run(mut s)?
-        }
-        let delay = std.num.min<u64>(age, 20)
-        assert s.nodes[0].next_deadline(sim_time(s)) == .Some(std.time.Instant { ns: s.now + delay * 1_000_000 })
-        sim_wait(mut s, delay - 1)?
-        assert sim_resets(s, 0, 0).is_empty()
-        sim_wait(mut s, 1)?
-        assert sim_resets(s, 0, 0) == [0x34]
-    }
+test "finished budget counts only the bytes still in flight" {
+    let s = sim_new([NodeConfig { max_finished_bytes: 24 }, NodeConfig {}])
+    let _ = sim_connect(mut s, 0, 1)
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, track, 1, ["1234567890"])?
+    sim_run(mut s)?
+    let stream = s.nodes[0].sessions[0].finished[0].stream
+    s.link.at = 1
+    s.link.conns[0].paused = false
+    let data = std.bytes.Bytes.new()
+    let _ = s.link.read(0, stream, mut data, 12)?
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, track, 2, ["1234567890"])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0).is_empty()
+    let _ = sim_group(mut s, 0, track, 3, ["1234567890"])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [0x34, 0x34]
 }
 
 test "one readable event, multi-chunk stream resumes after release" {
@@ -816,4 +819,77 @@ test "consuming frames frees space across interleaved streams without losing a p
     sim_run(mut s)?
     assert s.nodes[0].origin().charged == 92
     assert sim_count(s, 0, { e => e is .GroupEnded { .. } }) == 1
+}
+
+test "transport prioritizes control, then subscription priority, then newest group" {
+    let s = sim_pair()
+    let high = sim_publish(mut s, 0, "high")?
+    let low = sim_publish(mut s, 0, "low")?
+    let sub = sim_subscribe(mut s, 1, 0, "high", SubscribeUpdate { priority: 127, ..VIDEO })?
+    let _ = sim_subscribe(mut s, 1, 0, "low", SubscribeUpdate { priority: -1, ..VIDEO })?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, low, MAX_VARINT, ["low"])?
+    sim_run(mut s)?
+    for key in [1_798_488_361_844u64, MAX_VARINT - 1, MAX_VARINT] {
+        let _ = sim_group(mut s, 0, high, key, ["high"])?
+        sim_run(mut s)?
+    }
+    let priorities: Vec<i64> = []
+    for stream in s.link.conns[0].streams {
+        if stream.dir == .Bidi {
+            assert stream.halves[0].priority == std.i64.MAX
+            assert stream.halves[1].priority == std.i64.MAX
+        } else { priorities.push(stream.halves[0].priority) }
+    }
+    assert priorities.len() == 4
+    assert priorities[0] < priorities[1] && priorities[1] < priorities[2]
+    assert priorities[2] < priorities[3] && priorities[3] < std.i64.MAX
+    s.nodes[1].update_subscription(0, sub, SubscribeUpdate { priority: -128, ..VIDEO })?
+    sim_run(mut s)?
+    assert s.link.conns[0].streams[5].halves[0].priority < priorities[0]
+}
+
+test "equal priority subscriptions share the top rank despite different backlogs" {
+    let s = sim_pair()
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let opts = SubscribeUpdate { priority: -128, ..VIDEO }
+    let _ = sim_subscribe(mut s, 1, 0, "a", opts)?
+    let _ = sim_subscribe(mut s, 1, 0, "b", opts)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    for key in 1..=5u64 {
+        let _ = sim_group(mut s, 0, a, key, ["a"])?
+        sim_run(mut s)?
+    }
+    let _ = sim_group(mut s, 0, b, 1, ["b"])?
+    sim_run(mut s)?
+    let priorities: Vec<i64> = []
+    for stream in s.link.conns[0].streams {
+        if stream.dir == .Uni { priorities.push(stream.halves[0].priority) }
+    }
+    let base = opts.priority.to_i64() * (1i64 << 55)
+    assert priorities.len() == 6
+    assert priorities[4] == base && priorities[5] == base
+    for i in 0..4 { assert priorities[i] < priorities[i + 1] }
+}
+
+test "finished byte budget keeps one oversized group until a newer group finishes" {
+    let s = sim_pair()
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    s.link.conns[0].window = 8_388_608
+    let _ = sim_group(mut s, 0, track, 1, ["x".repeat(4_194_304)])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0).is_empty()
+    assert s.nodes[0].sessions[0].finished.len() == 1
+    assert s.nodes[0].sessions[0].finished_bytes > s.nodes[0].config.max_finished_bytes
+    let _ = sim_group(mut s, 0, track, 2, ["new"])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert s.nodes[0].sessions[0].finished.len() == 1
+    assert s.nodes[0].sessions[0].finished[0].item.key == 2
 }

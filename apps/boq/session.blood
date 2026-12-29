@@ -54,7 +54,7 @@ priv fn client_config(ca: Option<str>) -> boq.io.MoqClientConfig needs { std.sys
     config.timeout = std.time.seconds(10)
     if ca is .Some(path) {
         let roots = boq.io.load_trust_store(path) catch { e => fail Failure { why: "--ca $path: $e" } }
-        return config.with_roots(move roots)
+        return config.with_trust(.Roots(move roots))
     }
     config
 }
