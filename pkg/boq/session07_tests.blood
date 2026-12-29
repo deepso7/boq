@@ -1189,3 +1189,80 @@ test "lite-07 active writer stops before a gap and resumes on a separate stream"
     encode_group_end07(mut want, 1)
     assert got[1].1.view_of() == want.view_of()
 }
+
+/// Group 5 so far has frames "a" and "b", and a peer that wants [0, 2) and [4, ...).
+/// Its second stream waits for frame 4 while nothing more fits in the transport.
+priv fn sim_waiting07() -> (Sim, GroupId) fails { PathError, OriginError, CodecError, LinkError, NotFound } {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, _) = sim_serve07(mut s, [
+        SubRange07 { start: position07(5, 0), end: position07(5, 2) },
+        SubRange07 { start: position07(5, 4) },
+    ])?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    for text in ["a", "b"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+    s.nodes[0].config.media_send_cap = 1
+    s.link.at = 0
+    assert s.link.conn_send_buffered(0) >= 1
+    sim_run(mut s)?
+    (move s, g)
+}
+
+test "lite-07 continuation keeps its first frame while the media budget is full" {
+    let (s, g) = sim_waiting07()?
+    // Frames of the gap arrive both while the budget is full and after.
+    let _ = s.nodes[0].publish_frame(g, "c")?
+    sim_run(mut s)?
+    s.nodes[0].config.media_send_cap = std.u64.MAX
+    let _ = s.nodes[0].publish_frame(g, "d")?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 2
+    assert got[0].1.view_of() == wire07_group(4, 5, ["a", "b"], false)?.view_of()
+    let head = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 4 })?
+    assert got[1].1.view_of() == head.view_of()
+    let _ = s.nodes[0].publish_frame(g, "e")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let ids = sim_streams(s, 0, 0, .Uni)
+    assert ids.len() == 4
+    let (rest, fin) = sim_hear(mut s, 9, 0, ids[3])?
+    let want = std.bytes.Bytes.new()
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("e")
+    encode_group_end07(mut want, 1)
+    assert fin && rest.view_of() == want.view_of()
+}
+
+test "lite-07 continuation ends with a group that never gets to its first frame" {
+    let (s, g) = sim_waiting07()?
+    let _ = s.nodes[0].publish_frame(g, "c")?
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 2
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 4 })?
+    encode_group_end07(mut want, 1)
+    assert got[1].1.view_of() == want.view_of()
+}
+
+test "lite-07 range from a frame still to come keeps it while the media budget is full" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, _) = sim_serve07(mut s, [SubRange07 { start: position07(5, 2) }])?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    sim_run(mut s)?
+    s.nodes[0].config.media_send_cap = 1
+    sim_run(mut s)?
+    s.nodes[0].config.media_send_cap = std.u64.MAX
+    for text in ["a", "b", "c"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 2 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("c")
+    encode_group_end07(mut want, 1)
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 1 && got[0].1.view_of() == want.view_of()
+}

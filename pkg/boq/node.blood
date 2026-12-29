@@ -1933,7 +1933,9 @@ priv fn node_settle_writers<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) 
                 count = sess_frames(n.sessions[si].serves[vi].writers[wi], g)
             }
             if wrote_all {
-                n.sessions[si].serves[vi].writers[wi].frame = count
+                // A lite-07 stream may start at a frame that is still to come.
+                let frame = n.sessions[si].serves[vi].writers[wi].frame
+                n.sessions[si].serves[vi].writers[wi].frame = std.num.max(frame, count)
                 n.sessions[si].serves[vi].writers[wi].offset = 0
                 n.sessions[si].serves[vi].writers[wi].sized = false
             }
