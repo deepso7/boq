@@ -152,3 +152,29 @@ test "stdin splits into lines, and keeps what has no newline yet" {
     assert take_lines(mut buf).is_empty()
     assert buf.view_of().eq("thr")
 }
+
+test "protocol selection and session setup are independent of broadcast paths" {
+    let .Relay(r) = parse_args(["relay", "--listen", "127.0.0.1:0", "--cert", "c", "--key", "k", "--version", "auto"])? else { fail std.NotFound {} }
+    assert r.version == .Some(.Auto)
+    let .Publish(p) = parse_args(["publish", "--version=lite-07", "host:1", "b", "t", "--path", "room/a", "--token", "abc"])? else { fail std.NotFound {} }
+    assert p.version == .Some(.Lite07) && p.path == .Some("room/a") && p.token == .Some("abc") && p.broadcast == "b"
+    let .Subscribe(s) = parse_args(["subscribe", "host:1", "b", "t", "--version", "lite-04"])? else { fail std.NotFound {} }
+    assert s.version == .Some(.Lite04) && s.path == .None && s.token == .None
+    let .Announced(a) = parse_args(["announced", "host:1", "demo", "--path=room", "--token=abc"])? else { fail std.NotFound {} }
+    assert a.version == .None && a.path == .Some("room") && a.token == .Some("abc") && a.prefix == "demo"
+}
+
+test "session flag errors exit with 2 before connecting" {
+    for line in ["publish host:1 b t", "subscribe host:1 b t", "announced host:1"] {
+        for flags in ["--version unknown", "--version", "--path /room", "--path a//b", "--path", "--token"] {
+            assert refused("$line $flags").0 == 2
+        }
+    }
+    for name in ["publish", "subscribe", "announced"] {
+        let (code, help) = refused("$name --help")
+        assert code == 0 && help.contains("--version") && help.contains("--path") && help.contains("--token")
+    }
+    for flags in ["--version 07", "--path room", "--token abc"] {
+        assert refused("relay --listen 127.0.0.1:0 --cert c --key k $flags").0 == 2
+    }
+}

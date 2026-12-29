@@ -238,7 +238,7 @@ priv fn publish_stdin(mut c: boq.io.Client, mut p: Publication, args: PublishArg
 pub fn publish(args: PublishArgs)
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, bquic.io.Native }
     fails { Failure } {
-    let c = connect(args.addr, args.ca, args.sni)?
+    let c = connect(args.addr, args.ca, args.sni, args.version, args.path, args.token)?
     defer c.close()
     let signals = watch_signals()?
     defer unwatch_signals(move signals)

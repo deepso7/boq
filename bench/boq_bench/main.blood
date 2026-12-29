@@ -1,4 +1,4 @@
-/// Loopback throughput and one-way latency over moq-lite-04.
+/// Loopback throughput and one-way latency over MoQ Lite.
 namespace boq_bench
 
 @derive(cli.Command)
@@ -8,6 +8,10 @@ pub struct Publish {
     pub ca: str
     @cli.Command(default: "localhost")
     pub sni: str
+    @cli.Command(value_name: "VERSION", help: "MoQ protocol (auto prefers lite-07)")
+    pub version: Option<boq.io.ProtocolPref>
+    @cli.Command(value_name: "PATH", help: "Lite-07 session path")
+    pub path: Option<str>
     @cli.Command(default: "bench")
     pub broadcast: str
     @cli.Command(default: "data")
@@ -30,6 +34,10 @@ pub struct Subscribe {
     pub ca: str
     @cli.Command(default: "localhost")
     pub sni: str
+    @cli.Command(value_name: "VERSION", help: "MoQ protocol (auto prefers lite-07)")
+    pub version: Option<boq.io.ProtocolPref>
+    @cli.Command(value_name: "PATH", help: "Lite-07 session path")
+    pub path: Option<str>
     @cli.Command(default: "bench")
     pub broadcast: str
     @cli.Command(default: "data")
@@ -52,11 +60,13 @@ pub enum Command {
 
 priv struct Failure { why: str }
 
-priv fn connect(addr: str, ca: str, sni: str, send_buffer: Option<u64>, max_window: Option<u64>, inbox_mib: u64) -> boq.io.Client
+priv fn connect(addr: str, ca: str, sni: str, version: Option<boq.io.ProtocolPref>, path: Option<str>, send_buffer: Option<u64>, max_window: Option<u64>, inbox_mib: u64) -> boq.io.Client
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { Failure } {
     let at = std.sys.SocketAddr.parse(addr) catch { _ => fail Failure { why: "expected ip:port" } }
+    let config = boq.io.MoqClientConfig {}.with_protocol(version ?? boq.io.DEFAULT_PROTOCOL_PREF)
+    if path is .Some(text) { config.path = boq.Path.parse(text) catch { e => fail Failure { why: "invalid --path: $e" } } }
     let roots = boq.io.load_trust_store(ca) catch { e => fail Failure { why: "CA: $e" } }
-    let config = boq.io.MoqClientConfig {}.with_trust(.Roots(move roots))
+    config.trust = .Roots(move roots)
     if send_buffer is .Some(n) { config.limits.stream_send_buffer = n }
     if max_window is .Some(n) { config.limits.max_window = n }
     let options = boq.io.ClientOptions {}
@@ -101,7 +111,7 @@ priv fn publish(a: Publish)
     if a.groups == 0 || a.frames == 0 || a.bytes < 8 || a.bytes > (boq.OriginLimits {}.max_frame_bytes) {
         fail Failure { why: "expected positive groups and frames, and 8..16777216 bytes" }
     }
-    let c = connect(a.addr, a.ca, a.sni, a.send_buffer, a.max_window, 32)?
+    let c = connect(a.addr, a.ca, a.sni, a.version, a.path, a.send_buffer, a.max_window, 32)?
     defer c.close()
     let path = boq.Path.parse(a.broadcast) catch { e => fail Failure { why: "$e" } }
     let broadcast = c.publish_broadcast(path) catch { e => fail Failure { why: "$e" } }
@@ -159,7 +169,7 @@ priv fn subscribe(a: Subscribe)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, bquic.io.Native }
     fails { Failure, bquic.io.Error } {
     if a.expected_frames == 0 { fail Failure { why: "expected a positive frame count" } }
-    let c = connect(a.addr, a.ca, a.sni, a.send_buffer, a.max_window, a.inbox_mib)?
+    let c = connect(a.addr, a.ca, a.sni, a.version, a.path, a.send_buffer, a.max_window, a.inbox_mib)?
     defer c.close()
     let path = boq.Path.parse(a.broadcast) catch { e => fail Failure { why: "$e" } }
     let _ = c.watch_announcements(path) catch { e => fail Failure { why: "$e" } }

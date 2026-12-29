@@ -11,6 +11,8 @@ pub struct RelayArgs {
     pub key: str
     @cli.Command(value_name: "ID", help: "Relay ID for loop detection, 1 to 2^62-1 (default: random)")
     pub hop_id: Option<u64>
+    @cli.Command(value_name: "VERSION", help: "MoQ protocol (auto prefers lite-07)")
+    pub version: Option<boq.io.ProtocolPref>
 }
 
 @derive(cli.Command)
@@ -25,6 +27,12 @@ pub struct PublishArgs {
     pub ca: Option<str>
     @cli.Command(value_name: "NAME", help: "Name the relay's certificate must have (default: the host, or localhost for an IP)")
     pub sni: Option<str>
+    @cli.Command(value_name: "VERSION", help: "MoQ protocol (auto prefers lite-07)")
+    pub version: Option<boq.io.ProtocolPref>
+    @cli.Command(value_name: "PATH", help: "Lite-07 session path")
+    pub path: Option<str>
+    @cli.Command(value_name: "TOKEN", help: "Lite-07 authentication token")
+    pub token: Option<str>
     @cli.Command(help: "Publish the UTC time every second instead of lines from stdin")
     pub clock: bool
     @cli.Command(value_name: "N", help: "Stop after N ticks or lines")
@@ -45,6 +53,12 @@ pub struct SubscribeArgs {
     pub ca: Option<str>
     @cli.Command(value_name: "NAME", help: "Name the relay's certificate must have (default: the host, or localhost for an IP)")
     pub sni: Option<str>
+    @cli.Command(value_name: "VERSION", help: "MoQ protocol (auto prefers lite-07)")
+    pub version: Option<boq.io.ProtocolPref>
+    @cli.Command(value_name: "PATH", help: "Lite-07 session path")
+    pub path: Option<str>
+    @cli.Command(value_name: "TOKEN", help: "Lite-07 authentication token")
+    pub token: Option<str>
     @cli.Command(help: "Print each frame after the first of its group, which is their prefix")
     pub clock: bool
     @cli.Command(value_name: "N", help: "Stop after N lines")
@@ -61,13 +75,19 @@ pub struct AnnouncedArgs {
     pub ca: Option<str>
     @cli.Command(value_name: "NAME", help: "Name the relay's certificate must have (default: the host, or localhost for an IP)")
     pub sni: Option<str>
+    @cli.Command(value_name: "VERSION", help: "MoQ protocol (auto prefers lite-07)")
+    pub version: Option<boq.io.ProtocolPref>
+    @cli.Command(value_name: "PATH", help: "Lite-07 session path")
+    pub path: Option<str>
+    @cli.Command(value_name: "TOKEN", help: "Lite-07 authentication token")
+    pub token: Option<str>
     @cli.Command(value_name: "N", help: "Stop after N announcements")
     pub count: Option<u64>
 }
 
-/// Publish, relay and subscribe to media over QUIC (moq-lite-04).
+/// Publish, relay and subscribe to media over QUIC.
 @derive(cli.Command)
-@cli.Command(name: "boq", about: "Publish, relay and subscribe over QUIC with moq-lite-04")
+@cli.Command(name: "boq", about: "Publish, relay and subscribe over QUIC with moq-lite-04 or moq-lite-07")
 pub enum Command {
     @cli.Command(help: "Serve publishers and subscribers")
     Relay(RelayArgs)
@@ -89,6 +109,7 @@ pub fn parse_args(words: Vec<str>) -> Command fails { cli.Usage } {
         }
         .Publish(a) => {
             check_addr(a.addr)?
+            if a.path is .Some(path) { check_path(path, true)? }
             check_path(a.broadcast, false)?
             check_positive("--count", a.count)?
             check_positive("--group-every", a.group_every)?
@@ -98,11 +119,13 @@ pub fn parse_args(words: Vec<str>) -> Command fails { cli.Usage } {
         }
         .Subscribe(a) => {
             check_addr(a.addr)?
+            if a.path is .Some(path) { check_path(path, true)? }
             check_path(a.broadcast, false)?
             check_positive("--count", a.count)?
         }
         .Announced(a) => {
             check_addr(a.addr)?
+            if a.path is .Some(path) { check_path(path, true)? }
             check_path(a.prefix, true)?
             check_positive("--count", a.count)?
         }
