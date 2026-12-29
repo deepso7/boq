@@ -215,7 +215,11 @@ pub fn Client.is_closed(c: Client) -> bool { c.closed }
 pub fn Client.is_drained(c: Client) -> bool { c.node.is_drained() }
 pub fn Client.stats(c: Client) -> bquic.Stats { c.link.stats() }
 pub fn Client.stream_count(c: Client) -> u64 { c.link.stream_count() }
-pub fn Client.take_events(mut c: Client) -> Vec<boq.NodeEvent> { c.node.take_events() }
+pub fn Client.take_events(mut c: Client) -> Vec<boq.NodeEvent> {
+    // No transport event resumes a group that waited for this.
+    if c.node.has_held_group() { c.runnable = true }
+    c.node.take_events()
+}
 pub fn Client.origin(c: Client) -> view boq.Origin { c.node.origin() }
 
 /// Streaming consumers can free a group prefix before its FIN arrives.
@@ -248,7 +252,7 @@ pub fn Client.step(mut c: Client, max_wait: std.time.Duration) -> bool
     // A tiny pump budget may take several turns to read the final frames.
     // Never poll the transport again once it has reported Closed.
     if c.pending_close {
-        c.closed = drain_reads(mut c.node, mut c.link, instant())
+        c.closed = drain_reads(mut c.node, mut c.link, instant()) && !c.node.has_held_group()
         return !c.closed
     }
     let until = time_limit(max_wait)
@@ -266,7 +270,8 @@ pub fn Client.step(mut c: Client, max_wait: std.time.Duration) -> bool
         match event {
             .None | .Some(.Closed(_)) => {
                 c.pending_close = true
-                c.closed = drain_reads(mut c.node, mut c.link, now)
+                // Held groups need another turn, once the events are taken.
+                c.closed = drain_reads(mut c.node, mut c.link, now) && !c.node.has_held_group()
                 return !c.closed
             }
             .Some(.Opened { id, dir }) => batch.opened(mut c.node, mut c.link, 0, id, dir, now)
@@ -301,7 +306,7 @@ pub fn Client.shutdown(mut c: Client, limit: std.time.Duration)
     c.runnable = c.node.pump(mut c.link, instant())
     while !c.is_drained() {
         if std.sys.Clock.now() >= until { fail .Timeout }
-        if !c.step(time_left(until))? { fail .Gone }
+        if !c.step(time_left(until))? || c.pending_close { fail .Gone }
     }
     c.closed = true
     c.pending_close = true

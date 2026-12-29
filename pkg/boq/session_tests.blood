@@ -955,3 +955,181 @@ test "a stalled media writer leaves room for another subscription reply" {
     sim_run(mut s)?
     assert sim_count(s, 1, { e => e is .FrameReceived { size: 65_536, .. } }) == 1
 }
+
+/// Whether every frame in the events can be read right now.
+priv fn frames_readable(n: Node, events: Vec<NodeEvent>) -> bool {
+    for e in events {
+        if e is .FrameReceived { group_id, frame_idx, size, .. } && n.origin().frame_slice(group_id, frame_idx, 0, size).is_none() { return false }
+    }
+    true
+}
+
+/// A client with room for one group per track gets three in one batch.
+priv fn sim_full_track(release: bool) -> Vec<u64> fails { PathError, NodeError, CodecError, LinkError, NotFound } {
+    let s = sim_new([NodeConfig { origin_limits: OriginLimits { max_groups_per_track: 1 } }])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    sim_run(mut s)?
+    for key in 7..=9u64 { let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, key, ["one", "two"])?, true)? }
+    for (to, e) in fl_take_events(mut s.link, conn) { sim_deliver(mut s, conn, to, e) }
+    s.link.at = 0
+    let ended: Vec<u64> = []
+    for _ in 0..3 {
+        // However often it runs, only taking the events lets the next group in.
+        for _ in 0..5 { let _ = s.nodes[0].pump(mut s.link, sim_time(s)) }
+        assert !s.nodes[0].pump(mut s.link, sim_time(s))
+        let events = s.nodes[0].take_events()
+        assert events.len() == 4 && frames_readable(s.nodes[0], events)
+        for e in events {
+            if e is .GroupEnded { group_id, .. } {
+                let g = s.nodes[0].origin().group(group_id) ?? fail NotFound {}
+                ended.push(g.key)
+                if release { s.nodes[0].release_group(group_id) }
+            }
+        }
+    }
+    assert !s.nodes[0].has_held_group()
+    assert s.link.resets.is_empty() && s.link.stops.is_empty()
+    ended
+}
+
+test "client with a full track keeps each group until its events are taken, and released" {
+    assert sim_full_track(true)? == [7, 8, 9]
+}
+
+test "client with a full track goes on once events are taken, without a release" {
+    assert sim_full_track(false)? == [7, 8, 9]
+}
+
+test "a held group keeps its subscription open, and ends with it" {
+    for cancel in [false, true] {
+        let s = sim_new([NodeConfig { origin_limits: OriginLimits { max_groups_per_track: 1 } }])
+        let conn = sim_connect(mut s, 0, 9)
+        let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+        sim_run(mut s)?
+        for key in 7..=8u64 { let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, key, ["x"])?, true)? }
+        s.link.at = 9
+        s.link.finish(conn, sim_streams(s, conn, 0, .Bidi)[0])
+        for (to, e) in fl_take_events(mut s.link, conn) { sim_deliver(mut s, conn, to, e) }
+        s.link.at = 0
+        let _ = s.nodes[0].pump(mut s.link, sim_time(s))
+        // The grace period of the track passes while the application is busy.
+        s.now += 300_000_000
+        let _ = s.nodes[0].pump(mut s.link, sim_time(s))
+        assert s.nodes[0].has_held_group()
+        if cancel { s.nodes[0].unsubscribe(conn, sub) }
+        assert s.nodes[0].has_held_group() == !cancel
+        sim_run(mut s)?
+        assert sim_count(s, 0, { e => e is .GroupEnded { .. } }) == if cancel { 1 } else { 2 }
+        assert sim_count(s, 0, { e => e is .TrackEnded { .. } }) == if cancel { 0 } else { 1 }
+        assert fl_known(s.link, conn, 0) == 0
+    }
+}
+
+/// A publisher with 48 KiB for media of 64 KiB, and streams of 48 KiB. Track a
+/// has stalled with all of it. Returns both tracks and the subscription to b.
+priv fn sim_stalled(a_opts: SubscribeUpdate, b_opts: SubscribeUpdate, finished: bool) -> (Sim, TrackId, u64)
+    fails { PathError, NodeError, OriginError, NotFound, LinkError } {
+    let s = sim_pair()
+    s.link.conns[0].connection_window = 65_536
+    s.link.conns[0].window = 49_152
+    s.nodes[0].config.media_send_cap = 49_152
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", a_opts)?
+    let sub = sim_subscribe(mut s, 1, 0, "b", b_opts)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    if finished {
+        for key in 0..60u64 { let _ = sim_group(mut s, 0, a, key, ["x".repeat(1024)])? }
+    } else {
+        let _ = sim_group(mut s, 0, a, 1, ["x".repeat(65_536)])?
+    }
+    sim_run(mut s)?
+    s.link.at = 0
+    assert s.link.conn_send_buffered(0) == 49_152
+    for id in sim_streams(s, 0, 0, .Uni) {
+        let i = fl_find(s.link, 0, id)?
+        s.link.conns[0].streams[i].held = true
+    }
+    s.link.conns[0].paused = false
+    (move s, b, sub)
+}
+
+test "a full media budget does not hold back the FIN of a group written in full" {
+    let s = sim_pair()
+    s.link.conns[0].connection_window = 65_536
+    s.nodes[0].config.media_send_cap = 49_152
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let sub = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    sim_run(mut s)?
+    let group = s.nodes[0].begin_group(b, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(group, "whole")?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["1:whole"]
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, a, 1, ["x".repeat(65_536)])?
+    sim_run(mut s)?
+    s.nodes[0].finish_group(group)?
+    sim_run(mut s)?
+    s.link.at = 0
+    assert s.link.conn_send_buffered(0) == 49_152
+    assert s.nodes[0].sessions[0].finished.len() == 1
+    let i = fl_find(s.link, 0, s.nodes[0].sessions[0].finished[0].stream)?
+    assert s.link.conns[0].streams[i].halves[0].fin
+    // Only b gets through to the subscriber.
+    for id in sim_streams(s, 0, 0, .Uni) {
+        let k = fl_find(s.link, 0, id)?
+        s.link.conns[0].streams[k].held = k != i
+    }
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == sub }) == 1
+    assert s.link.resets.is_empty()
+}
+
+test "a higher priority track takes the media budget from a stalled one" {
+    for finished in [false, true] {
+        let (s, b, sub) = sim_stalled(VIDEO, SubscribeUpdate { priority: 1, ..VIDEO }, finished)?
+        let _ = sim_group(mut s, 0, b, 1, ["y".repeat(20_000)])?
+        // It may be mere congestion for a while.
+        sim_wait(mut s, 249)?
+        assert s.link.resets.is_empty()
+        sim_wait(mut s, 1)?
+        assert sim_count(s, 1, { e => e is .FrameReceived { sub_id, size: 20_000, .. } && sub_id == sub }) == 1
+        assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == sub }) == 1
+        let resets = sim_resets(s, 0, 0)
+        assert resets.contains(0x34)
+        if !finished { assert resets.len() == 1 }
+    }
+}
+
+test "tracks of equal or lower priority wait for a stalled one" {
+    for priority in [0i8, -1] {
+        let (s, b, sub) = sim_stalled(VIDEO, SubscribeUpdate { priority, ..VIDEO }, false)?
+        let _ = sim_group(mut s, 0, b, 1, ["y".repeat(20_000)])?
+        for _ in 0..10 { sim_wait(mut s, 1000)? }
+        assert s.link.resets.is_empty()
+        assert sim_count(s, 1, { e => e is .FrameReceived { sub_id, .. } && sub_id == sub }) == 0
+        for x in mut s.link.conns[0].streams { x.held = false }
+        sim_run(mut s)?
+        assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 2
+        assert s.link.resets.is_empty()
+    }
+}
+
+test "a slow track that makes progress keeps its streams from a higher priority one" {
+    let (s, b, sub) = sim_stalled(VIDEO, SubscribeUpdate { priority: 1, ..VIDEO }, false)?
+    let _ = sim_group(mut s, 0, b, 1, ["y".repeat(20_000)])?
+    let slow = s.nodes[0].sessions[0].serves[0].writers[0].stream
+    let i = fl_find(s.link, 0, slow)?
+    for _ in 0..10 {
+        sim_wait(mut s, 200)?
+        s.link.conns[0].streams[i].halves[0].data.consume(4096)
+    }
+    sim_run(mut s)?
+    assert s.link.resets.is_empty()
+    assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == sub }) == 1
+}

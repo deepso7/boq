@@ -336,6 +336,8 @@ priv fn sim_run(mut s: Sim) fails { NotFound } {
         for i in 0..s.nodes.len() {
             s.link.at = i
             if s.nodes[i].pump(mut s.link, sim_time(s)) { busy = true }
+            // As in Client.take_events.
+            if s.nodes[i].has_held_group() { busy = true }
             s.logs[i].append_move(s.nodes[i].take_events())
         }
         for conn in 0..s.link.conns.len() {

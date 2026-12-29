@@ -161,8 +161,17 @@ priv struct PendingFrame {
     fin: bool
 }
 
+/// A decoded group header that has to wait, and the remainder of its read.
+priv struct HeldGroup {
+    header: GroupHeader
+    track: TrackId
+    tail: std.bytes.Bytes
+    fin: bool
+}
+
 /// A unidirectional stream of the peer's.
 priv struct Rx {
+    held: Option<HeldGroup> = .None
     pending: Option<PendingFrame> = .None
     stream: u64
     typ: StreamTypeDecoder
@@ -195,6 +204,8 @@ priv struct Session {
     /// Keep reset handles in completion order, even across subscription turnover.
     finished: Vec<Finished> = []
     media_blocked: bool = false
+    /// Since when media_send_cap has left no room, in clock nanoseconds.
+    media_full_since: Option<u64> = .None
     ack_retry: u64 = std.u64.MAX
     finished_bytes: u64 = 0
     finished_deadline: u64 = std.u64.MAX
@@ -512,6 +523,14 @@ priv fn sess_can_write(w: Writer, o: Origin) -> bool {
     if w.frame >= g.frames.len() { return g.state == .Complete }
     let f = g.frames[w.frame]
     !w.sized || w.offset < f.received || w.offset == f.declared_size
+}
+
+/// Whether a writer has written every frame there is, so that moving on takes
+/// no room in the transport.
+priv fn sess_wrote_all(w: Writer, g: Group) -> bool {
+    if w.head_at < w.head.len() || g.state == .Aborted { return false }
+    if w.frame >= g.frames.len() { return true }
+    w.sized && w.frame + 1 == g.frames.len() && w.offset == g.frames[w.frame].declared_size
 }
 
 @derive(Copy)

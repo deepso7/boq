@@ -110,8 +110,19 @@ pub fn Node.new(config: NodeConfig, seed: [u8; 32]) -> Node {
 /// The groups themselves. Read received frames with frame_slice.
 pub fn Node.origin(n: Node) -> view Origin { n.origin }
 
-/// Takes what happened since the last call. Nothing else empties the list.
+/// Takes what happened since the last call. Nothing else empties the list. If
+/// has_held_group, that makes room for more: pump again.
 pub fn Node.take_events(mut n: Node) -> Vec<NodeEvent> { std.mem.take(mut n.events) }
+
+/// Whether a group that arrived waits, because it would evict one that the
+/// application hasn't heard of yet. Taking the events lets it in.
+pub fn Node.has_held_group(n: Node) -> bool {
+    for s in n.sessions {
+        if s.lost { continue }
+        for r in s.rxs { if r.held.is_some() { return true } }
+    }
+    false
+}
 
 /// Whether everything published so far was handed to the transport, for all
 /// subscribers. A publisher waits for this before it unpublishes or leaves.
@@ -252,7 +263,7 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         node_check(mut n, mut l, si)
         node_open(mut n, mut l, si)
         node_flush(mut n, mut l, si)
-        node_send(mut n, mut l, si)
+        node_send(mut n, mut l, si, now)
         if n.sessions[si].media_blocked { n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000) }
         node_priorities(mut n.sessions[si], mut l)
         node_act(mut n, mut l, si)
@@ -1311,7 +1322,42 @@ priv fn node_reclaim_inbox(mut n: Node) {
     }
 }
 
+/// Whether a new group would evict one that is in events not taken yet. The
+/// application must be able to read whatever it is told of.
+priv fn node_evicts_unread(n: Node, track: TrackId, key: u64) -> bool {
+    if n.config.role != .Client { return false }
+    let .Some(victim) = origin_group_victim(n.origin, track, key) else { return false }
+    // A known key continues its group.
+    if !n.origin.groups_in_range(track, .Some(key), .Some(key)).is_empty() { return false }
+    for e in n.events {
+        let unread = match e {
+            .GroupStarted { group_id, .. } => group_id == victim,
+            .FrameReceived { group_id, .. } => group_id == victim,
+            .GroupEnded { group_id, .. } => group_id == victim,
+            _ => false,
+        }
+        if unread { return true }
+    }
+    false
+}
+
+/// Keeps a group back, leaving the rest of its stream under QUIC flow control.
+priv fn node_hold_group(mut n: Node, si: u64, ri: u64, header: GroupHeader, rest: [u8], fin: bool) -> bool {
+    let .Some(i) = sess_recv(n.sessions[si], header.subscribe_id) else { return false }
+    if n.sessions[si].recvs[i].state == .Done { return false }
+    let track = n.sessions[si].recvs[i].track
+    if !node_evicts_unread(n, track, header.group_key) { return false }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(rest)
+    // The subscription lasts as long as this stream, and can cancel it.
+    n.sessions[si].rxs[ri].sub = .Some(header.subscribe_id)
+    n.sessions[si].rxs[ri].key = header.group_key
+    n.sessions[si].rxs[ri].held = .Some(HeldGroup { header, track, tail: move tail, fin })
+    true
+}
+
 priv fn node_rx_ready(n: Node, r: Rx) -> bool {
+    if r.held is .Some(h) { return !node_evicts_unread(n, h.track, h.header.group_key) }
     if r.pending is .Some(p) && r.group is .Some(id) { return !origin_wait_frame(n.origin, id, p.size) }
     r.readable
 }
@@ -1322,6 +1368,14 @@ priv fn node_read_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, stre
         if n.sessions[si].refused { break }
         let .Some(ri) = sess_rx(n.sessions[si], stream) else { break }
         if !node_rx_ready(n, n.sessions[si].rxs[ri]) { break }
+        if std.mem.take(mut n.sessions[si].rxs[ri].held) is .Some(h) {
+            if (try node_on_header(mut n, si, ri, h.header, now)) is .Err(code) {
+                node_refuse_group(mut n, si, stream, code)
+                break
+            }
+            node_feed_group(mut n, si, ri, h.tail.view_of(), h.fin, now) catch { code => node_refuse_group(mut n, si, stream, code) }
+            continue
+        }
         if std.mem.take(mut n.sessions[si].rxs[ri].pending) is .Some(p) {
             let .Some(id) = n.sessions[si].rxs[ri].group else { break }
             if (try n.origin.begin_frame(id, p.size)) is .Err(error) {
@@ -1414,7 +1468,10 @@ priv fn node_feed_group(mut n: Node, si: u64, ri: u64, data: [u8], fin: bool, no
         }
         match event {
             .NeedMore => return,
-            .Header { header } => node_on_header(mut n, si, ri, header, now)?,
+            .Header { header } => {
+                if node_hold_group(mut n, si, ri, header, data[input.pos()..data.len()], fin) { return }
+                node_on_header(mut n, si, ri, header, now)?
+            },
             .FrameStart { size } => {
                 let id = n.sessions[si].rxs[ri].group ?? fail .Internal
                 n.sessions[si].rxs[ri].offset = 0
@@ -1520,6 +1577,10 @@ priv fn node_known_group(n: Node, track: TrackId, key: u64) -> GroupId fails { S
 }
 
 // Writing
+
+/// How long media_send_cap leaves no room at all before a more urgent
+/// subscription may take it from a less urgent one.
+priv const MEDIA_STALL_NS: u64 = 250_000_000
 
 priv fn node_act<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
     if n.sessions[si].acts.is_empty() { return }
@@ -1634,14 +1695,111 @@ priv fn node_flush<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
     }
 }
 
-/// Writes groups, a chunk at a time, always of the most urgent one.
-priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
-    n.sessions[si].media_blocked = false
-    let left = n.config.peer_tick_budget
-    if n.config.media_send_cap != std.u64.MAX {
-        let room = n.config.media_send_cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
-        left = std.num.min(left, room)
+/// How much more media the transport may hold, and since when that is nothing.
+priv fn node_media_room<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant) -> u64 {
+    if n.config.media_send_cap == std.u64.MAX { return std.u64.MAX }
+    let room = n.config.media_send_cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
+    n.sessions[si].media_full_since = if room > 0 { .None } else { .Some(n.sessions[si].media_full_since ?? now.ns) }
+    room
+}
+
+/// Moves writers past the frames they completed, and finishes those at the end
+/// of their group. A FIN needs no room, so a full transport can't hold it up.
+priv fn node_settle_writers<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    for vi in 0..n.sessions[si].serves.len() {
+        let wi: u64 = 0
+        while wi < n.sessions[si].serves[vi].writers.len() {
+            let group = n.sessions[si].serves[vi].writers[wi].item.group
+            let wrote_all = false
+            let complete = false
+            let count: u64 = 0
+            if n.origin.group(group) is .Some(g) {
+                wrote_all = sess_wrote_all(n.sessions[si].serves[vi].writers[wi], g)
+                complete = g.state == .Complete
+                count = g.frames.len()
+            }
+            if wrote_all && complete {
+                // Another writer takes this index.
+                node_finish_group(mut n, mut l, si, vi, wi)
+                continue
+            }
+            if wrote_all {
+                n.sessions[si].serves[vi].writers[wi].frame = count
+                n.sessions[si].serves[vi].writers[wi].offset = 0
+                n.sessions[si].serves[vi].writers[wi].sized = false
+            }
+            wi += 1
+        }
     }
+}
+
+/// Resets one stream of a subscription less urgent than the next group to write:
+/// of the least urgent, the oldest group that holds transport bytes.
+priv fn node_reclaim_media<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -> bool {
+    let .Some(pick) = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers) else { return false }
+    let conn = n.sessions[si].conn
+    let lowest = n.sessions[si].serves[pick.serve].opts.priority
+    let oldest = std.u64.MAX
+    let victim: Option<u64> = .None
+    for v in n.sessions[si].serves {
+        let priority = v.opts.priority
+        // Strictly less than the pick, so that equals keep waiting for each other.
+        if priority > lowest || priority == n.sessions[si].serves[pick.serve].opts.priority { continue }
+        for w in v.writers {
+            if (priority < lowest || w.item.key < oldest) && (l.send_buffered(conn, w.stream) ?? 0) > 0 {
+                lowest = priority
+                oldest = w.item.key
+                victim = .Some(w.stream)
+            }
+        }
+        for f in n.sessions[si].finished {
+            if f.bidi != v.bidi { continue }
+            if (priority < lowest || f.item.key < oldest) && (l.send_buffered(conn, f.stream) ?? 0) > 0 {
+                lowest = priority
+                oldest = f.item.key
+                victim = .Some(f.stream)
+            }
+        }
+    }
+    let .Some(stream) = victim else { return false }
+    node_reset_media(mut n, si, stream)
+    // The transport lets go of the bytes with the reset.
+    node_act(mut n, mut l, si)
+    true
+}
+
+priv fn node_reset_media(mut n: Node, si: u64, stream: u64) {
+    for vi in 0..n.sessions[si].serves.len() {
+        for wi in 0..n.sessions[si].serves[vi].writers.len() {
+            if n.sessions[si].serves[vi].writers[wi].stream != stream { continue }
+            sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
+            return
+        }
+    }
+    for fi in 0..n.sessions[si].finished.len() {
+        if n.sessions[si].finished[fi].stream != stream { continue }
+        let group = n.sessions[si].finished[fi].item.group
+        sess_drop_finished(mut n.sessions[si], fi, .Old)
+        if n.config.role == .Relay { node_trim_history(mut n, group) }
+        return
+    }
+}
+
+/// Writes groups, a chunk at a time, always of the most urgent one.
+priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant) {
+    n.sessions[si].media_blocked = false
+    if n.sessions[si].lost { return }
+    let room = node_media_room(mut n, mut l, si, now)
+    if room == 0 {
+        node_settle_writers(mut n, mut l, si)
+        // Congestion alone lets some bytes go in this time, and the most urgent
+        // group is next in line for them. Otherwise the peer reads too little.
+        let stalled = n.sessions[si].media_full_since is .Some(at) && now.ns >= at.saturating_add(MEDIA_STALL_NS)
+        while stalled && room == 0 && node_reclaim_media(mut n, mut l, si) {
+            room = n.config.media_send_cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
+        }
+    }
+    let left = std.num.min(n.config.peer_tick_budget, room)
     while left > 0 && !n.sessions[si].lost {
         let .Some(pick) = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers) else { return }
         n.turn += 1
@@ -1654,9 +1812,9 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
         let max = std.num.min(left, n.config.write_chunk_bytes)
         left -= node_write_group(mut n, mut l, si, pick.serve, wi, max)
     }
-    if n.config.media_send_cap != std.u64.MAX && sess_pick(n.sessions[si], n.origin, n.config.max_active_writers).is_some() {
-        n.sessions[si].media_blocked = l.conn_send_buffered(n.sessions[si].conn) >= n.config.media_send_cap
-    }
+    if n.sessions[si].lost || node_media_room(mut n, mut l, si, now) > 0 { return }
+    node_settle_writers(mut n, mut l, si)
+    n.sessions[si].media_blocked = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers).is_some()
 }
 
 /// Rank only the streams still in flight. This preserves the full 62-bit
