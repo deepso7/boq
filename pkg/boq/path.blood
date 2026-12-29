@@ -78,3 +78,32 @@ pub fn Path.join(p: Path, other: Path) -> Path fails { PathError } {
     validate_path(text)?
     Path { text: move text }
 }
+
+priv fn p07_has_hidden_segment(text: str, start: u64) -> bool {
+    let at_segment_start = true
+    let escaped = false
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if at_segment_start {
+            if b == '.' { return true }
+            at_segment_start = false
+        }
+        if escaped {
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '/' {
+            at_segment_start = true
+        }
+    }
+    false
+}
+
+/// True if `p` has `prefix` and any segment in the suffix below `prefix` starts with `.`.
+pub fn Path.is_hidden_under(p: Path, prefix: Path) -> bool {
+    if !p.has_prefix(prefix) { return false }
+    let n = prefix.text.len()
+    if n == p.text.len() { return false }
+    let start = if n == 0 { 0 } else { n + 1 }
+    p07_has_hidden_segment(p.text, start)
+}

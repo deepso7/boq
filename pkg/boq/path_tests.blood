@@ -77,3 +77,59 @@ test "32 wire parts fit and another separator exceeds the limit" {
     text.push(r"\/b")
     assert (try Path.parse(text)) == .Err(.TooDeep)
 }
+
+test "is_hidden_under detects dot segments below prefix and respects entered prefixes" {
+    let root = Path.empty()
+    assert !root.is_hidden_under(root)
+    assert !Path.parse("a/b")?.is_hidden_under(root)
+    assert !Path.parse("a/foo.bar/b")?.is_hidden_under(root)
+    assert !Path.parse("a/bar.")?.is_hidden_under(root)
+
+    for hidden in [".secret", ".secret/room", "a/.hidden/b", "a/b/.tail", ".", ".."] {
+        assert Path.parse(hidden)?.is_hidden_under(root)
+    }
+
+    let internal = Path.parse(".internal")?
+    let room = Path.parse(".internal/room")?
+    let nested = Path.parse(".internal/.nested")?
+    let deep = Path.parse(".internal/a/.nested")?
+    assert internal.is_hidden_under(root)
+    assert room.is_hidden_under(root)
+    assert !internal.is_hidden_under(internal)
+    assert !room.is_hidden_under(internal)
+    assert nested.is_hidden_under(internal)
+    assert deep.is_hidden_under(internal)
+    assert !deep.is_hidden_under(Path.parse(".internal/a/.nested")?)
+
+    // Paths outside the prefix are never hidden under it.
+    assert !Path.parse(".secret")?.is_hidden_under(Path.parse("other")?)
+    assert !Path.parse("a/.hidden")?.is_hidden_under(Path.parse("b")?)
+    assert !room.is_hidden_under(Path.parse(".int")?)
+}
+
+test "is_hidden_under respects escaped separators and backslashes" {
+    let root = Path.empty()
+    // Escaped slash stays inside the same segment, so `.b` is not a segment start.
+    assert !Path.parse(r"a\/.b")?.is_hidden_under(root)
+    assert !Path.parse(r"\/.a")?.is_hidden_under(root)
+    assert !Path.parse(r"\\.a")?.is_hidden_under(root)
+    // Escaped backslash before `/` leaves `/` as a real separator.
+    assert Path.parse(r"a\\/.b")?.is_hidden_under(root)
+    assert !Path.parse(r"a\\/.b")?.is_hidden_under(Path.parse(r"a\\/.b")?)
+    assert Path.parse(r"a\\/.b")?.is_hidden_under(Path.parse(r"a\\")?)
+
+    let complex = Path.parse(r"room/a\/b/.c\/d")?
+    assert complex.is_hidden_under(root)
+    assert complex.is_hidden_under(Path.parse("room")?)
+    assert complex.is_hidden_under(Path.parse(r"room/a\/b")?)
+    assert !complex.is_hidden_under(complex)
+
+    // Escaping a dot itself is rejected by path validation.
+    assert (try Path.parse(r"\.a")) == .Err(.InvalidEscape)
+
+    // UTF-8 segments alongside dot-prefixed segments.
+    let utf8 = Path.parse("音/.隠/live")?
+    assert utf8.is_hidden_under(root)
+    assert utf8.is_hidden_under(Path.parse("音")?)
+    assert !utf8.is_hidden_under(Path.parse("音/.隠")?)
+}
