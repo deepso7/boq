@@ -59,6 +59,13 @@ pub fn ProtocolPref.alpns(pref: ProtocolPref) -> Vec<str> {
     }
 }
 
+// Announce holds one stream open for the session. Leave room for a Group.
+// With Lite-07 alone this leaves no ALPN, which bquic rejects before dialing or serving.
+priv fn usable_alpns(move names: Vec<str>, limits: bquic.Limits) -> Vec<str> {
+    if limits.uni_streams < 2 { names.retain { name => name != boq.ALPN_LITE_07 } }
+    names
+}
+
 /// How to connect. `MoqClientConfig {}` trusts the system's certificates.
 pub struct MoqClientConfig {
     /// Most preferred first. Connecting fails if the server picks one that `alpn_to_version` doesn't know.
@@ -105,7 +112,7 @@ pub fn MoqClientConfig.with_limits(move c: MoqClientConfig, limits: bquic.Limits
 
 pub fn MoqClientConfig.into_bquic(move c: MoqClientConfig) -> bquic.io.ClientConfig {
     let MoqClientConfig { alpn, trust, timeout, idle_timeout, limits, .. } = c
-    bquic.io.ClientConfig { alpn, trust, timeout, idle_timeout, limits }
+    bquic.io.ClientConfig { alpn: usable_alpns(move alpn, limits), trust, timeout, idle_timeout, limits }
 }
 
 /// How to serve. It holds private keys, so it has to be used, by `ServerLink.listen` or `into_bquic`.
@@ -137,7 +144,7 @@ pub fn MoqServerConfig.with_limits(move c: MoqServerConfig, limits: bquic.Limits
 
 pub fn MoqServerConfig.into_bquic(move c: MoqServerConfig) -> bquic.ServerConfig {
     let MoqServerConfig { identities, alpn, idle_timeout, limits, max_connections } = c
-    bquic.ServerConfig { identities, alpn, idle_timeout, limits, max_connections }
+    bquic.ServerConfig { identities, alpn: usable_alpns(move alpn, limits), idle_timeout, limits, max_connections }
 }
 
 /// The protocol that an ALPN name stands for. `.None` if it isn't supported.

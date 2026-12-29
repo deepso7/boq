@@ -179,14 +179,55 @@ pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
     link.close()
 }
 
+// Keep the request target identical to boq.l7_target, including percent expansion.
+priv fn setup_target(path: boq.Path) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('/')
+    for b in std.bytes.of_str(path.as_str()) {
+        let plain = match b {
+            b if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') => true,
+            '-' | '.' | '_' | '~' | '/' | '!' | '$' | '&' | '\'' | '(' | ')' => true,
+            '*' | '+' | ',' | ';' | '=' | ':' | '@' => true,
+            _ => false,
+        }
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "/" }
+}
+
+priv struct ClientSetup {
+    priv path: boq.Path
+    priv token: Option<str>
+}
+
+priv fn take_setup(mut config: MoqClientConfig) -> ClientSetup {
+    ClientSetup { path: std.mem.replace(mut config.path, boq.Path.empty()), token: std.mem.replace(mut config.token, .None) }
+}
+
+priv fn setup_fits(config: ClientSetup) -> bool {
+    if config.token is .Some(text) && text.len() > boq.MAX_MESSAGE_BYTES { return false }
+    let setup = boq.Setup07 { implementation: .Some("boq") }
+    if !config.path.as_str().is_empty() { setup.path = .Some(setup_target(config.path)) }
+    if config.token is .Some(text) && !text.is_empty() { setup.token = .Some(std.bytes.of_str(text)) }
+    let scratch = std.bytes.Bytes.new()
+    (try boq.encode_msg07(mut scratch, setup)).is_ok()
+}
+
 pub fn Client.connect(address: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
     settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
-    node.set_setup(0, config.path, config.token)
+    let setup = take_setup(mut config)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
-    start_client(ClientLink.connect(address, move config)?, move node, options.keepalive)
+    start_client(ClientLink.connect(address, move config)?, move node, options.keepalive, setup)?
 }
 
 pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig, options: ClientOptions) -> Client
@@ -194,9 +235,9 @@ pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: 
     let settings = options.node
     settings.media_send_cap = media_cap(settings, config.limits)
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
-    node.set_setup(0, config.path, config.token)
+    let setup = take_setup(mut config)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
-    start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive)
+    start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive, setup)?
 }
 
 priv fn ping_interval(requested: std.time.Duration, idle: std.time.Duration) -> std.time.Duration {
@@ -204,7 +245,15 @@ priv fn ping_interval(requested: std.time.Duration, idle: std.time.Duration) -> 
     std.time.Duration { ns: std.num.min(requested.ns, idle.ns / 3) }
 }
 
-priv fn start_client(move link: ClientLink, move node: boq.Node, requested: std.time.Duration) -> Client needs { std.sys.Clock } {
+priv fn start_client(move link: ClientLink, move node: boq.Node, requested: std.time.Duration, setup: ClientSetup) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnectError } {
+    if link.version() == .Lite07 {
+        if !setup_fits(setup) {
+            link.close()
+            fail .Transport(.MessageTooLarge(.Some(boq.MAX_MESSAGE_BYTES)))
+        }
+        node.set_setup(0, setup.path, setup.token)
+    }
     let now = instant()
     let keepalive = ping_interval(requested, link.idle_timeout())
     node.on_connected(0, link.version(), now)

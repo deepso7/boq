@@ -201,6 +201,12 @@ test "MoQ-07: default relay and client negotiate Lite-07 and fall back to Lite-0
                     auto_stop.notify_all()
                     auto_waker.wake()
                 }
+                let oversized = client_config(pem)?.with_token(std.text.repeat("x", boq.MAX_MESSAGE_BYTES + 1))
+                let attempt: Result<boq.io.Client, boq.io.ConnectError> = try boq.io.Client.connect_addr(auto_at, NAME, move oversized, boq.io.ClientOptions {})
+                match move attempt {
+                    .Ok(c) => { c.close(); fail Failed { why: "oversized Lite-07 Setup accepted" } }
+                    .Err(e) => assert e == .Transport(.MessageTooLarge(.Some(boq.MAX_MESSAGE_BYTES)))
+                }
                 let default_client = connect_peer(auto_at, pem, .None, boq.io.DEFAULT_LIMITS)?
                 defer default_client.close()
                 let v07 = default_client.version()
@@ -230,7 +236,8 @@ test "MoQ-07: default relay and client negotiate Lite-07 and fall back to Lite-0
                     legacy_stop.notify_all()
                     legacy_waker.wake()
                 }
-                let c = connect_peer(legacy_at, pem, .None, boq.io.DEFAULT_LIMITS)?
+                let oversized = client_config(pem)?.with_token(std.text.repeat("x", boq.MAX_MESSAGE_BYTES + 1))
+                let c = boq.io.Client.connect_addr(legacy_at, NAME, move oversized, boq.io.ClientOptions {}) catch { e => fail Failed { why: "$e" } }
                 defer c.close()
                 c.version()
             }
@@ -607,5 +614,25 @@ test "MoQ-07: Setup07 path and token are forwarded to relay peer_setup" {
             assert server_impl == .Some("boq") && !server_has_client_fields
         }
         relay.shutdown(std.time.seconds(2))?
+    }
+}
+
+test "Lite-07 alone with one uni stream fails configuration before connecting or serving" {
+    provide { std.sys.Host, bquic.io.Native } {
+        let limits = bquic.Limits { uni_streams: 1, ..boq.io.DEFAULT_LIMITS }
+        let at = std.sys.SocketAddr.localhost(0)
+        let config = boq.io.MoqClientConfig {}.with_protocol(.Lite07).with_limits(limits)
+        let client: Result<boq.io.Client, boq.io.ConnectError> = try boq.io.Client.connect_addr(at, NAME, move config, boq.io.ClientOptions {})
+        match move client {
+            .Ok(c) => { c.close(); assert false }
+            .Err(e) => assert e is .Transport(.BadClientConfig(.Tls(.NoAlpn)))
+        }
+        let pem = new_pem()?
+        let server = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_limits(limits).with_protocol(.Lite07)
+        let relay: Result<boq.io.Relay, bquic.io.Error> = try boq.io.Relay.listen(at, move server, boq.io.RelayOptions {})
+        match move relay {
+            .Ok(r) => { r.close(); assert false }
+            .Err(e) => assert e is .BadServerConfig(.Tls(.NoAlpn))
+        }
     }
 }

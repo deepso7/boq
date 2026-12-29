@@ -119,3 +119,31 @@ test "pending reads get a turn before an open at the stream limit" {
     assert !batch_before_open(batch, node, 1, .Uni)
     assert batch_before_open(batch, node, 1, .Bidi)
 }
+
+test "Auto reserves a uni stream for media alongside Lite-07 Announce" {
+    for streams in 1u64..3 {
+        let limits = bquic.Limits { uni_streams: streams, ..DEFAULT_LIMITS }
+        let expected = if streams == 1 { ProtocolPref.Lite04.alpns() } else { all_alpns() }
+        assert MoqClientConfig {}.with_limits(limits).with_protocol(.Auto).into_bquic().alpn == expected
+        let server = MoqServerConfig { identities: [] }.with_protocol(.Auto).with_limits(limits).into_bquic()
+        assert server.alpn == expected
+        let bquic.ServerConfig { identities, .. } = server
+        identities.drain_with { move identity => identity.wipe() }
+    }
+}
+
+test "Lite-07 alone with one uni stream has no usable ALPN" {
+    let limits = bquic.Limits { uni_streams: 1, ..DEFAULT_LIMITS }
+    let config = MoqClientConfig {}.with_protocol(.Lite07).with_limits(limits).into_bquic()
+    assert config.alpn.is_empty()
+    let name = tls.ServerName.parse(NAME)?
+    assert (try bquic.ClientConfig.check_settings(name, config.alpn, limits, config.idle_timeout)) is .Err(.Tls(.NoAlpn))
+}
+
+test "Lite-07 setup size includes the percent-encoded request target" {
+    let token = std.text.repeat("x", boq.MAX_MESSAGE_BYTES - 128)
+    let setup = ClientSetup { path: boq.Path.parse(std.text.repeat("a", 64))?, token: .Some(move token) }
+    assert setup_fits(setup)
+    setup.path = boq.Path.parse(std.text.repeat(" ", 64))?
+    assert !setup_fits(setup)
+}
