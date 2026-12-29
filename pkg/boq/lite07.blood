@@ -1066,15 +1066,18 @@ priv fn l7_first_frame(ranges: Vec<Range07>, key: u64) -> u64 {
     if first == std.u64.MAX { 0 } else { first }
 }
 
-/// The frame that a group's stream stops before, or None to send all of it.
-priv fn l7_stop_frame(ranges: Vec<Range07>, key: u64) -> Option<u64> {
-    let stop: Option<u64> = .None
-    for r in ranges {
-        if !l7_covers(r, key) { continue }
-        if r.to != .Some(key) { return .None }
-        stop = .Some(std.num.max(stop ?? 0, r.stop?))
+/// Extend through touching ranges in any order, stopping at the first gap.
+priv fn l7_stop_frame(ranges: Vec<Range07>, key: u64, from: u64) -> Option<u64> {
+    let stop = from
+    loop {
+        let before = stop
+        for r in ranges {
+            if !l7_covers(r, key) || (key == r.from && r.frame > stop) { continue }
+            if r.to != .Some(key) { return .None }
+            stop = std.num.max(stop, r.stop?)
+        }
+        if stop == before { return .Some(stop) }
     }
-    stop
 }
 
 /// The first frame at or after from that any range wants for key, or None.
@@ -1280,14 +1283,30 @@ priv fn l7_sum_ranges(mut v: Serve) {
     }
 }
 
-/// What a relay asks a lite-07 publisher for, so that every subscriber of a track gets
-/// its ranges: at most one range of each kind.
-priv fn l7_demand(n: Node, track: TrackId) -> Vec<SubRange07> {
+priv const MAX_RANGES07: u64 = 64
+
+priv fn l7_add_ranges(mut wants: Vec<Want07>, ranges: Vec<Range07>) {
+    for r in ranges {
+        if r.empty { continue }
+        l7_add_want(mut wants, Want07 {
+            kind: l7_range_kind(r),
+            priority: r.priority,
+            order: r.order,
+            from: if r.live { 0 } else { r.time ?? r.from },
+            to: r.to,
+            max_age_ms: if r.ages { r.max_age_ms } else { .None },
+        })
+    }
+}
+
+/// Leave out the subscription being replaced when checking an update.
+priv fn l7_collect(n: Node, track: TrackId, skip: Option<(u64, u64)>) -> (Vec<Want07>, i8) {
     let wants: Vec<Want07> = []
     let priority: i8 = -128
     for s in n.sessions {
         for v in s.serves {
             if v.track != track || !v.counted { continue }
+            if skip == .Some((s.conn, v.bidi)) { continue }
             priority = std.num.max(priority, v.opts.priority)
             if !v.lite07 {
                 let max_age_ms: Option<u64> = if v.opts.max_age_ms >= NO_AGE_LIMIT_MS { .None } else { .Some(v.opts.max_age_ms) }
@@ -1301,19 +1320,26 @@ priv fn l7_demand(n: Node, track: TrackId) -> Vec<SubRange07> {
                 })
                 continue
             }
-            for r in v.ranges {
-                if r.empty { continue }
-                l7_add_want(mut wants, Want07 {
-                    kind: l7_range_kind(r),
-                    priority: r.priority,
-                    order: r.order,
-                    from: if r.live { 0 } else { r.time ?? r.from },
-                    to: r.to,
-                    max_age_ms: if r.ages { r.max_age_ms } else { .None },
-                })
-            }
+            l7_add_ranges(mut wants, v.ranges)
         }
     }
+    (move wants, priority)
+}
+
+/// Count the same distinct starts that will go on the shared Subscribe stream.
+priv fn l7_fits(n: Node, track: TrackId, skip: Option<(u64, u64)>, ranges: Vec<Range07>, legacy: Option<AskKind07>) -> bool {
+    if l7_feeder(n, track).is_none() { return true }
+    let (wants, _) = l7_collect(n, track, skip)
+    l7_add_ranges(mut wants, ranges)
+    if legacy is .Some(kind) {
+        l7_add_want(mut wants, Want07 { kind, priority: 0, order: .Descending, max_age_ms: .None })
+    }
+    wants.len() <= MAX_RANGES07
+}
+
+/// What a relay asks a lite-07 publisher for, at most one range of each kind.
+priv fn l7_demand(n: Node, track: TrackId) -> Vec<SubRange07> {
+    let (wants, priority) = l7_collect(n, track, .None)
     // Even who wants no group hears of the track's end.
     if wants.is_empty() { wants.push(Want07 { kind: .Latest, priority, order: .Descending, max_age_ms: .None }) }
     let out: Vec<SubRange07> = []
@@ -1402,6 +1428,10 @@ priv fn l7_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe07, now
     }
     let ranges: Vec<Range07> = []
     for ask in message.ranges { ranges.push(l7_range(n, track, ranges.len(), ask, now)) }
+    if !l7_fits(n, track, .None, ranges, .None) {
+        sess_drop_bidi(mut n.sessions[si], bi, .NotSupported)
+        return
+    }
     let fresh = node_is_fresh(n, track)
     let counted = (try n.origin.subscribe(track)).is_ok()
     let v = Serve {
@@ -1436,7 +1466,7 @@ priv fn l7_find_range(ranges: Vec<Range07>, id: u64) -> u64 fails { CodecError }
 priv fn l7_sync_partial(n: Node, mut v: Serve, now: std.time.Instant) {
     for w in mut v.writers {
         if w.ended || !l7_wants(v.ranges, w.item.key) { continue }
-        let stop = l7_stop_frame(v.ranges, w.item.key)
+        let stop = l7_stop_frame(v.ranges, w.item.key, w.frame)
         let min_stop = if w.sized { w.frame + 1 } else { w.frame }
         w.stop = if stop is .Some(s) { .Some(std.num.max(s, min_stop)) } else { .None }
     }
@@ -1496,11 +1526,18 @@ priv fn l7_on_update(mut n: Node, si: u64, key: u64, edit: SubscribeUpdate07, no
         ranges[at].order = tune.order
         ranges[at].max_age_ms = tune.max_age_ms
     }
+    let next = n.sessions[si].serves[vi].next_range
     for ask in edit.add {
-        ranges.push(l7_range(n, track, n.sessions[si].serves[vi].next_range, ask, now))
-        n.sessions[si].serves[vi].next_range += 1
+        ranges.push(l7_range(n, track, next, ask, now))
+        next += 1
+    }
+    if !l7_fits(n, track, .Some((n.sessions[si].conn, key)), ranges, .None) {
+        node_unserve(mut n, si, key)
+        if sess_bidi(n.sessions[si], key) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .NotSupported) }
+        return
     }
     let .Ok(v) = try n.sessions[si].serves.remove(vi) else { return }
+    v.next_range = next
     v.ranges = move ranges
     l7_sum_ranges(mut v)
     v.priority_changed = true
@@ -1510,8 +1547,8 @@ priv fn l7_on_update(mut n: Node, si: u64, key: u64, edit: SubscribeUpdate07, no
     let keep: Vec<Item> = []
     for item in v.queue {
         if item.frame > 0 {
-            if l7_next_frame(v.ranges, item.key, item.frame).is_some() {
-                keep.push(item)
+            if l7_next_frame(v.ranges, item.key, item.frame) is .Some(next) {
+                keep.push(Item { frame: next, ..item })
             } else {
                 v.partial.push(Partial07 { group: item.group, key: item.key, frame: item.frame })
             }
@@ -1982,14 +2019,19 @@ priv fn l7_group_head(n: Node, si: u64, vi: u64, mut w: Writer) fails { CodecErr
     encode_varint07(mut w.head, UniType07.Group.to_u64())
     encode_msg07(mut w.head, GroupHeader07 { subscribe_id: n.sessions[si].serves[vi].id, group_key: w.item.key, frame_start: first })?
     w.frame = first
-    w.stop = l7_stop_frame(n.sessions[si].serves[vi].ranges, w.item.key)
+    w.item.frame = first
+    w.stop = l7_stop_frame(n.sessions[si].serves[vi].ranges, w.item.key, first)
     w.clock = .Some(GroupClock07.new(w.item.key, first))
     w.timed = n.origin.track(n.sessions[si].serves[vi].track) is .Some(t) && t.info.timescale != 0
 }
 
-/// The time of a frame, inheriting from the latest timed frame before it.
-priv fn l7_frame_time(g: Group, frame: u64) -> Option<u64> {
-    if g.frames[frame].timestamp is .Some(ts) { return .Some(ts) }
+/// Only the first frame of a timed slice needs history. The clock carries it thereafter.
+priv fn l7_frame_time(g: Group, w: Writer) -> Option<u64> {
+    let frame = w.frame
+    if !w.timed { return .None }
+    if frame == 0 || frame != w.item.frame || g.frames[frame].timestamp.is_some() {
+        return g.frames[frame].timestamp
+    }
     let i = frame
     while i > 0 {
         i -= 1

@@ -635,3 +635,34 @@ test "lite-07 relay applies live floor to lite-04 readers acknowledged before st
         assert got == [10, 20]
     }
 }
+
+test "lite-07 relay isolates subscriptions and updates exceeding 64 shared starts" {
+    let s = sim_new([RELAY, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 1, 0, .Lite07)
+    let _ = sim_connect_as(mut s, 0, 8, .Lite07)
+    let _ = sim_say(mut s, 8, 1, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let track = sim_publish(mut s, 1, "a")?
+    sim_run(mut s)?
+    let first = [SubRange07 { start: .Some(.Time { time }) } for time in 0..33]
+    let second = [SubRange07 { start: .Some(.Time { time }) } for time in 33..65]
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", first)?, false)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", second)?, false)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1) == [0x30]
+    assert upstream07(s) == 1 && s.nodes[1].sessions[0].serves[0].ranges.len() == 33
+    // One shared start leaves exactly 64 distinct ranges. Replacing it overflows.
+    let overlap = [SubRange07 { start: .Some(.Time { time }) } for time in 32..64]
+    let id = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(2, "a", overlap)?, false)?
+    sim_run(mut s)?
+    assert s.nodes[1].sessions[0].serves[0].ranges.len() == 64
+    sim_add(mut s, 8, 1, id, wire07_update([0], [SubRange07 { start: .Some(.Time { time: 64 }) }])?, false)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1) == [0x30, 0x30]
+    assert upstream07(s) == 1 && s.nodes[1].sessions[0].serves[0].ranges.len() == 33
+    let _ = sim_group(mut s, 1, track, 100, ["ok"])?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 1, 8, 0)?
+    assert got.len() == 1 && got[0].1.view_of() == wire07_group(0, 100, ["ok"], true)?.view_of()
+    assert sim_resets(s, 0, 0).is_empty()
+}

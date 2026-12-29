@@ -1111,3 +1111,81 @@ test "lite-07 update continues a group that already closed at its frame stop" {
     encode_group_end07(mut want, 1)
     assert more[0].1.view_of() == want.view_of()
 }
+
+test "lite-07 timed slice inherits a skipped timestamp and then uses zero deltas" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, _) = sim_serve07(mut s, [SubRange07 { start: position07(500, 3) }])?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let g = s.nodes[0].begin_group(track, 500, sim_time(s))?
+    for at in [500u64, 533] { let _ = s.nodes[0].publish_frame_at(g, "x", at)? }
+    for text in ["y", "a", "b"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 500, frame_start: 3 })?
+    encode_frame_header07(mut want, 1, .Some(33), .None)?
+    want.push_str("a")
+    encode_frame_header07(mut want, 1, .Some(0), .None)?
+    want.push_str("b")
+    encode_group_end07(mut want, 0)
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 1 && got[0].1.view_of() == want.view_of()
+}
+
+test "lite-04 and lite-07 deliver long untimed groups" {
+    for version in [Version.Lite04, Version.Lite07] {
+        let s = sim_new([NodeConfig {}, NodeConfig {}])
+        let _ = sim_connect_as(mut s, 0, 1, version)
+        let track = sim_publish(mut s, 0, "a")?
+        let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+        let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+        for _ in 0..4096 { let _ = s.nodes[0].publish_frame(g, "x")? }
+        s.nodes[0].finish_group(g)?
+        sim_run(mut s)?
+        assert sim_frames(s, 1, 0).len() == 4096 && s.link.resets.is_empty()
+    }
+}
+
+test "lite-07 repositions a queued continuation before stream credit returns" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?
+    let _ = sim_group(mut s, 0, track, 5, ["a", "b", "c", "d"])?
+    sim_run(mut s)?
+    let _ = hear07_groups(mut s, 0, 9, 0)?
+    s.link.conns[0].max_uni = 0
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 2) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].queue[0].frame == 2
+    sim_add(mut s, 9, 0, id, wire07_update([1], [SubRange07 { start: position07(5, 3) }])?, false)?
+    sim_run(mut s)?
+    s.link.conns[0].max_uni = 100
+    s.link.conns[0].refused.push((0, .Uni))
+    sim_run(mut s)?
+    let more = hear07_groups(mut s, 0, 9, 1)?
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 3 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("d")
+    encode_group_end07(mut want, 1)
+    assert more.len() == 1 && more[0].1.view_of() == want.view_of()
+}
+
+test "lite-07 active writer stops before a gap and resumes on a separate stream" {
+    let s = sim_solo07(NodeConfig {})?
+    let (track, id) = sim_serve07(mut s, [SubRange07 { start: position07(5, 0), end: position07(5, 2) }])?
+    let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "a")?
+    sim_run(mut s)?
+    sim_add(mut s, 9, 0, id, wire07_update([], [SubRange07 { start: position07(5, 4) }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].stop == .Some(2)
+    for text in ["b", "c", "d", "e"] { let _ = s.nodes[0].publish_frame(g, text)? }
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 0, 9, 0)?
+    assert got.len() == 2
+    assert got[0].1.view_of() == wire07_group(4, 5, ["a", "b"], false)?.view_of()
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 4 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("e")
+    encode_group_end07(mut want, 1)
+    assert got[1].1.view_of() == want.view_of()
+}

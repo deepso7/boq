@@ -972,6 +972,10 @@ priv fn node_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe, now
             return
         },
     }
+    if !l7_fits(n, track, .None, [], .Some(l7_kind(message.start.is_none(), true))) {
+        sess_drop_bidi(mut n.sessions[si], bi, .NotSupported)
+        return
+    }
     // Groups left from an earlier upstream subscription may be long out of date.
     let fresh = node_is_fresh(n, track)
     let counted = (try n.origin.subscribe(track)).is_ok()
@@ -1024,6 +1028,11 @@ priv fn node_offer_cached(n: Node, mut v: Serve, now: std.time.Instant) {
 priv fn node_on_update(mut n: Node, si: u64, key: u64, opts: SubscribeUpdate, now: std.time.Instant) {
     let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
     let track = n.sessions[si].serves[vi].track
+    if !l7_fits(n, track, .Some((n.sessions[si].conn, key)), [], .Some(l7_kind(opts.start.is_none(), true))) {
+        node_unserve(mut n, si, key)
+        if sess_bidi(n.sessions[si], key) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .NotSupported) }
+        return
+    }
     let prev_start = n.sessions[si].serves[vi].opts.start
     if n.sessions[si].serves[vi].opts.priority != opts.priority { n.sessions[si].serves[vi].priority_changed = true }
     n.sessions[si].serves[vi].opts = opts
@@ -2172,12 +2181,10 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             node_finish_group(mut n, mut l, si, vi, wi)
             return total
         }
-        let (span, timestamp) = if n.origin.group(group) is .Some(g) {
-            (g.frames[frame], l7_frame_time(g, frame))
-        } else {
-            return total
-        }
+        let .Some(g) = n.origin.group(group) else { return total }
+        let span = g.frames[frame]
         if !n.sessions[si].serves[vi].writers[wi].sized {
+            let timestamp = l7_frame_time(g, n.sessions[si].serves[vi].writers[wi])
             n.sessions[si].serves[vi].writers[wi].sized = true
             n.sessions[si].serves[vi].writers[wi].head.clear()
             n.sessions[si].serves[vi].writers[wi].head_at = 0
@@ -2228,7 +2235,13 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
     if n.sessions[si].serves[vi].lite07 {
         n.sessions[si].serves[vi].partial.retain { p => p.group != item.group }
         if !ended && stop.is_some() {
-            n.sessions[si].serves[vi].partial.push(Partial07 { group: item.group, key: item.key, frame })
+            // A disjoint range may already be waiting, with no more events to wake it.
+            if l7_next_frame(n.sessions[si].serves[vi].ranges, item.key, frame) is .Some(next)
+                && n.origin.group(item.group) is .Some(g) && (g.state != .Incomplete || next < g.frames.len()) {
+                n.sessions[si].serves[vi].queue.push(Item { frame: next, ..item })
+            } else {
+                n.sessions[si].serves[vi].partial.push(Partial07 { group: item.group, key: item.key, frame })
+            }
         }
         l7_settle(mut n.sessions[si].serves[vi].named, item.key, l7_group_end(n, item.group) ?? item.key)
     }
