@@ -2,7 +2,9 @@
 namespace boq.io
 
 pub struct RelayOptions {
-    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay }
+    /// Forward each incoming stream as data arrives. A publisher may finish
+    /// its last stream first, leaving earlier streams waiting for payload.
+    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS, eviction_grace_ns: 20_000_000 }
     /// Overrides node.hop_id. If both are zero, listen picks a random identity.
     pub hop_id: u64 = 0
 }
@@ -62,6 +64,7 @@ priv fn drain_reads<L: boq.Link + ?Discard>(mut node: boq.Node, mut link: L, now
 pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerConfig, options: RelayOptions) -> Relay
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let config = options.node
+    config.send_buffer_bytes = server_config.limits.send_buffer
     if options.hop_id != 0 { config.hop_id = options.hop_id }
     let link = ServerLink.listen(address, move server_config)?
     errdefer link.close()
@@ -124,13 +127,19 @@ pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
 
 pub fn Client.connect(address: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
-    let node = new_node(options.node, .Client) catch { e => fail .Transport(e) }
+    let settings = options.node
+    settings.send_buffer_bytes = config.limits.send_buffer
+    let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
+    config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect(address, move config)?, move node, options.keepalive)
 }
 
 pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
-    let node = new_node(options.node, .Client) catch { e => fail .Transport(e) }
+    let settings = options.node
+    settings.send_buffer_bytes = config.limits.send_buffer
+    let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
+    config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
     start_client(ClientLink.connect_addr(address, name, move config)?, move node, options.keepalive)
 }
 
@@ -145,9 +154,22 @@ pub fn Client.waker(mut c: Client) -> bquic.io.Waker fails { bquic.io.Error } { 
 pub fn Client.version(c: Client) -> boq.Version { c.link.version() }
 pub fn Client.is_closed(c: Client) -> bool { c.closed }
 pub fn Client.is_drained(c: Client) -> bool { c.node.is_drained() }
+pub fn Client.stats(c: Client) -> bquic.Stats { c.link.stats() }
 pub fn Client.stream_count(c: Client) -> u64 { c.link.stream_count() }
 pub fn Client.take_events(mut c: Client) -> Vec<boq.NodeEvent> { c.node.take_events() }
 pub fn Client.origin(c: Client) -> view boq.Origin { c.node.origin() }
+
+/// Streaming consumers can free a group prefix before its FIN arrives.
+pub fn Client.release_through(mut c: Client, group: boq.GroupId, index: u64) {
+    c.node.release_through(group, index)
+    c.runnable = true
+}
+
+/// Release a consumed group and retry any reads waiting on its reservation.
+pub fn Client.release_group(mut c: Client, group: boq.GroupId) {
+    c.node.release_group(group)
+    c.runnable = true
+}
 
 priv fn finalize(mut c: Client) needs { std.sys.Clock } {
     if c.pending_close {

@@ -95,8 +95,16 @@ priv struct Writer {
     blocked: bool = false
 }
 
-@derive(Copy)
-priv struct Finished { stream: u64, item: Item }
+priv struct Finished {
+    charge: u64
+    grace_until: u64
+    evicted: bool = false
+    retired: Option<u64> = .None
+    stream: u64
+    bidi: u64
+    item: Item
+    limit: Option<u64>
+}
 
 /// A subscription of the peer's.
 priv struct Serve {
@@ -112,12 +120,12 @@ priv struct Serve {
     /// FIN is queued, and no group will be added.
     finishing: bool = false
     newest: Option<u64> = .None
+    /// Only this stream can become newly superseded by the next offer.
+    latest_fin: Option<u64> = .None
     queue: Vec<Item> = []
     /// Groups that got a stream, as long as the origin knows them.
     sent: Vec<GroupId> = []
     writers: Vec<Writer> = []
-    /// The last streams that finished, so what the peer lacks can be dropped.
-    finished: Vec<Finished> = []
     /// When it was last scheduled, to take turns among equal priorities.
     turn: u64 = 0
 }
@@ -145,8 +153,16 @@ priv struct Recv {
     opts: SubscribeUpdate
 }
 
+/// An already decoded length and the remainder of its read.
+priv struct PendingFrame {
+    size: u64
+    tail: std.bytes.Bytes
+    fin: bool
+}
+
 /// A unidirectional stream of the peer's.
 priv struct Rx {
+    pending: Option<PendingFrame> = .None
     stream: u64
     typ: StreamTypeDecoder
     typed: bool = false
@@ -174,6 +190,12 @@ priv struct Session {
     bidis: Vec<Bidi> = []
     rxs: Vec<Rx> = []
     serves: Vec<Serve> = []
+    /// FIN transfers ownership of the payload to QUIC, not necessarily to the peer.
+    /// Keep reset handles in completion order, even across subscription turnover.
+    finished: Vec<Finished> = []
+    finished_bytes: u64 = 0
+    finished_deadline: u64 = std.u64.MAX
+    displaced: bool = false
     recvs: Vec<Recv> = []
     acts: Vec<Act> = []
     /// Streams reported writable, which may mean the peer stopped them.
@@ -228,9 +250,9 @@ priv fn sess_sends_on(s: Session, stream: u64) -> bool {
         for w in v.writers {
             if w.stream == stream { return true }
         }
-        for f in v.finished {
-            if f.stream == stream { return true }
-        }
+    }
+    for f in s.finished {
+        if f.stream == stream { return true }
     }
     sess_bidi_of_stream(s, stream).is_some()
 }
@@ -297,10 +319,13 @@ priv fn sess_drop_writer(mut s: Session, mut o: Origin, vi: u64, wi: u64, code: 
 /// of its groups is dropped too. Returns the track to unsubscribe from.
 priv fn sess_drop_serve(mut s: Session, mut o: Origin, vi: u64, ended: bool) -> TrackId {
     while !s.serves[vi].writers.is_empty() { sess_drop_writer(mut s, mut o, vi, 0, .Cancelled) }
-    for i in 0..s.serves[vi].finished.len() {
-        let stream = s.serves[vi].finished[i].stream
-        if !ended { s.acts.push(.Reset { stream, code: .Cancelled }) }
-        s.acts.push(.Forget(stream))
+    if !ended {
+        let i = 0u64
+        while i < s.finished.len() {
+            if s.finished[i].bidi == s.serves[vi].bidi {
+                sess_drop_finished(mut s, i, .Cancelled)
+            } else { i += 1 }
+        }
     }
     let track = s.serves[vi].track
     if s.serves[vi].counted && o.track(track).is_some() {
@@ -343,63 +368,110 @@ priv fn sess_offer(mut v: Serve, group: GroupId, key: u64, now: u64) {
     if !late {
         for item in mut v.queue { item.superseded = .Some(item.superseded ?? now) }
         for w in mut v.writers { w.item.superseded = .Some(w.item.superseded ?? now) }
-        for f in mut v.finished { f.item.superseded = .Some(f.item.superseded ?? now) }
         v.newest = .Some(key)
     }
     v.queue.push(Item { group, key, superseded: if late { .Some(now) } else { .None } })
 }
 
 /// Drops what is no longer worth sending.
-priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, cap: u64, now: u64) {
+priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
     let limit = sess_age_limit(s.serves[vi])
     s.serves[vi].queue.retain { item => !sess_stale(item, limit, o, now) }
-    s.serves[vi].sent.retain { group => o.group(group).is_some() }
     let wi: u64 = 0
     while wi < s.serves[vi].writers.len() {
         let item = s.serves[vi].writers[wi].item
-        // Without credit for more streams only this frees one for newer groups.
-        let displaced = s.uni_blocked && sess_displaced(s.serves[vi], item.key, cap)
-        if displaced || sess_stale(item, limit, o, now) {
+        if sess_stale(item, limit, o, now) {
             sess_drop_writer(mut s, mut o, vi, wi, .Old)
         } else {
             wi += 1
         }
     }
-    let fi: u64 = 0
-    while fi < s.serves[vi].finished.len() {
-        let f = s.serves[vi].finished[fi]
-        if sess_stale(f.item, limit, o, now) {
-            // Does nothing if the peer has it all.
-            s.acts.push(.Reset { stream: f.stream, code: .Old })
-            s.acts.push(.Forget(f.stream))
-            let removed = try s.serves[vi].finished.remove(fi)
-            assert removed.is_ok()
+}
+
+priv fn sess_drop_finished(mut s: Session, i: u64, code: StreamCode) {
+    let stream = s.finished[i].stream
+    s.finished_bytes -= s.finished[i].charge
+    // Reset is a no-op once QUIC has acknowledged the stream.
+    s.acts.push(.Reset { stream, code })
+    s.acts.push(.Forget(stream))
+    let removed = try s.finished.remove(i)
+    assert removed.is_ok()
+}
+
+priv fn sess_evictions(mut s: Session, o: Origin) {
+    for v in mut s.serves { v.sent.retain { group => o.group(group).is_some() } }
+    for f in mut s.finished {
+        if o.group(f.item.group).is_some() { continue }
+        f.evicted = true
+        s.finished_deadline = std.num.min(s.finished_deadline, f.grace_until)
+    }
+}
+
+/// Keep the common no-deadline case constant-time on each pump. Removing
+/// the earliest entry may cause one harmless early wakeup.
+priv fn sess_expire_finished(mut s: Session, now: u64) {
+    if now < s.finished_deadline { return }
+    s.finished_deadline = std.u64.MAX
+    let i = 0u64
+    while i < s.finished.len() {
+        let at = sess_finished_expiry(s.finished[i])
+        if at <= now {
+            sess_drop_finished(mut s, i, .Old)
         } else {
-            fi += 1
+            s.finished_deadline = std.num.min(s.finished_deadline, at)
+            i += 1
         }
     }
 }
 
-/// Whether enough newer groups wait to use every writer.
-priv fn sess_displaced(v: Serve, key: u64, cap: u64) -> bool {
-    let waiting: u64 = 0
-    for item in v.queue {
-        if item.key > key { waiting += 1 }
+/// Only an options change can change the age limit on older streams.
+priv fn sess_update_finished(mut finished: Vec<Finished>, mut deadline: u64, bidi: u64, newest: Option<u64>, limit: Option<u64>, now: u64) {
+    for f in mut finished {
+        if f.bidi != bidi { continue }
+        f.limit = limit
+        if f.item.superseded.is_none() && newest is .Some(key) && key > f.item.key {
+            f.item.superseded = .Some(now)
+        }
+        deadline = std.num.min(deadline, sess_finished_expiry(f))
     }
-    let newer = waiting
-    for w in v.writers {
-        if w.item.key > key { newer += 1 }
-    }
-    waiting > 0 && newer >= cap
 }
 
-priv fn sess_oldest_writer(v: Serve) -> Option<u64> {
-    let best: Option<u64> = .None
-    for i in 0..v.writers.len() {
-        if best is .Some(b) && v.writers[b].item.key <= v.writers[i].item.key { continue }
-        best = .Some(i)
+priv fn sess_finished_expiry(f: Finished) -> u64 {
+    let at = std.num.min(sess_expiry(f.item, f.limit) ?? std.u64.MAX, f.retired ?? std.u64.MAX)
+    if f.evicted { std.num.min(at, f.grace_until) } else { at }
+}
+
+priv fn sess_writer_count(s: Session) -> u64 {
+    let count = 0u64
+    for v in s.serves { count += v.writers.len() }
+    count
+}
+
+/// Request one credit back for a starved track. Wait for MAX_STREAMS before
+/// displacing another writer, even if many pumps run in the meantime.
+priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64) {
+    if s.displaced || s.serves.len() < 2 || (!s.uni_blocked && sess_writer_count(s) < cap) { return }
+    for v in s.serves {
+        if !v.ok_sent || v.queue.is_empty() || !v.writers.is_empty() { continue }
+        let donor: Option<u64> = .None
+        let most = 0u64
+        for i in 0..s.serves.len() {
+            let priority = s.serves[i].opts.priority
+            let count = s.serves[i].writers.len()
+            if count > most && (priority < v.opts.priority || (priority == v.opts.priority && count > 1)) {
+                most = s.serves[i].writers.len()
+                donor = .Some(i)
+            }
+        }
+        let .Some(vi) = donor else { continue }
+        let oldest = 0u64
+        for i in 1..most {
+            if s.serves[vi].writers[i].item.key < s.serves[vi].writers[oldest].item.key { oldest = i }
+        }
+        sess_drop_writer(mut s, mut o, vi, oldest, .Old)
+        s.displaced = true
+        return
     }
-    best
 }
 
 /// Whether writing would get anywhere.
@@ -425,17 +497,18 @@ priv struct Pick {
 /// equals in turn, its newest.
 priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
     let best: Option<Pick> = .None
+    let available = sess_writer_count(s) < cap
     for vi in 0..s.serves.len() {
         if best is .Some(b) {
             let (p, q) = (s.serves[vi].opts.priority, s.serves[b.serve].opts.priority)
             if p < q || (p == q && s.serves[vi].turn >= s.serves[b.serve].turn) { continue }
         }
-        if sess_pick_group(s, vi, o, cap) is .Some(p) { best = .Some(p) }
+        if sess_pick_group(s, vi, o, available) is .Some(p) { best = .Some(p) }
     }
     best
 }
 
-priv fn sess_pick_group(s: Session, vi: u64, o: Origin, cap: u64) -> Option<Pick> {
+priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool) -> Option<Pick> {
     let best: Option<Pick> = .None
     let top: u64 = 0
     for i in 0..s.serves[vi].writers.len() {
@@ -447,14 +520,15 @@ priv fn sess_pick_group(s: Session, vi: u64, o: Origin, cap: u64) -> Option<Pick
         }
     }
     if !s.serves[vi].ok_sent || s.uni_blocked || s.going_away { return best }
-    let bar: Option<u64> = .None
-    if s.serves[vi].writers.len() >= cap {
-        if sess_oldest_writer(s.serves[vi]) is .Some(wi) { bar = .Some(s.serves[vi].writers[wi].item.key) }
+    if !available { return best }
+    if !s.serves[vi].writers.is_empty() {
+        for v in s.serves {
+            if v.ok_sent && v.writers.is_empty() && !v.queue.is_empty() && v.opts.priority >= s.serves[vi].opts.priority { return best }
+        }
     }
     for i in 0..s.serves[vi].queue.len() {
         let key = s.serves[vi].queue[i].key
         if best.is_some() && key <= top { continue }
-        if bar is .Some(oldest) && key <= oldest { continue }
         best = .Some(Pick { serve: vi, queued: true, index: i })
         top = key
     }

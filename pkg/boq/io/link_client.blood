@@ -124,6 +124,8 @@ pub fn ClientLink.register_stream(mut l: ClientLink, s: bquic.io.Stream) -> u64 
 /// How many streams are known: those that were opened by either side and not forgotten.
 pub fn ClientLink.stream_count(l: ClientLink) -> u64 { l.streams.len() }
 
+pub fn ClientLink.stats(l: ClientLink) -> bquic.Stats { l.client.stats() }
+
 /// Waits until the server has acknowledged everything that was written, and then closes the connection with code 0.
 /// If `disconnect` was called, that is sent instead, at once. `close` must still follow.
 pub fn ClientLink.shutdown(mut l: ClientLink, limit: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {

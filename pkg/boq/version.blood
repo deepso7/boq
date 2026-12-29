@@ -111,7 +111,8 @@ pub struct ResourceLimits {
     pub max_control_bytes: u64 = 65536
     pub max_frame_bytes: u64 = 16777216
     pub max_buffered_bytes: u64 = 8388608
-    pub max_streams: u64 = 128
+    /// Incoming groups plus bidirectional streams in both directions.
+    pub max_streams: u64 = 320
     pub max_subscriptions: u64 = 64
     pub max_announcements: u64 = 1024
 }

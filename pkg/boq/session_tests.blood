@@ -587,3 +587,233 @@ test "publisher abort resets a blocked writer and discards queued work" {
     assert info.readers == 0 && info.state == .Aborted
     assert (try s.nodes[0].finish_group(g)) == .Err(.ClosedGroup)
 }
+
+test "client pauses at a frame boundary until the application releases a group" {
+    let limits = OriginLimits { max_track_bytes: 27 }
+    let s = sim_new([NodeConfig {}, NodeConfig { origin_limits: limits }])
+    let _ = sim_connect(mut s, 0, 1)
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    let first = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(first, "one")?
+    sim_run(mut s)?
+    let id = s.nodes[1].sessions[0].rxs[0].group ?? fail NotFound {}
+    s.nodes[1].release_group(id)
+    let _ = sim_group(mut s, 0, track, 2, ["two"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, 0) == ["1:one"]
+    s.nodes[0].finish_group(first)?
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 1
+    s.nodes[1].release_group(id)
+    assert s.nodes[1].origin().total_bytes() == 0
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 2
+    assert sim_frames(s, 1, 0)[1] == "2:two"
+    assert s.link.resets.is_empty() && s.link.stops.is_empty()
+}
+
+test "writer budget is shared across subscriptions even with spare stream credit" {
+    let s = sim_new([NodeConfig { max_active_writers: 4 }, NodeConfig {}])
+    let _ = sim_connect(mut s, 0, 1)
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let sub = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    sim_run(mut s)?
+    for key in 0..4u64 {
+        let _ = s.nodes[0].begin_group(a, key, sim_time(s))?
+        sim_run(mut s)?
+    }
+    assert sess_writer_count(s.nodes[0].sessions[0]) == 4
+    let group = s.nodes[0].begin_group(b, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(group, "live")?
+    sim_run(mut s)?
+    assert sess_writer_count(s.nodes[0].sessions[0]) == 4
+    assert sim_frames(s, 1, sub) == ["1:live"]
+    assert sim_resets(s, 0, 0) == [0x34]
+}
+
+test "evicted FIN gets its delivery grace but negotiated age takes precedence" {
+    for age in [10u64, NO_AGE_LIMIT_MS] {
+        let limits = OriginLimits { max_track_bytes: 25 }
+        let s = sim_new([NodeConfig { origin_limits: limits, eviction_grace_ns: 20_000_000 }, NodeConfig {}])
+        let _ = sim_connect(mut s, 0, 1)
+        let track = sim_publish(mut s, 0, "a")?
+        let _ = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { max_age_ms: age, ..VIDEO })?
+        sim_run(mut s)?
+        s.link.conns[0].paused = true
+        for key in 1..=2u64 {
+            let _ = sim_group(mut s, 0, track, key, ["x"])?
+            sim_run(mut s)?
+        }
+        let delay = std.num.min<u64>(age, 20)
+        assert s.nodes[0].next_deadline(sim_time(s)) == .Some(std.time.Instant { ns: s.now + delay * 1_000_000 })
+        sim_wait(mut s, delay - 1)?
+        assert sim_resets(s, 0, 0).is_empty()
+        sim_wait(mut s, 1)?
+        assert sim_resets(s, 0, 0) == [0x34]
+    }
+}
+
+test "one readable event, multi-chunk stream resumes after release" {
+    let limits = OriginLimits { max_track_bytes: 60_000, max_group_bytes: 60_000 }
+    let s = sim_new([NodeConfig {}, NodeConfig { origin_limits: limits, write_chunk_bytes: 1024 }])
+    let _ = sim_connect(mut s, 0, 1)
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    let big = "0123456789abcdef".repeat(2500)
+    let _ = sim_group(mut s, 0, track, 1, [big.clone()])?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 0, track, 2, [big.clone()])?
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 1
+    assert s.nodes[1].sessions[0].rxs[0].pending.is_some()
+    assert s.nodes[1].sessions[0].rxs[0].readable
+    let id = s.nodes[1].origin().groups_in_range(s.nodes[1].sessions[0].recvs[0].track, .Some(1), .Some(1))[0]
+    s.nodes[1].release_group(id)
+    // No transport event is delivered: pump only node 1.
+    s.link.at = 1
+    for _ in 0..50 { let _ = s.nodes[1].pump(mut s.link, sim_time(s)) }
+    s.logs[1].append_move(s.nodes[1].take_events())
+    assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 2
+}
+
+test "client default config receives three tracks with open groups" {
+    let s = sim_new([NodeConfig { max_active_writers: 100 }, NodeConfig {}])
+    let _ = sim_connect(mut s, 0, 1)
+    for name in ["a", "b", "c"] {
+        let t = sim_publish(mut s, 0, name)?
+        let _ = sim_subscribe(mut s, 1, 0, name, VIDEO)?
+        sim_run(mut s)?
+        let g = s.nodes[0].begin_group(t, 1, sim_time(s))?
+        let _ = s.nodes[0].publish_frame(g, "live")?
+        sim_run(mut s)?
+    }
+    sim_wait(mut s, 60_000)?
+    assert sim_frames(s, 1, 0) == ["1:live"]
+    assert sim_frames(s, 1, 1) == ["1:live"]
+    assert sim_frames(s, 1, 2) == ["1:live"]
+}
+
+test "client default config receives a new group while the old is open" {
+    let s = sim_new([NodeConfig { max_active_writers: 100 }, NodeConfig {}])
+    let _ = sim_connect(mut s, 0, 1)
+    let t = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    for key in 1..=2u64 {
+        let g = s.nodes[0].begin_group(t, key, sim_time(s))?
+        let _ = s.nodes[0].publish_frame(g, "live")?
+        sim_run(mut s)?
+    }
+    assert sim_frames(s, 1, 0) == ["1:live", "2:live"]
+}
+
+test "publisher default writer cap serves three tracks with open groups" {
+    let s = sim_new([NodeConfig {}, NodeConfig { origin_limits: OriginLimits { max_group_bytes: 1_000_000 } }])
+    let _ = sim_connect(mut s, 0, 1)
+    for name in ["a", "b", "c"] {
+        let t = sim_publish(mut s, 0, name)?
+        let _ = sim_subscribe(mut s, 1, 0, name, VIDEO)?
+        sim_run(mut s)?
+        let g = s.nodes[0].begin_group(t, 1, sim_time(s))?
+        let _ = s.nodes[0].publish_frame(g, "live")?
+        sim_run(mut s)?
+    }
+    sim_wait(mut s, 60_000)?
+    assert sim_frames(s, 1, 2) == ["1:live"]
+}
+
+priv fn sim_after_aborts(release: bool) -> bool fails { PathError, NodeError, OriginError, NotFound } {
+    let limits = OriginLimits { max_track_bytes: 100, max_group_bytes: 100 }
+    let s = sim_new([NodeConfig {}, NodeConfig { origin_limits: limits }])
+    let _ = sim_connect(mut s, 0, 1)
+    let track = sim_publish(mut s, 0, "a")?
+    let sub = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    for key in 1..=2u64 {
+        let g = s.nodes[0].begin_group(track, key, sim_time(s))?
+        let _ = s.nodes[0].publish_frame(g, "0123456789")?
+        sim_run(mut s)?
+        s.nodes[0].abort_group(g)?
+        sim_run(mut s)?
+    }
+    if release {
+        for id in s.nodes[1].origin().groups_in_range(s.nodes[1].sessions[0].recvs[0].track, .None, .None) { s.nodes[1].release_group(id) }
+    }
+    let _ = sim_group(mut s, 0, track, 3, ["0123456789"])?
+    sim_run(mut s)?
+    sim_wait(mut s, 60_000)?
+    sim_frames(s, 1, sub).contains("3:0123456789")
+}
+
+test "explicit release after resets allows another group" { assert sim_after_aborts(true)? }
+test "aborted groups do not block the next frame" { assert sim_after_aborts(false)? }
+
+test "a higher priority subscription can take the last writer from a lower priority one" {
+    let s = sim_new([NodeConfig { max_active_writers: 1 }, NodeConfig {}])
+    let _ = sim_connect(mut s, 0, 1)
+    let low = sim_publish(mut s, 0, "low")?
+    let high = sim_publish(mut s, 0, "high")?
+    let _ = sim_subscribe(mut s, 1, 0, "low", VIDEO)?
+    let sub = sim_subscribe(mut s, 1, 0, "high", VIDEO)?
+    sim_run(mut s)?
+    let _ = s.nodes[0].begin_group(low, 1, sim_time(s))?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 0, high, 1, ["live"])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0).is_empty()
+    s.nodes[1].update_subscription(0, sub, SubscribeUpdate { priority: 1, ..VIDEO })?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, sub) == ["1:live"]
+}
+
+test "last unsubscribe frees a partial group for an already waiting frame" {
+    let s = sim_new([NodeConfig { origin_limits: OriginLimits { max_total_bytes: 34 } }])
+    let conn = sim_connect(mut s, 0, 9)
+    let first = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    let _ = s.nodes[0].subscribe(conn, Path.parse("a")?, "audio", 0, 0, .None, .None)?
+    let other = sim_subscribe(mut s, 0, conn, "b", VIDEO)?
+    sim_run(mut s)?
+    let part = wire_group(first, 1, ["0123456789"])?
+    part.truncate(part.len() - 9)
+    let _ = sim_say(mut s, 9, conn, .Uni, part, false)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(other, 2, ["abcdefghij"])?, true)?
+    sim_run(mut s)?
+    assert sim_frames(s, 0, other).is_empty()
+    s.nodes[0].unsubscribe(conn, first)
+    sim_run(mut s)?
+    assert sim_frames(s, 0, other) == ["2:abcdefghij"]
+}
+
+test "consuming frames frees space across interleaved streams without losing a partial tail" {
+    let limits = OriginLimits { max_track_bytes: 92, max_group_bytes: 102 }
+    let s = sim_new([NodeConfig { origin_limits: limits }])
+    let conn = sim_connect(mut s, 0, 9)
+    let sub = sim_subscribe(mut s, 0, conn, "a", VIDEO)?
+    sim_run(mut s)?
+    let part = wire_group(sub, 1, ["0123456789", "abcdefghij"])?
+    part.truncate(part.len() - 5)
+    let _ = sim_say(mut s, 9, conn, .Uni, part, false)?
+    sim_run(mut s)?
+    let id = s.nodes[0].sessions[0].rxs[0].group ?? fail NotFound {}
+    let _ = sim_say(mut s, 9, conn, .Uni, wire_group(sub, 2, ["0123456789"])?, true)?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().charged == 68
+    s.nodes[0].release_through(id, 1)
+    assert s.nodes[0].origin().charged == 68
+    s.nodes[0].release_through(id, 0)
+    s.nodes[0].release_through(id, 0)
+    assert s.nodes[0].origin().charged == 58
+    assert s.nodes[0].origin().frame_slice(id, 0, 0, 10).is_none()
+    let tail = s.nodes[0].origin().frame_slice(id, 1, 0, 10) ?? fail NotFound {}
+    assert std.text.from_utf8_slice(tail)? == "abcde"
+    sim_run(mut s)?
+    assert s.nodes[0].origin().charged == 92
+    assert sim_count(s, 0, { e => e is .GroupEnded { .. } }) == 1
+}

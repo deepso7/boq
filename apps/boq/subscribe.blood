@@ -132,12 +132,17 @@ priv fn print_track(mut c: boq.io.Client, o: Output, sub: u64, clock: bool, coun
                         note("a frame was dropped before it could be printed")
                         continue
                     }
-                    let .Some(line) = printer.line(group_id, frame_idx, data) else { continue }
+                    let line = printer.line(group_id, frame_idx, data)
+                    c.release_through(group_id, frame_idx)
+                    let .Some(line) = line else { continue }
                     if !o.print(move line, signals)? { return }
                     printed += 1
                     if count == .Some(printed) { return }
                 }
-                .GroupEnded { group_id, .. } => printer.forget(group_id)
+                .GroupEnded { group_id, .. } => {
+                    printer.forget(group_id)
+                    c.release_group(group_id)
+                }
                 .GroupStarted { .. } => printer.prefixes.retain { x => c.origin().group(x.group).is_some() }
                 .SubscribeDrop { start, end, code, .. } => note("groups $start to $end were dropped (code $code)")
                 .TrackEnded { sub_id, .. } if sub_id == sub => {

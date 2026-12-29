@@ -97,7 +97,7 @@ test "origin tracks demand before data and preserves terminal FIN" {
 }
 
 test "origin sparse delayed groups preserve latest and inclusive range order" {
-    let o = Origin.new(OriginLimits {}, [0; 32])
+    let o = Origin.new(OriginLimits { max_groups_per_track: 4 }, [0; 32])
     let t = origin_track(mut o)?
     let a = o.begin_group(t, 1700000000000, origin_time(0))?
     let b = o.begin_group(t, 1700000001000, origin_time(1))?
@@ -335,4 +335,30 @@ test "empty frames consume group and global budgets without increasing payload" 
     let second = o.begin_group(other, 1, origin_time(0))?
     assert (try o.begin_frame(second, 0)) == .Err(.BudgetExceeded)
     assert o.total_bytes() == 0 && o.charged == 48
+}
+
+test "origin count cap prefers unpinned history and preserves key order" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 2 }, [0; 32])
+    let t = origin_track(mut o)?
+    let pinned = filled_group(mut o, t, 1)?
+    o.pin_group(pinned)?
+    let history = filled_group(mut o, t, 2)?
+    let latest = filled_group(mut o, t, 3)?
+    assert o.take_evicted() == [history]
+    assert o.groups_in_range(t, .None, .None) == [pinned, latest]
+}
+
+test "origin inbox prefers finished data and preflights track reservations" {
+    let o = Origin.new(OriginLimits { max_track_bytes: 52 }, [0; 32])
+    let t = origin_track(mut o)?
+    let active = o.begin_group(t, 1, origin_time(1))?
+    let _ = o.begin_frame(active, 2)?
+    let history = filled_group(mut o, t, 2)?
+    let next = o.begin_group(t, 3, origin_time(3))?
+    assert (try o.begin_frame(next, 29)) == .Err(.BudgetExceeded)
+    assert o.take_evicted().is_empty()
+    let _ = o.begin_frame(next, 2)?
+    assert o.take_evicted() == [history]
+    o.append_frame_bytes(active, [1, 2])?
+    o.finish_group(active)?
 }

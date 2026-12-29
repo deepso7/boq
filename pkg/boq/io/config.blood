@@ -1,13 +1,15 @@
 /// How to connect and to serve, and the certificates for it.
 namespace boq.io
 
+priv const DEFAULT_UNI_STREAMS: u64 = 100
+
 /// What the peer may send and open, unless the configuration says otherwise. The windows don't grow, and there are
 /// no messages.
 pub const DEFAULT_LIMITS: bquic.Limits = bquic.Limits {
     stream_window: 1_048_576
     connection_window: 4_194_304
     bidi_streams: 100
-    uni_streams: 100
+    uni_streams: DEFAULT_UNI_STREAMS
     send_buffer: 65_536
     max_window: 0
     message_buffer: 0

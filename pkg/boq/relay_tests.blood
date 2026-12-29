@@ -101,7 +101,8 @@ test "relay subscriber can join before the publisher has any group" {
 
 test "relay resets old groups for a slow subscriber alone" {
     let (s, track) = sim_relay(RELAY, 2)?
-    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    let _ = sim_join(mut s, 2, SubscribeUpdate { max_age_ms: 2, ..VIDEO })?
+    let _ = sim_join(mut s, 3, VIDEO)?
     // Node 2 reads no groups, and its streams hold little.
     s.link.conns[1].paused = true
     s.link.conns[1].window = 20
@@ -109,6 +110,7 @@ test "relay resets old groups for a slow subscriber alone" {
     for key in 1..=4 {
         let _ = sim_group(mut s, 1, track, key, [big.clone()])?
         sim_run(mut s)?
+        sim_wait(mut s, 1)?
     }
     assert sim_frames(s, 3, 0) == ["1:$big", "2:$big", "3:$big", "4:$big"]
     assert sim_resets(s, 0, 2).is_empty()
@@ -121,10 +123,10 @@ test "relay resets old groups for a slow subscriber alone" {
     assert got == ["3:$big", "4:$big"]
 }
 
-test "relay frees a stream for a newer group when the subscriber allows no more" {
+test "relay waits for stream credit without displacing writers" {
     let (s, track) = sim_relay(RELAY, 2)?
     for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
-    s.link.conns[1].max_uni = 2
+    s.link.conns[1].max_uni = 1
     s.link.conns[1].paused = true
     s.link.conns[1].window = 8
     for key in 1..=4 {
@@ -136,8 +138,8 @@ test "relay frees a stream for a newer group when the subscriber allows no more"
     sim_run(mut s)?
     let got = sim_frames(s, 2, 0)
     got.sort()
-    assert got == ["3:longer than the window", "4:longer than the window"]
-    assert sim_resets(s, 0, 1) == [0x34, 0x34]
+    assert got == ["1:longer than the window", "2:longer than the window", "3:longer than the window", "4:longer than the window"]
+    assert sim_resets(s, 0, 1).is_empty()
 }
 
 test "relay drops groups that its origin evicts" {
@@ -346,7 +348,7 @@ test "relay chain carries a broadcast and stops loops" {
 
 test "relay delivers whole frames under random loss of capacity" (seed: u64) {
     let state = (seed + 1) * 0x9e37_79b9
-    let (s, track) = sim_relay(RELAY, 3)?
+    let (s, track) = sim_relay(NodeConfig { origin_limits: OriginLimits { max_groups_per_track: 4 }, ..RELAY }, 3)?
     for node in 2..5 { let _ = sim_join(mut s, node, VIDEO)? }
     for key in 1..=40 {
         for conn in 0..4 {
@@ -443,4 +445,131 @@ test "relay forwards the key of a rejected group even before upstream OK" {
     sim_run(mut s)?
     assert s.logs[1].contains(.SubscribeDrop { conn: down, sub_id: sub, start: 7, end: 7, code: 0x34 })
     assert sim_frames(s, 1, sub) == ["8:new"]
+}
+
+test "relay queues a burst behind two blocked writers without loss" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 2, ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 0..100u64 { let _ = sim_group(mut s, 1, track, key, ["burst payload"])? }
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[1].serves[0].writers.len() == 2
+    assert s.nodes[0].sessions[1].serves[0].queue.len() == 98
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 2, 0).len() == 100
+    assert sim_count(s, 2, { e => e is .GroupEnded { .. } }) == 100
+    assert s.link.resets.is_empty()
+}
+
+test "relay evicts unpinned history before resetting a writer at the track byte limit" {
+    // Each frame costs 16 payload bytes plus 24 metadata bytes.
+    let limits = OriginLimits { max_track_bytes: 80 }
+    let (s, track) = sim_relay(NodeConfig { origin_limits: limits, max_active_writers: 1, ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=3 {
+        let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])?
+        sim_run(mut s)?
+    }
+    let t = relay_track(s)?
+    assert s.nodes[0].origin().groups_in_range(t, .Some(2), .Some(2)).is_empty()
+    assert sim_resets(s, 0, 1).is_empty()
+    // The latest group now needs all 80 bytes, leaving only the pinned victim.
+    let _ = sim_group(mut s, 1, track, 4, ["0123456789abcdef", "0123456789abcdef"])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1) == [0x34]
+    assert s.nodes[0].origin().total_bytes() == 32
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 2, 0) == ["4:0123456789abcdef", "4:0123456789abcdef"]
+}
+
+test "relay eviction resets undelivered finished streams" {
+    let limits = OriginLimits { max_groups_per_track: 1 }
+    let (s, track) = sim_relay(NodeConfig { origin_limits: limits, ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    for key in 1..=3 {
+        let _ = sim_group(mut s, 1, track, key, ["x"])?
+        sim_run(mut s)?
+    }
+    assert sim_resets(s, 0, 1) == [0x34, 0x34]
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 2, 0) == ["3:x"]
+}
+
+priv fn held_bytes(s: Sim, conn: u64) -> u64 {
+    let n: u64 = 0
+    for x in s.link.conns[conn].streams { for h in x.halves { n += h.data.len() } }
+    n
+}
+
+test "relay makes room for another track when the peer limits streams" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 100, ..RELAY }, 1)?
+    let other = sim_publish(mut s, 1, "live/b")?
+    sim_run(mut s)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    let b = sim_subscribe(mut s, 2, 1, "live/b", VIDEO)?
+    sim_run(mut s)?
+    // The subscriber allows fewer streams than the relay has writers.
+    s.link.conns[1].max_uni = 50
+    s.nodes[1].config.max_active_writers = 100
+    for key in 1..=60u64 {
+        let g = s.nodes[1].begin_group(track, key, sim_time(s))?
+        let _ = s.nodes[1].publish_frame(g, "part")?
+        sim_run(mut s)?
+    }
+    let _ = sim_group(mut s, 1, other, 1, ["hello"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 2, b).len() == 1
+}
+
+test "relay expires finished streams before dropping reset handles" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 100, ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, SubscribeUpdate { max_age_ms: 10, ..VIDEO })?
+    s.link.conns[1].paused = true
+    s.link.conns[1].max_uni = 65_536
+    let big = "0123456789abcdef".repeat(2048)
+    for key in 1..=600u64 {
+        let _ = sim_group(mut s, 1, track, key, [big.clone()])?
+        sim_wait(mut s, 1)?
+        if key == 600 { assert held_bytes(s, 1) <= 1_048_576 }
+    }
+    sim_wait(mut s, 1000)?
+    assert held_bytes(s, 1) <= 1_048_576
+}
+
+
+test "relay bounds stalled transport even without an age limit" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 100, ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].max_uni = 65_536
+    let big = "0123456789abcdef".repeat(2048)
+    for key in 1..=600u64 {
+        let _ = sim_group(mut s, 1, track, key, [big.clone()])?
+        sim_run(mut s)?
+    }
+    assert held_bytes(s, 1) <= 4_194_304
+    assert s.nodes[0].origin().total_bytes() <= 4_194_304
+    let retained = s.nodes[0].config.max_finished_bytes / big.len()
+    assert sim_resets(s, 0, 1).len() >= 600 - retained
+}
+
+test "burst delayed by one round trip loses nothing without an age limit" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 100, ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    let big = "0123456789abcdef".repeat(4000)
+    for key in 1..=40u64 {
+        let _ = sim_group(mut s, 1, track, key, [big.clone()])?
+        sim_run(mut s)?
+    }
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1).len() == 0
 }

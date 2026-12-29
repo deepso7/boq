@@ -32,7 +32,8 @@ pub struct OriginLimits {
     pub max_frame_bytes: u64 = 16777216
     pub max_group_bytes: u64 = 33554432
     pub max_frames_per_group: u64 = 4096
-    pub max_groups_per_track: u64 = 4
+    pub max_groups_per_track: u64 = 1024
+    pub max_track_bytes: u64 = 33554432
     pub max_total_bytes: u64 = 67108864
     pub max_broadcasts: u64 = 1024
     pub max_tracks_per_broadcast: u64 = 64
@@ -107,6 +108,7 @@ pub struct Track {
     pub latest_key: Option<u64> = .None
     pub ended: bool = false
     priv app_owned: bool = false
+    priv charged: u64 = 0
     priv groups: Vec<GroupEntry>
 }
 
@@ -127,6 +129,8 @@ pub struct Group {
     pub readers: u64 = 0
     pub frames: Vec<FrameSpan>
     pub bytes: std.bytes.Bytes
+    priv released_frames: u64 = 0
+    priv released_bytes: u64 = 0
     priv charged: u64 = 0
 }
 
@@ -179,7 +183,7 @@ pub fn Origin.group(o: Origin, id: GroupId) -> Option<view Group> {
 
 pub fn Origin.frame_slice(o: Origin, id: GroupId, frame_idx: u64, offset: u64, max_len: u64) -> Option<[u8]> {
     let .Some(g) = o.group(id) else { return .None }
-    if frame_idx >= g.frames.len() { return .None }
+    if frame_idx < g.released_frames || frame_idx >= g.frames.len() { return .None }
     let span = g.frames[frame_idx]
     if offset > span.received { return .None }
     let start = span.start + offset
@@ -311,6 +315,7 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
         o.tracks.data[t].latest_key = if count == 0 { .None } else { .Some(o.tracks.data[t].groups[count - 1].key) }
     }
     o.received -= o.groups.data[i].bytes.len()
+    o.tracks.data[t].charged -= o.groups.data[i].charged
     o.charged -= o.groups.data[i].charged
     o.groups.erase(i)?
     o.evicted.push(id)
@@ -358,7 +363,22 @@ pub fn Origin.begin_group(mut o: Origin, track: TrackId, key: u64, now: std.time
     if n >= o.limits.max_groups_per_track {
         // Never displace newer history with an already expired arrival.
         if pos == 0 { fail .TooOld }
+        // Only older keys may yield their slot to this arrival.
         let victim = o.tracks.data[t].groups[0].id
+        let found_unpinned = false
+        for entry in o.tracks.data[t].groups {
+            if entry.key >= key { break }
+            if o.group(entry.id) is .Some(g) && g.readers == 0 {
+                if g.state != .Receiving {
+                    victim = entry.id
+                    break
+                }
+                if !found_unpinned {
+                    found_unpinned = true
+                    victim = entry.id
+                }
+            }
+        }
         o.evict(victim)?
         pos -= 1
     }
@@ -375,7 +395,9 @@ pub fn Origin.begin_group(mut o: Origin, track: TrackId, key: u64, now: std.time
 @derive(Copy)
 priv struct Victim {
     priv id: GroupId
+    priv local: bool
     priv pinned: bool
+    priv receiving: bool
     priv created: std.time.Instant
     priv key: u64
     priv charged: u64
@@ -384,36 +406,54 @@ priv struct Victim {
 // Preflight the whole reservation before dropping any history. Always protect
 // each usable latest group and the receiving group, prefer unpinned history, then age.
 priv fn Origin.make_room(mut o: Origin, keep: GroupId, size: u64) fails { OriginError } {
-    let free = o.limits.max_total_bytes - o.charged
-    if size <= free { return }
-    if size > o.limits.max_total_bytes { fail .BudgetExceeded }
+    let .Some(current) = o.group(keep) else { fail .Stale }
+    let target = current.track
+    let t = o.tracks.resolve(target.slot, target.gen)?
+    let local = size.saturating_sub(o.limits.max_track_bytes - o.tracks.data[t].charged)
+    let global = size.saturating_sub(o.limits.max_total_bytes - o.charged)
+    if local == 0 && global == 0 { return }
     let candidates: Vec<Victim> = []
-    let available = free
-    for track in o.tracks.data {
-        for entry in track.groups {
+    let available: u64 = 0
+    let on_track: u64 = 0
+    for i in 0..o.tracks.data.len() {
+        if global <= local && i != t { continue }
+        for entry in o.tracks.data[i].groups {
             if entry.id == keep { continue }
             let .Some(g) = o.group(entry.id) else { fail .Stale }
-            if g.state != .Aborted && track.latest_key == .Some(entry.key) { continue }
+            if g.state != .Aborted && o.tracks.data[i].latest_key == .Some(entry.key) { continue }
             if g.charged == 0 { continue }
             available += g.charged
+            if i == t { on_track += g.charged }
             candidates.push(Victim {
-                id: entry.id, pinned: g.readers != 0, created: g.created, key: entry.key, charged: g.charged,
+                id: entry.id, local: i == t, pinned: g.readers != 0, receiving: g.state == .Receiving,
+                created: g.created, key: entry.key, charged: g.charged,
             })
         }
     }
-    if available < size { fail .BudgetExceeded }
+    if available < global || on_track < local { fail .BudgetExceeded }
     candidates.sort_by { a, b =>
         if a.pinned != b.pinned {
             if a.pinned { .Greater } else { .Less }
+        } else if !a.pinned && a.receiving != b.receiving {
+            // A client has no outbound readers. Recycle finished inbox data first.
+            if a.receiving { .Greater } else { .Less }
         } else if a.created != b.created {
             if a.created < b.created { .Less } else { .Greater }
         } else if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
     }
-    let remaining = size - free
+    // Mandatory track reclamation counts toward both budgets.
+    let freed: u64 = 0
     for v in candidates {
+        if freed >= local { break }
+        if !v.local { continue }
         o.evict(v.id)?
-        if remaining <= v.charged { break }
-        remaining -= v.charged
+        freed += v.charged
+    }
+    for v in candidates {
+        if freed >= global { break }
+        if o.group(v.id).is_none() { continue }
+        o.evict(v.id)?
+        freed += v.charged
     }
 }
 
@@ -431,7 +471,7 @@ pub fn Origin.begin_frame(mut o: Origin, id: GroupId, declared_size: u64) -> u64
     if index >= o.limits.max_frames_per_group { fail .TooManyFrames }
     if declared_size > o.limits.max_frame_bytes { fail .FrameTooLarge }
     let start = g.bytes.len()
-    let free = o.limits.max_group_bytes - g.charged
+    let free = o.limits.max_group_bytes - g.charged - g.released_bytes
     if free < FRAME_COST || declared_size > free - FRAME_COST { fail .GroupTooLarge }
     let cost = declared_size + FRAME_COST
     o.make_room(id, cost)?
@@ -439,6 +479,9 @@ pub fn Origin.begin_frame(mut o: Origin, id: GroupId, declared_size: u64) -> u64
     let i = o.groups.resolve(id.slot, id.gen)?
     o.groups.data[i].frames.push(FrameSpan { start, declared_size, received: 0 })
     o.groups.data[i].charged += cost
+    let track = o.groups.data[i].track
+    let t = o.tracks.resolve(track.slot, track.gen)?
+    o.tracks.data[t].charged += cost
     o.charged += cost
     index
 }
@@ -474,6 +517,9 @@ priv fn origin_release_frame(mut o: Origin, id: GroupId) {
     let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return }
     if o.groups.data[i].state != .Receiving || !o.groups.data[i].pending() { return }
     let received = o.groups.data[i].bytes.len() + FRAME_COST * o.groups.data[i].frames.len()
+    let track = o.groups.data[i].track
+    let .Ok(t) = try o.tracks.resolve(track.slot, track.gen) else { return }
+    o.tracks.data[t].charged -= o.groups.data[i].charged - received
     o.charged -= o.groups.data[i].charged - received
     o.groups.data[i].charged = received
 }
@@ -488,6 +534,9 @@ priv fn origin_resume_frame(mut o: Origin, id: GroupId) fails { OriginError } {
     o.make_room(id, missing)?
     let i = o.groups.resolve(id.slot, id.gen)?
     o.groups.data[i].charged += missing
+    let track = o.groups.data[i].track
+    let t = o.tracks.resolve(track.slot, track.gen)?
+    o.tracks.data[t].charged += missing
     o.charged += missing
 }
 
@@ -501,4 +550,46 @@ pub fn Origin.unpin_group(mut o: Origin, id: GroupId) fails { OriginError } {
     let i = o.groups.resolve(id.slot, id.gen)?
     if o.groups.data[i].readers == 0 { fail .InvalidCount }
     o.groups.data[i].readers -= 1
+}
+
+priv fn origin_release_group(mut o: Origin, id: GroupId) {
+    let .Some(g) = o.group(id) else { return }
+    if g.state == .Receiving || g.readers != 0 { return }
+    let removed = try o.evict(id)
+    assert removed.is_ok()
+}
+
+/// Only wait for space that another group can actually release. An impossible
+/// reservation still goes through begin_frame for its normal protocol error.
+priv fn origin_wait_frame(o: Origin, id: GroupId, size: u64) -> bool {
+    let .Some(g) = o.group(id) else { return false }
+    let .Some(t) = o.track(g.track) else { return false }
+    if size > o.limits.max_frame_bytes || g.frames.len() >= o.limits.max_frames_per_group { return false }
+    let cost = size.saturating_add(FRAME_COST)
+    let cap = std.num.min(o.limits.max_group_bytes, std.num.min(o.limits.max_track_bytes, o.limits.max_total_bytes))
+    if cost > (o.limits.max_group_bytes - g.released_bytes).saturating_sub(g.charged) { return false }
+    if cost > cap.saturating_sub(g.charged) { return false }
+    cost > o.limits.max_track_bytes - t.charged || cost > o.limits.max_total_bytes - o.charged
+}
+
+/// Compact the inbox payload without renumbering frames or resetting the
+/// cumulative group size limit. The suffix may include a partially read frame.
+priv fn origin_release_through(mut o: Origin, id: GroupId, index: u64) {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return }
+    let g = o.groups.data[i]
+    if g.readers != 0 || index < g.released_frames || index >= g.frames.len() { return }
+    let f = g.frames[index]
+    if f.received != f.declared_size { return }
+    let .Ok(t) = try o.tracks.resolve(g.track.slot, g.track.gen) else { return }
+    let freed = f.start + f.received
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(g.bytes.view_of()[freed..g.bytes.len()])
+    o.groups.data[i].bytes = move tail
+    for j in index + 1..o.groups.data[i].frames.len() { o.groups.data[i].frames[j].start -= freed }
+    o.groups.data[i].released_frames = index + 1
+    o.groups.data[i].released_bytes += freed
+    o.groups.data[i].charged -= freed
+    o.tracks.data[t].charged -= freed
+    o.charged -= freed
+    o.received -= freed
 }

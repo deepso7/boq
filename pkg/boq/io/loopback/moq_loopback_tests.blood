@@ -3,7 +3,7 @@
 namespace boq.io.loopback
 
 @derive(Copy, Eq)
-priv enum Scenario { Sparse, Fanout, Credit, Slow, Disconnect, Cancel }
+priv enum Scenario { Sparse, Burst, Fanout, Credit, Slow, Backlog, Disconnect, Cancel }
 
 priv struct Network {
     priv at: std.sys.SocketAddr
@@ -169,6 +169,59 @@ priv fn exercise(n: Network, scenario: Scenario)
     let track = source.ensure_track(broadcast, "seconds")?
     watch(n, mut source, mut sink)?
     let sub = ready(n, mut source, mut sink, 60_000)?
+    if scenario == .Backlog {
+        // Give the stalled peer ample stream credit but never poll it after OK.
+        // Pace the publisher by the healthy subscriber to isolate the backlog.
+        let slow = peer(n, true)?
+        defer slow.close()
+        let _ = ready(n, mut source, mut slow, 9_007_199_254_740_991)?
+        let data = std.bytes.Bytes.new()
+        data.resize(32_768, 42)
+        for key in 0..160u64 {
+            let id = source.begin_group(track, key)?
+            let _ = source.publish_frame(id, data.view_of())?
+            source.finish_group(id)?
+            let complete = false
+            while !complete {
+                for e in events(n, mut source, mut sink)? {
+                    if e is .GroupEnded { group_id, .. } {
+                        let frame = sink.origin().frame_slice(group_id, 0, 0, 32_768) ?? fail Failed { why: "lost frame" }
+                        assert frame.eq(data.view_of())
+                        sink.release_group(group_id)
+                        complete = true
+                    }
+                }
+            }
+        }
+        return
+    }
+    if scenario == .Burst {
+        for key in 0..100u64 { publish(mut source, track, key, false)? }
+        let ended: Vec<u64> = []
+        let frames: u64 = 0
+        while ended.len() < 100 {
+            for e in events(n, mut source, mut sink)? {
+                match e {
+                    .GroupStarted { sub_id, .. } => { assert sub_id == sub }
+                    .FrameReceived { group_id, frame_idx, size, .. } => {
+                        let g = sink.origin().group(group_id) ?? fail Failed { why: "missing group" }
+                        let expected: Vec<u8> = if frame_idx == 0 { payload(g.key, false) } else { [0, 255, 1] }
+                        let bytes = sink.origin().frame_slice(group_id, frame_idx, 0, size) ?? fail Failed { why: "missing frame" }
+                        assert frame_idx < 2 && bytes.eq(expected)
+                        frames += 1
+                    }
+                    .GroupEnded { group_id, .. } => {
+                        let g = sink.origin().group(group_id) ?? fail Failed { why: "missing group" }
+                        assert g.key < 100 && !ended.contains(g.key) && g.frames.len() == 2
+                        ended.push(g.key)
+                    }
+                    _ => fail Failed { why: "unexpected burst event" }
+                }
+            }
+        }
+        assert frames == 200
+        return
+    }
     if scenario == .Fanout { return fanout(n, mut source, track, mut sink, sub)? }
     if scenario == .Slow { return stalled(n, mut source, track, mut sink, sub)? }
     let count: u64 = if scenario == .Credit { 256 } else if scenario == .Sparse { 3 } else { 1 }
@@ -224,8 +277,12 @@ priv fn check_network(scenario: Scenario)
     let pem = new_pem()?
     let limits = boq.io.DEFAULT_LIMITS
     if scenario == .Credit { limits.uni_streams = 4 }
+    if scenario == .Backlog { limits.uni_streams = 256 }
     let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_limits(limits)
-    let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, boq.io.RelayOptions { hop_id: 77 })?
+    let options = boq.io.RelayOptions { hop_id: 77 }
+    // Exercise a 1.5 MiB transport backlog with a 2 MiB history ceiling.
+    if scenario == .Backlog { options.node.max_finished_bytes = 1_572_864 }
+    let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, options)?
     defer relay.close()
     let n = Network { at: relay.local_address(), pem, limits, until: std.sys.Clock.now() + 20_000_000_000, path: boq.Path.parse("demo/clock")? }
     let waker = relay.waker()?
@@ -251,6 +308,7 @@ priv fn check_network(scenario: Scenario)
                 break
             }
             if relay.origin_bytes() > 0 { stored = true }
+            if scenario == .Backlog { assert relay.origin_bytes() <= 2_097_152 }
             let _ = relay.take_events()
         }
         clients.join()?
@@ -261,6 +319,10 @@ priv fn check_network(scenario: Scenario)
         }
     }
     relay.shutdown(std.time.seconds(2))?
+}
+
+test "MoQ: unpaced burst of 100 groups through the relay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Burst)? }
 }
 
 test "MoQ: sparse groups, exact frames and track end" {
@@ -335,4 +397,9 @@ test "MoQ: keepalive sustains a quiet watch until the relay wakes and closes" {
             assert run == .Ok(()) && shutdown == .Ok(())
         }
     }
+}
+
+
+test "MoQ: stalled subscriber with spare stream credit keeps bounded relay history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bquic.io.Native } { check_network(.Backlog)? }
 }
