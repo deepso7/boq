@@ -541,7 +541,9 @@ priv fn sess_expire_finished(mut s: Session, now: u64) {
     while i < s.finished.len() {
         // Evictions can happen outside pump, where there is no clock.
         if s.finished[i].evicted {
-            let grace = now.saturating_add(20_000_000)
+            // The transport already owns these bytes. Give them the same bounded
+            // drain as a retired subscription, still subject to age and byte limits.
+            let grace = now.saturating_add(DRAIN_GRACE_NS)
             s.finished[i].retired = .Some(std.num.min(grace, s.finished[i].retired ?? std.u64.MAX))
         }
         let at = sess_finished_expiry(s.finished[i])

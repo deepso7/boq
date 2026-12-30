@@ -487,6 +487,25 @@ test "relay evicts unpinned history before resetting a writer at the track byte 
     assert sim_frames(s, 2, 0) == ["4:0123456789abcdef", "4:0123456789abcdef"]
 }
 
+test "a brief ACK delay survives byte eviction after the relay has written the group" {
+    let limits = OriginLimits { max_track_bytes: 80 }
+    let (s, track) = sim_relay07(NodeConfig { origin_limits: limits, ..RELAY }, .Lite07, [.Lite07])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    for key in 1..=3 {
+        let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])?
+        sim_run(mut s)?
+    }
+    assert s.nodes[0].origin().total_bytes() == 32
+    sim_wait(mut s, 100)?
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1).is_empty()
+    let got = sim_frames(s, 2, 0)
+    got.sort()
+    assert got == ["1:0123456789abcdef", "2:0123456789abcdef", "3:0123456789abcdef"]
+}
+
 test "relay eviction resets undelivered finished streams" {
     let limits = OriginLimits { max_groups_per_track: 1 }
     let (s, track) = sim_relay(NodeConfig { origin_limits: limits, ..RELAY }, 1)?
@@ -496,7 +515,7 @@ test "relay eviction resets undelivered finished streams" {
         let _ = sim_group(mut s, 1, track, key, ["x"])?
         sim_run(mut s)?
     }
-    sim_wait(mut s, 19)?
+    sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000 - 1)?
     assert sim_resets(s, 0, 1).is_empty()
     sim_wait(mut s, 1)?
     assert sim_resets(s, 0, 1) == [0x34, 0x34]
