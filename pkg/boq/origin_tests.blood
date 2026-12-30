@@ -990,3 +990,27 @@ test "tiny groups cannot each inherit a large evicted buffer" {
     assert large == 1
     assert_accounting(o)
 }
+
+test "streaming frames reuse reserved storage beside a large borrower and trim on cancellation" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 2 }, [0; 32])
+    let t = origin_track(mut o)?
+    let payload: [u8; 4096] = [9; 4096]
+    for k in 0..2u64 {
+        let g = o.begin_group(t, k, origin_time(k))?
+        let _ = origin_publish_frame(mut o, g, payload, .None)?
+        o.finish_group(g)?
+    }
+    let small = o.begin_group(t, 2, origin_time(2))?
+    let _ = o.begin_frame(small, 1)?
+    assert o.borrower == .Some(small)
+    let next = o.begin_group(t, 3, origin_time(3))?
+    let _ = o.begin_frame(next, payload.len())?
+    assert o.group(next) is .Some(g) && g.bytes.cap() >= payload.len()
+    o.append_frame_bytes(next, [1, 2, 3])?
+    origin_release_frame(mut o, next)
+    assert o.group(next) is .Some(g) && g.bytes.cap() < payload.len() && g.bytes.view_of() == [1, 2, 3]
+    origin_resume_frame(mut o, next)?
+    o.append_frame_bytes(next, payload[3..payload.len()])?
+    o.finish_group(next)?
+    assert_accounting(o)
+}

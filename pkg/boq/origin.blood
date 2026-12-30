@@ -569,7 +569,7 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
     o.tracks.data[t].charged -= o.groups.data[i].charged
     o.charged -= o.groups.data[i].charged
     let old = o.groups.erase(i)?
-    if old.bytes.cap() <= MAX_SPARE_BYTES && old.frames.cap() <= MAX_SPARE_FRAMES {
+    if old.frames.cap() > 0 && old.bytes.cap() <= MAX_SPARE_BYTES && old.frames.cap() <= MAX_SPARE_FRAMES {
         old.bytes.clear()
         old.frames.clear()
         o.spare_bytes = move old.bytes
@@ -821,7 +821,7 @@ priv fn Origin.add_frame(
     let cost = declared_size + FRAME_COST
     let i = o.ensure_room(id, i, t, cost)?
     if o.groups.data[i].frames.is_empty() && o.spare_frames.cap() > 0 {
-        o.reuse(id, i, payload.len())
+        o.reuse(id, i, declared_size)
     }
     let (key, index) = o.groups.data[i].push_frame(declared_size, timestamp, payload)
     o.tracks.data[t].charge_frame(cost, key, index)
@@ -895,6 +895,13 @@ priv fn origin_release_frame(mut o: Origin, id: GroupId) {
     o.tracks.data[t].charged -= o.groups.data[i].charged - received
     o.charged -= o.groups.data[i].charged - received
     o.groups.data[i].charged = received
+    // A streamed frame may have inherited storage based on the full reservation.
+    // Once the tail is uncharged, retain only the space justified by its prefix.
+    if o.groups.data[i].bytes.cap() > o.groups.data[i].bytes.len().saturating_mul(2) {
+        let prefix = std.bytes.Bytes.new()
+        prefix.push_bytes(o.groups.data[i].bytes.view_of())
+        o.groups.data[i].bytes = move prefix
+    }
 }
 
 // Reacquire the missing tail once, even when several streams replay it.
