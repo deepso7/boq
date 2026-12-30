@@ -1202,7 +1202,7 @@ priv fn sim_waiting07() -> (Sim, GroupId) fails { PathError, OriginError, CodecE
     for text in ["a", "b"] { let _ = s.nodes[0].publish_frame(g, text)? }
     sim_run(mut s)?
     assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
-    s.nodes[0].config.media_send_cap = 1
+    s.nodes[0].config.media_send_cap = .Some(1)
     s.link.at = 0
     assert s.link.conn_send_buffered(0) >= 1
     sim_run(mut s)?
@@ -1214,7 +1214,7 @@ test "lite-07 continuation keeps its first frame while the media budget is full"
     // Frames of the gap arrive both while the budget is full and after.
     let _ = s.nodes[0].publish_frame(g, "c")?
     sim_run(mut s)?
-    s.nodes[0].config.media_send_cap = std.u64.MAX
+    s.nodes[0].config.media_send_cap = .Some(std.u64.MAX)
     let _ = s.nodes[0].publish_frame(g, "d")?
     sim_run(mut s)?
     let got = hear07_groups(mut s, 0, 9, 0)?
@@ -1242,7 +1242,7 @@ test "lite-07 continuation ends with a group that never gets to its first frame"
     sim_run(mut s)?
     // The empty continuation still owes GROUP_END, which needs media room.
     assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
-    s.nodes[0].config.media_send_cap = std.u64.MAX
+    s.nodes[0].config.media_send_cap = .Some(std.u64.MAX)
     sim_run(mut s)?
     assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
     let got = hear07_groups(mut s, 0, 9, 0)?
@@ -1257,9 +1257,9 @@ test "lite-07 range from a frame still to come keeps it while the media budget i
     let (track, _) = sim_serve07(mut s, [SubRange07 { start: position07(5, 2) }])?
     let g = s.nodes[0].begin_group(track, 5, sim_time(s))?
     sim_run(mut s)?
-    s.nodes[0].config.media_send_cap = 1
+    s.nodes[0].config.media_send_cap = .Some(1)
     sim_run(mut s)?
-    s.nodes[0].config.media_send_cap = std.u64.MAX
+    s.nodes[0].config.media_send_cap = .Some(std.u64.MAX)
     for text in ["a", "b", "c"] { let _ = s.nodes[0].publish_frame(g, text)? }
     s.nodes[0].finish_group(g)?
     sim_run(mut s)?
@@ -1394,4 +1394,46 @@ test "lite-07 received timed group preserves last_timestamp across replay and re
     sim_run(mut s)?
     assert s.nodes[0].origin().group(group_id) is .Some(g) && g.state == .Complete && g.last_timestamp == 566
     assert l7_group_end(s.nodes[0], group_id) == .Some(566)
+}
+
+@derive(Copy, Eq)
+priv enum TrailerCase { Rollover, Contention, Stall }
+
+test "lite-07 pending GROUP_END survives writer contention and cache rollover" {
+    for scenario in [TrailerCase.Rollover, .Contention, .Stall] {
+        let rollover = scenario == .Rollover
+        let s = sim_new([NodeConfig { max_active_writers: 1, origin_limits: OriginLimits { max_groups_per_track: 1 } }, NodeConfig {}])
+        let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+        let low = sim_publish(mut s, 0, "a")?
+        let high = sim_publish(mut s, 0, "b")?
+        sim_run(mut s)?
+        let a = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+        let b = sim_subscribe(mut s, 1, 0, "b", SubscribeUpdate { priority: 8, ..VIDEO })?
+        sim_run(mut s)?
+        for track in [low, high] {
+            let _ = sim_group(mut s, 0, track, 1, ["start"])?
+            sim_run(mut s)?
+        }
+        s.link.conns[0].paused = true
+        s.nodes[0].config.media_send_cap = .Some(wire07_group(a, 2, ["data"], false)?.len())
+        let _ = sim_group(mut s, 0, low, 2, ["data"])?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].serves[0].writers[0].ended
+        let _ = sim_group(mut s, 0, if rollover { low } else { high }, 3, ["next"])?
+        if scenario == .Stall {
+            sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+            assert sim_resets(s, 0, 0).is_empty()
+            sim_wait(mut s, 1)?
+            assert sim_resets(s, 0, 0) == [0x34]
+            s.link.conns[0].paused = false
+            sim_run(mut s)?
+            assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == b }) == 2
+            continue
+        }
+        s.link.conns[0].paused = false
+        sim_run(mut s)?
+        assert sim_resets(s, 0, 0).is_empty()
+        assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == a }) == (if rollover { 3 } else { 2 })
+        assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == b }) == (if rollover { 1 } else { 2 })
+    }
 }

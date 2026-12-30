@@ -673,7 +673,7 @@ test "lite-07 relay waits for media room for GROUP_END at the exact payload boun
     let _ = sim_group(mut s, 1, track, 1, ["start"])?
     sim_run(mut s)?
     let cap = wire07_group(0, 2, ["a"], true)?.len() + wire07_group(0, 3, ["b"], false)?.len()
-    s.nodes[0].config.media_send_cap = cap
+    s.nodes[0].config.media_send_cap = .Some(cap)
     s.nodes[0].config.max_finished_bytes = cap
     s.link.conns[1].paused = true
     let _ = sim_group(mut s, 1, track, 2, ["a"])?

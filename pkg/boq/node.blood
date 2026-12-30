@@ -23,8 +23,8 @@ pub struct NodeConfig {
     /// Groups in flight per connection. Additional groups wait for a writer.
     pub max_active_writers: u64 = 16
     /// Stop admitting media at this connection-wide occupancy. Drivers reserve space for control.
-    /// The relay driver treats std.u64.MAX as automatic, based on max_finished_bytes.
-    pub media_send_cap: u64 = std.u64.MAX
+    /// None uses max_finished_bytes on the relay driver and no extra cap elsewhere.
+    pub media_send_cap: Option<u64> = .None
     pub write_chunk_bytes: u64 = 16_384
     /// What one connection may read, and write of groups, per pump.
     pub peer_tick_budget: u64 = 65_536
@@ -343,7 +343,10 @@ pub fn Node.next_deadline(n: Node, now: std.time.Instant) -> Option<std.time.Ins
         if s.lost { continue }
         for v in s.serves {
             for item in v.queue { best = std.num.min(best, sess_expiry(item, sess_age_limit(v, item.key)) ?? std.u64.MAX) }
-            for w in v.writers { best = std.num.min(best, sess_expiry(w.item, sess_age_limit(v, w.item.key)) ?? std.u64.MAX) }
+            for w in v.writers {
+                best = std.num.min(best, sess_expiry(w.item, sess_age_limit(v, w.item.key)) ?? std.u64.MAX)
+                best = std.num.min(best, w.retired ?? std.u64.MAX)
+            }
             if v.quiet is .Some(until) && node_finish_pending(n, v) { best = std.num.min(best, until) }
         }
         best = std.num.min(best, s.ack_retry)
@@ -1139,7 +1142,7 @@ priv fn node_sweep(mut n: Node, now: std.time.Instant) {
         for v in n.sessions[si].serves { keys.push(v.bidi) }
         for key in keys { node_sweep_serve(mut n, si, key, now) }
         sess_expire_finished(mut n.sessions[si], now.ns)
-        sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers)
+        sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false)
     }
 }
 
@@ -1906,8 +1909,8 @@ priv fn node_flush<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
 
 /// How much more media the transport may hold, and since when that is nothing.
 priv fn node_media_room<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant) -> u64 {
-    if n.config.media_send_cap == std.u64.MAX { return std.u64.MAX }
-    let room = n.config.media_send_cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
+    let .Some(cap) = n.config.media_send_cap else { return std.u64.MAX }
+    let room = cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
     n.sessions[si].media_full_since = if room > 0 { .None } else { .Some(n.sessions[si].media_full_since ?? now.ns) }
     room
 }
@@ -2022,8 +2025,15 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         // Congestion alone lets some bytes go in this time, and the most urgent
         // group is next in line for them. Otherwise the peer reads too little.
         let stalled = n.sessions[si].media_full_since is .Some(at) && now.ns >= at.saturating_add(MEDIA_STALL_NS)
+        if stalled {
+            // A trailer can hold the final writer slot. After the stall grace
+            // it too may yield to a higher-priority subscription.
+            sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, true)
+            node_act(mut n, mut l, si)
+            room = node_media_room(mut n, mut l, si, now)
+        }
         while stalled && room == 0 && node_reclaim_media(mut n, mut l, si) {
-            room = n.config.media_send_cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
+            room = node_media_room(mut n, mut l, si, now)
         }
     }
     let left = std.num.min(n.config.peer_tick_budget, room)
@@ -2069,7 +2079,7 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
     let stream = l.open(n.sessions[si].conn, .Uni) catch {
         LinkError.StreamLimit => {
             n.sessions[si].uni_blocked = true
-            sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers)
+            sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false)
             return .None
         },
         error => {
@@ -2139,6 +2149,10 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             }
             total += took
             n.sessions[si].serves[vi].writers[wi].head_at += took
+            if n.sessions[si].serves[vi].writers[wi].ended && n.sessions[si].serves[vi].writers[wi].head_at == n.sessions[si].serves[vi].writers[wi].head.len() {
+                node_finish_group(mut n, mut l, si, vi, wi)
+                return total
+            }
             if took < size {
                 n.sessions[si].serves[vi].writers[wi].blocked = true
                 return total
@@ -2216,6 +2230,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         n.sessions[si].serves[vi].writers[wi].stop,
         n.sessions[si].serves[vi].writers[wi].frame,
     )
+    let retired = n.sessions[si].serves[vi].writers[wi].retired
     sess_unpin(mut n.origin, item.group)
     let removed = try n.sessions[si].serves[vi].writers.swap_remove(wi)
     assert removed.is_ok()
@@ -2243,10 +2258,9 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
     let limit = sess_age_limit(n.sessions[si].serves[vi], item.key)
     if item.superseded.is_none() { n.sessions[si].serves[vi].latest_fin = .Some(stream) }
     n.sessions[si].finished_bytes += charge
-    if sess_expiry(item, limit) is .Some(at) {
-        n.sessions[si].finished_deadline = std.num.min(n.sessions[si].finished_deadline, at)
-    }
-    n.sessions[si].finished.push(Finished { stream, bidi, item, limit, charge })
+    let finished = Finished { stream, bidi, item, limit, charge, retired }
+    n.sessions[si].finished_deadline = std.num.min(n.sessions[si].finished_deadline, sess_finished_expiry(finished))
+    n.sessions[si].finished.push(finished)
     while n.sessions[si].finished.len() > n.config.stale_window
         || (n.sessions[si].finished.len() > 1 && n.sessions[si].finished_bytes > n.config.max_finished_bytes) {
         let old = n.sessions[si].finished[0].item.group

@@ -128,6 +128,7 @@ priv struct Writer {
     stop: Option<u64> = .None
     /// Whether GROUP_END is written, or in head.
     ended: bool = false
+    retired: Option<u64> = .None
 }
 
 priv struct Finished {
@@ -481,7 +482,15 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
     let wi: u64 = 0
     while wi < s.serves[vi].writers.len() {
         let item = s.serves[vi].writers[wi].item
-        if sess_stale(item, sess_age_limit(s.serves[vi], item.key), o, now) {
+        let limit = sess_age_limit(s.serves[vi], item.key)
+        // A queued GROUP_END owns all remaining bytes. Cache eviction starts
+        // the same bounded drain as for a stream already awaiting its ACK.
+        let stale = if s.serves[vi].writers[wi].ended && o.group(item.group).is_none() {
+            let until = s.serves[vi].writers[wi].retired ?? now.saturating_add(DRAIN_GRACE_NS)
+            s.serves[vi].writers[wi].retired = .Some(until)
+            until <= now || (sess_expiry(item, limit) ?? std.u64.MAX) <= now
+        } else { sess_stale(item, limit, o, now) }
+        if stale {
             sess_drop_writer(mut s, mut o, vi, wi, .Old)
         } else {
             wi += 1
@@ -580,27 +589,31 @@ priv fn sess_writer_count(s: Session) -> u64 {
 
 /// Request one credit back for a starved track. Wait for MAX_STREAMS before
 /// displacing another writer, even if many pumps run in the meantime.
-priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64) {
+priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64, stalled: bool) {
     if s.displaced || s.serves.len() < 2 || (!s.uni_blocked && sess_writer_count(s) < cap) { return }
     for v in s.serves {
         if !v.ok_sent || v.queue.is_empty() || !v.writers.is_empty() { continue }
-        let donor: Option<u64> = .None
+        let donor: Option<(u64, u64)> = .None
         let most = 0u64
         for i in 0..s.serves.len() {
             let priority = s.serves[i].opts.priority
             let count = s.serves[i].writers.len()
-            if count > most && (priority < v.opts.priority || (priority == v.opts.priority && count > 1)) {
-                most = s.serves[i].writers.len()
-                donor = .Some(i)
+            if count <= most || priority > v.opts.priority || (priority == v.opts.priority && count == 1) { continue }
+            let oldest: Option<u64> = .None
+            for j in 0..count {
+                let w = s.serves[i].writers[j]
+                // A runnable trailer frees its own slot on the next write.
+                if w.ended && !w.blocked && !stalled { continue }
+                if oldest is .Some(k) && !sess_outranks(sess_rank(s.serves[i], s.serves[i].writers[k].item.key), sess_rank(s.serves[i], w.item.key)) { continue }
+                oldest = .Some(j)
+            }
+            if oldest is .Some(j) {
+                most = count
+                donor = .Some((i, j))
             }
         }
-        let .Some(vi) = donor else { continue }
-        let oldest = 0u64
-        for i in 1..most {
-            let (a, b) = (s.serves[vi].writers[oldest].item.key, s.serves[vi].writers[i].item.key)
-            if sess_outranks(sess_rank(s.serves[vi], a), sess_rank(s.serves[vi], b)) { oldest = i }
-        }
-        sess_drop_writer(mut s, mut o, vi, oldest, .Old)
+        let .Some((vi, wi)) = donor else { continue }
+        sess_drop_writer(mut s, mut o, vi, wi, .Old)
         s.displaced = true
         return
     }
