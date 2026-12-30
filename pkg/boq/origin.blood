@@ -220,24 +220,14 @@ priv fn group_index_remove_at(mut g: GroupIndex, pos: u64) {
 }
 
 priv fn group_index_find_entry(g: GroupIndex, key: u64, id: GroupId) -> Option<u64> {
-    if g.count == 0 { return .None }
-    let first = group_index_at(g, 0)
-    if first.key == key {
-        return if first.id == id { .Some(0) } else { .None }
+    // Oldest first, or second when a reader still pins the oldest.
+    let pos = if g.count > 0 && group_index_at(g, 0).key == key {
+        0
+    } else if g.count > 1 && group_index_at(g, 1).key == key {
+        1
+    } else {
+        group_index_lower_bound(g, key)
     }
-    if g.count == 1 { return .None }
-    let second = group_index_at(g, 1)
-    if second.key == key {
-        return if second.id == id { .Some(1) } else { .None }
-    }
-    if g.count == 2 { return .None }
-    let last_idx = g.count - 1
-    let last = group_index_at(g, last_idx)
-    if last.key == key {
-        return if last.id == id { .Some(last_idx) } else { .None }
-    }
-    if key < first.key || key > last.key { return .None }
-    let pos = group_index_lower_bound(g, key)
     if pos < g.count {
         let e = group_index_at(g, pos)
         if e.key == key && e.id == id { return .Some(pos) }
@@ -265,6 +255,7 @@ pub struct Track {
     priv evicted_key: Option<u64> = .None
     priv charged: u64 = 0
     priv groups: GroupIndex
+    priv latest_id: Option<GroupId> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -491,7 +482,7 @@ pub fn Origin.track_largest(o: Origin, id: TrackId) -> Option<Position> {
 
 pub fn Origin.latest_group(o: Origin, id: TrackId) -> Option<GroupId> {
     let .Some(t) = o.track(id) else { return .None }
-    if group_index_last(t.groups) is .Some(entry) { .Some(entry.id) } else { .None }
+    t.latest_id
 }
 
 /// Inclusive bounds, ascending key order. Missing bounds are unbounded.
@@ -533,10 +524,12 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
     let removed = group_index_remove_entry(mut o.tracks.data[t].groups, gone, id)
     assert removed
     if o.tracks.data[t].latest_key == .Some(gone) {
-        o.tracks.data[t].latest_key = if group_index_last(o.tracks.data[t].groups) is .Some(entry) {
-            .Some(entry.key)
+        if group_index_last(o.tracks.data[t].groups) is .Some(entry) {
+            o.tracks.data[t].latest_key = .Some(entry.key)
+            o.tracks.data[t].latest_id = .Some(entry.id)
         } else {
-            .None
+            o.tracks.data[t].latest_key = .None
+            o.tracks.data[t].latest_id = .None
         }
     }
     o.tracks.data[t].evicted_key = .Some(std.num.max(gone, o.tracks.data[t].evicted_key ?? 0))
@@ -627,7 +620,10 @@ pub fn Origin.begin_group(mut o: Origin, track: TrackId, key: u64, now: std.time
     })
     let id = GroupId { slot, gen }
     group_index_insert_at(mut o.tracks.data[t].groups, pos, GroupEntry { key, id })
-    if pos == group_index_len(o.tracks.data[t].groups) - 1 { o.tracks.data[t].latest_key = .Some(key) }
+    if pos == group_index_len(o.tracks.data[t].groups) - 1 {
+        o.tracks.data[t].latest_key = .Some(key)
+        o.tracks.data[t].latest_id = .Some(id)
+    }
     o.tracks.data[t].demand = .Live
     id
 }
