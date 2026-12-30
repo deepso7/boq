@@ -535,3 +535,482 @@ test "origin continues an incomplete group, but no other that ended" {
     assert o.group(g) is .Some(x) && x.state == .Complete && x.frames.len() == 2
     assert_accounting(o)
 }
+
+test "origin cached last_timestamp stays exact across untimed, release, resume, reopen, and errors" {
+    let o = Origin.new(OriginLimits { max_frame_bytes: 8 }, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 500, origin_time(0))?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 500
+
+    // Untimed first frame preserves key as the effective last timestamp.
+    assert o.begin_frame(g, 2)? == 0
+    o.append_frame_bytes(g, [1, 2])?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 500
+
+    // Timed partial frame updates last_timestamp and survives release + resume.
+    assert o.begin_frame_timed(g, 4, .Some(533))? == 1
+    o.append_frame_bytes(g, [3, 4])?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    origin_release_frame(mut o, g)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    origin_resume_frame(mut o, g)?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    o.append_frame_bytes(g, [5, 6])?
+
+    // Compaction via release_through keeps last_timestamp intact.
+    origin_release_through(mut o, g, 0)
+    origin_release_through(mut o, g, 1)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533 && x.released_frames == 2
+
+    // Untimed frame and rejected frames never overwrite last_timestamp.
+    assert o.begin_frame(g, 1)? == 2
+    o.append_frame_bytes(g, [7])?
+    assert (try o.begin_frame_timed(g, 99, .Some(900))) == .Err(.FrameTooLarge)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+
+    // Incomplete close + reopen preserves last_timestamp for subsequent fused publishes.
+    origin_close_group(mut o, g)?
+    assert (try o.begin_frame_timed(g, 1, .Some(900))) == .Err(.ClosedGroup)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    origin_reopen_group(mut o, g)
+    assert (try origin_publish_frame(mut o, g, "a", .Some(532))) == .Err(.InvalidCount)
+    assert origin_publish_frame(mut o, g, "a", .Some(566))? == 3
+    assert origin_publish_frame(mut o, g, "b", .None)? == 4
+    assert o.group(g) is .Some(x) && x.last_timestamp == 566
+
+    o.abort_group(g)?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 566
+    assert_accounting(o)
+}
+
+test "origin fused publish_frame preserves error order, empty frames, and eviction relocation" {
+    let o = Origin.new(OriginLimits { max_frame_bytes: 8, max_group_bytes: 120, max_frames_per_group: 4 }, [0; 32])
+    let t = origin_track(mut o)?
+    let stale = GroupId { slot: 99, gen: 1 }
+    // Stale beats InvalidCount.
+    assert (try origin_publish_frame(mut o, stale, "x", .Some(MAX_TIMESTAMP07 + 1))) == .Err(.Stale)
+
+    let g = o.begin_group(t, 100, origin_time(0))?
+    // Timestamp checks precede FrameTooLarge, IncompleteFrame, and ClosedGroup.
+    let huge: [u8; 16] = [0; 16]
+    assert (try origin_publish_frame(mut o, g, huge, .Some(101))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, "x", .Some(MAX_TIMESTAMP07 + 1))) == .Err(.InvalidCount)
+    assert origin_publish_frame(mut o, g, "", .Some(100))? == 0
+    assert o.total_bytes() == 0 && o.charged == 24
+    assert (try origin_publish_frame(mut o, g, huge, .Some(99))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, huge, .Some(100))) == .Err(.FrameTooLarge)
+
+    // Pending chunked frame: timestamp check uses its timestamp before IncompleteFrame.
+    assert o.begin_frame_timed(g, 4, .Some(150))? == 1
+    assert (try origin_publish_frame(mut o, g, "x", .Some(149))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, "x", .Some(150))) == .Err(.IncompleteFrame)
+    assert (try origin_publish_frame(mut o, g, "x", .None)) == .Err(.IncompleteFrame)
+    o.append_frame_bytes(g, [])?
+    o.append_frame_bytes(g, [1, 2, 3, 4])?
+    o.append_frame_bytes(g, [])?
+    assert o.total_bytes() == 4
+
+    o.finish_group(g)?
+    assert (try origin_publish_frame(mut o, g, "x", .Some(149))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, "x", .Some(150))) == .Err(.ClosedGroup)
+    assert (try origin_publish_frame(mut o, g, "x", .None)) == .Err(.ClosedGroup)
+    assert_accounting(o)
+
+    // Eviction under tight total budget relocates dense group index during fused publish and resume.
+    let tight = Origin.new(OriginLimits { max_total_bytes: 58 }, [1; 32])
+    let tt = origin_track(mut tight)?
+    let old = filled_group(mut tight, tt, 1)?
+    let cur = tight.begin_group(tt, 2, origin_time(2))?
+    assert (try origin_publish_frame(mut tight, cur, [9; 35], .Some(2))) == .Err(.BudgetExceeded)
+    assert tight.take_evicted().is_empty() && tight.total_bytes() == 2
+    assert tight.group(cur) is .Some(x) && x.last_timestamp == 2 && x.frames.is_empty()
+
+    assert origin_publish_frame(mut tight, cur, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], .Some(2))? == 0
+    assert tight.take_evicted() == [old]
+    assert tight.total_bytes() == 10 && tight.charged == 34
+    assert tight.track_largest(tt) == .Some(Position { group: 2, frame: 0 })
+    let .Some(slice) = tight.frame_slice(cur, 0, 0, 10) else { fail NotFound {} }
+    assert slice == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert_accounting(tight)
+
+    // Resume exercises both the no-eviction fast path and eviction with dense relocation.
+    let res = Origin.new(OriginLimits { max_total_bytes: 82 }, [2; 32])
+    let video = origin_track(mut res)?
+    let .Some(b) = res.find_broadcast(Path.empty()) else { fail NotFound {} }
+    let audio = res.ensure_track(b, "audio")?
+    let old2 = filled_group(mut res, video, 1)?
+    let other = res.begin_group(audio, 1, origin_time(1))?
+    assert res.begin_frame(other, 4)? == 0
+    res.append_frame_bytes(other, [1])?
+    origin_release_frame(mut res, other)
+    let cur2 = res.begin_group(video, 2, origin_time(2))?
+    assert res.begin_frame_timed(cur2, 7, .Some(2))? == 0
+    res.append_frame_bytes(cur2, [1])?
+    origin_release_frame(mut res, cur2)
+    assert res.take_evicted().is_empty()
+    // Fits without eviction (76 + 3 = 79 <= 82).
+    origin_resume_frame(mut res, other)?
+    assert res.take_evicted().is_empty()
+    // Exceeds budget (79 + 6 = 85 > 82): evicts old2 at index 0 and relocates cur2.
+    origin_resume_frame(mut res, cur2)?
+    assert res.take_evicted() == [old2]
+    res.append_frame_bytes(cur2, [2, 3, 4, 5, 6, 7])?
+    assert res.group(cur2) is .Some(x) && x.last_timestamp == 2
+    let .Some(s2) = res.frame_slice(cur2, 0, 0, 10) else { fail NotFound {} }
+    assert s2 == [1, 2, 3, 4, 5, 6, 7]
+    assert_accounting(res)
+}
+
+priv fn assert_index_matches(idx: GroupIndex, expected: Vec<GroupEntry>) {
+    assert group_index_len(idx) == expected.len()
+    assert group_index_is_empty(idx) == expected.is_empty()
+    if expected.is_empty() {
+        assert group_index_last(idx).is_none()
+    } else {
+        let .Some(last) = group_index_last(idx) else { assert false; return }
+        let want = expected[expected.len() - 1]
+        assert last.key == want.key && last.id == want.id
+    }
+    for i in 0..expected.len() {
+        let got = group_index_at(idx, i)
+        assert got.key == expected[i].key && got.id == expected[i].id
+        assert group_index_lower_bound(idx, got.key) == i
+        assert group_index_find_entry(idx, got.key, got.id) == .Some(i)
+        // Stale generation at the same key/slot must not match.
+        let stale = GroupId { slot: got.id.slot, gen: got.id.gen + 1 }
+        assert group_index_find_entry(idx, got.key, stale).is_none()
+    }
+}
+
+test "group index matches sorted reference across pseudo random wrap and middle edits" {
+    let idx = group_index_new()
+    let model: Vec<GroupEntry> = []
+    let state: u64 = 0x9e3779b97f4a7c15
+    let next_gen: u64 = 1
+    for step in 0..400u64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let op = state % 10
+        if model.len() >= 16 || (!model.is_empty() && op < 4) {
+            // Exercise front (0), index 1, middle, and back removals.
+            let pos = if op == 0 {
+                0
+            } else if op == 1 && model.len() > 1 {
+                1
+            } else if op == 2 {
+                model.len() - 1
+            } else {
+                (state >> 8) % model.len()
+            }
+            let victim = model[pos]
+            assert group_index_remove_entry(mut idx, victim.key, victim.id)
+            let _ = model.remove_copy(pos)?
+        } else {
+            let key = if op == 9 && !model.is_empty() {
+                model[model.len() - 1].key + 1 + ((state >> 16) % 7)
+            } else {
+                (state >> 16) % 97
+            }
+            let pos = group_index_lower_bound(idx, key)
+            if pos < model.len() && model[pos].key == key {
+                assert group_index_at(idx, pos).key == key
+            } else {
+                let entry = GroupEntry { key, id: GroupId { slot: step, gen: next_gen } }
+                next_gen += 1
+                group_index_insert_at(mut idx, pos, entry)
+                model.insert_copy(pos, entry)?
+            }
+        }
+        assert_index_matches(idx, model)
+    }
+}
+
+test "origin wrapped ring supports ordered appends index 1 eviction and range queries" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 8 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Pin index 0 so steady-state evictions repeatedly remove index 1 across multiple wraps.
+    let pinned = filled_group(mut o, t, 10)?
+    o.pin_group(pinned)?
+    let live: Vec<GroupId> = [pinned]
+    for i in 1..8u64 {
+        let g = filled_group(mut o, t, 10 + i * 10)?
+        live.push(g)
+    }
+    assert o.take_evicted().is_empty()
+
+    for i in 8..40u64 {
+        let key = 10 + i * 10
+        let g = filled_group(mut o, t, key)?
+        let expected_evicted = live[1]
+        assert o.take_evicted() == [expected_evicted]
+        assert o.group(expected_evicted).is_none()
+        let _ = live.remove_copy(1)?
+        live.push(g)
+        assert o.latest_group(t) == .Some(g)
+        let .Some(track) = o.track(t) else { fail NotFound {} }
+        assert track.latest_key == .Some(key)
+    }
+
+    assert o.groups_in_range(t, .None, .None) == live
+    assert o.groups_in_range(t, .Some(10), .Some(10)) == [pinned]
+    assert o.groups_in_range(t, .Some(340), .Some(340)) == [live[1]]
+    assert o.groups_in_range(t, .Some(400), .Some(400)) == [live[7]]
+    assert o.groups_in_range(t, .Some(350), .Some(380)) == [live[2], live[3], live[4], live[5]]
+    assert o.groups_in_range(t, .Some(355), .Some(359)).is_empty()
+    assert o.groups_in_range(t, .Some(380), .Some(350)).is_empty()
+    assert o.groups_in_range(t, .Some(0), .Some(9)).is_empty()
+    assert o.groups_in_range(t, .Some(401), .None).is_empty()
+
+    // Duplicate detection at front, index 1, middle, and back must not evict anything.
+    for dup_key in [10u64, 340, 370, 400] {
+        assert (try o.begin_group(t, dup_key, origin_time(dup_key))) == .Err(.DuplicateGroup)
+        assert o.take_evicted().is_empty()
+    }
+    assert (try o.begin_group(t, 5, origin_time(5))) == .Err(.TooOld)
+    assert o.take_evicted().is_empty()
+    assert_accounting(o)
+}
+
+test "origin wrapped eviction respects pinned and receiving priority and out of order keys" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 4 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Wrap head first so index 0 sits at a non-zero physical slot.
+    for k in 1..6u64 { let _ = filled_group(mut o, t, k)? }
+    let _ = o.take_evicted()
+
+    // Replace with [10 (pinned), 20 (receiving), 30 (complete), 40 (complete)].
+    let g10 = filled_group(mut o, t, 10)?
+    o.pin_group(g10)?
+    let g20 = o.begin_group(t, 20, origin_time(20))?
+    let g30 = filled_group(mut o, t, 30)?
+    let g40 = filled_group(mut o, t, 40)?
+    let _ = o.take_evicted()
+
+    // Key 35 arrives out of order: skips pinned 10 and receiving 20, evicts finished 30 at index 2.
+    let g35 = filled_group(mut o, t, 35)?
+    assert o.take_evicted() == [g30]
+    assert o.groups_in_range(t, .None, .None) == [g10, g20, g35, g40]
+    assert o.latest_group(t) == .Some(g40)
+
+    // Key 25 arrives out of order: only 10 (pinned) and 20 (unpinned receiving) are older -> evicts 20 at index 1!
+    let g25 = o.begin_group(t, 25, origin_time(25))?
+    assert o.take_evicted() == [g20]
+    assert o.groups_in_range(t, .None, .None) == [g10, g25, g35, g40]
+    assert o.latest_group(t) == .Some(g40)
+
+    // Key 15 arrives out of order: only pinned 10 is older -> evicts pinned 10 at index 0!
+    let g15 = filled_group(mut o, t, 15)?
+    assert o.take_evicted() == [g10]
+    assert o.groups_in_range(t, .None, .None) == [g15, g25, g35, g40]
+    assert o.latest_group(t) == .Some(g40)
+
+    // Re-inserting evicted key 10 after a fresh slot reuse must keep old g10 stale.
+    let _ = filled_group(mut o, t, 50)?
+    assert o.take_evicted() == [g15]
+    assert o.group(g10).is_none() && o.group(g15).is_none()
+    assert (try o.finish_group(g20)) == .Err(.Stale)
+    assert (try o.unpin_group(g10)) == .Err(.Stale)
+    assert_accounting(o)
+}
+
+test "origin default 1024 group window wraps cleanly and updates latest on middle and back evictions" {
+    let o = Origin.new(OriginLimits { max_total_bytes: 1_000_000 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Push 2200 ordered groups so the 1024-entry circular index wraps more than twice.
+    for key in 0..2200u64 {
+        let g = o.begin_group(t, key, origin_time(key))?
+        o.finish_group(g)?
+        let evicted = o.take_evicted()
+        if key < 1024 {
+            assert evicted.is_empty()
+        } else {
+            assert evicted.len() == 1
+        }
+    }
+    let all = o.groups_in_range(t, .None, .None)
+    assert all.len() == 1024
+    let .Some(first) = o.group(all[0]) else { fail NotFound {} }
+    let .Some(last) = o.group(all[1023]) else { fail NotFound {} }
+    assert first.key == 1176 && last.key == 2199
+    assert o.latest_group(t) == .Some(all[1023])
+    assert o.groups_in_range(t, .Some(1176), .Some(1176)) == [all[0]]
+    assert o.groups_in_range(t, .Some(1700), .Some(1702)) == [all[524], all[525], all[526]]
+    assert o.groups_in_range(t, .Some(2199), .Some(std.u64.MAX)) == [all[1023]]
+
+    // Release a middle group and the back group directly to verify two-sided removal and latest fallback.
+    let mid = all[512]
+    let back = all[1023]
+    let prev_back = all[1022]
+    origin_release_group(mut o, mid)
+    assert o.take_evicted() == [mid]
+    assert o.groups_in_range(t, .Some(1688), .Some(1688)).is_empty()
+    assert o.latest_group(t) == .Some(back)
+
+    origin_release_group(mut o, back)
+    assert o.take_evicted() == [back]
+    assert o.latest_group(t) == .Some(prev_back)
+    let .Some(track) = o.track(t) else { fail NotFound {} }
+    assert track.latest_key == .Some(2198)
+    assert track.groups.entries.len() == 1024
+    assert o.groups_in_range(t, .None, .None).len() == 1022
+    assert_accounting(o)
+}
+
+test "origin byte budget make_room evicts middle and boundary keys on a wrapped ring" {
+    // 4 groups * 26 bytes (24 FRAME_COST + 2 payload) = 104 bytes.
+    let o = Origin.new(OriginLimits { max_groups_per_track: 4, max_track_bytes: 104, max_total_bytes: 104 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Seed two uncharged groups first so subsequent evictions advance head past 0.
+    let seed1 = o.begin_group(t, 1, origin_time(1))?
+    o.finish_group(seed1)?
+    let seed2 = o.begin_group(t, 2, origin_time(2))?
+    o.finish_group(seed2)?
+
+    let g50 = o.begin_group(t, 50, origin_time(10))?
+    let _ = o.begin_frame(g50, 2)?
+    o.append_frame_bytes(g50, [3, 4])?
+    o.finish_group(g50)?
+
+    let g100 = o.begin_group(t, 100, origin_time(30))?
+    let _ = o.begin_frame(g100, 2)?
+    o.append_frame_bytes(g100, [5, 6])?
+    o.finish_group(g100)?
+
+    // Evict seed1 and seed2 so head advances to 2 and live slots wrap around cap 4.
+    let g200 = o.begin_group(t, 200, origin_time(35))?
+    o.finish_group(g200)?
+    let gmax = o.begin_group(t, std.u64.MAX, origin_time(40))?
+    let _ = o.begin_frame(gmax, 2)?
+    o.append_frame_bytes(gmax, [7, 8])?
+    assert o.take_evicted() == [seed1, seed2]
+
+    // Release g200 and prepend key 0 (created=20) so the wrapped ring holds [0, 50, 100, MAX].
+    origin_release_group(mut o, g200)
+    assert o.take_evicted() == [g200]
+    let g0 = o.begin_group(t, 0, origin_time(20))?
+    let _ = o.begin_frame(g0, 2)?
+    o.append_frame_bytes(g0, [1, 2])?
+    o.finish_group(g0)?
+
+    let .Some(wrapped) = o.track(t) else { fail NotFound {} }
+    assert wrapped.groups.head != 0
+    assert o.groups_in_range(t, .Some(0), .Some(0)) == [g0]
+    assert o.groups_in_range(t, .Some(std.u64.MAX), .Some(std.u64.MAX)) == [gmax]
+    assert (try o.begin_group(t, std.u64.MAX, origin_time(41))) == .Err(.DuplicateGroup)
+
+    // Another frame on gmax forces make_room to evict middle key 50 (oldest created time).
+    let _ = o.begin_frame(gmax, 2)?
+    assert o.take_evicted() == [g50]
+    assert o.groups_in_range(t, .None, .None) == [g0, g100, gmax]
+    assert o.groups_in_range(t, .Some(50), .Some(50)).is_empty()
+    assert o.latest_group(t) == .Some(gmax)
+    o.append_frame_bytes(gmax, [9, 10])?
+    o.finish_group(gmax)?
+    assert_accounting(o)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn node_publish_churn_zero_alloc(
+    mut n: Node,
+    track: TrackId,
+    start_key: u64,
+    count: u64,
+    frames: u64,
+    payload: [u8],
+) fails { OriginError } {
+    for k in start_key..start_key + count {
+        let g = n.begin_group(track, k, origin_time(k))?
+        for _ in 0..frames {
+            let _ = n.publish_frame(g, payload)?
+        }
+        n.finish_group(g)?
+    }
+}
+
+test "node eviction drainage and buffer reuse avoid per-eviction allocation and trim bursts" {
+    let n = Node.new(NodeConfig {
+        role: .Relay,
+        origin_limits: OriginLimits { max_groups_per_track: 4 },
+    }, [7; 32])
+    let b = n.publish_broadcast(Path.parse("live")?)?
+    let t = n.ensure_track(b, "video")?
+    let payload: [u8; 1024] = [0x42; 1024]
+
+    // Warm up group slots, spare buffers, and the internal eviction list.
+    for k in 0..6u64 {
+        let g = n.begin_group(t, k, origin_time(k))?
+        for _ in 0..4u64 { let _ = n.publish_frame(g, payload)? }
+        n.finish_group(g)?
+    }
+    assert n.origin.evicted.is_empty() && n.origin.evicted.cap() > 0
+    node_publish_churn_zero_alloc(mut n, t, 6, 20, 4, payload)?
+
+    // A bulk withdrawal exceeding the retained capacity releases the oversized evicted list even with another broadcast live.
+    let n2 = Node.new(NodeConfig {
+        role: .Relay,
+        origin_limits: OriginLimits { max_groups_per_track: 512 },
+    }, [8; 32])
+    let keep = n2.publish_broadcast(Path.parse("keep")?)?
+    let _ = n2.ensure_track(keep, "video")?
+    let bulk = n2.publish_broadcast(Path.parse("bulk")?)?
+    let bt = n2.ensure_track(bulk, "video")?
+    for k in 0..300u64 {
+        let g = n2.begin_group(bt, k, origin_time(k))?
+        let _ = n2.publish_frame(g, [1, 2])?
+        n2.finish_group(g)?
+    }
+    n2.unpublish_broadcast(bulk)?
+    assert n2.origin.evicted.is_empty() && n2.origin.evicted.cap() == 0
+    assert n2.origin.spare_bytes.cap() == 0 && n2.origin.spare_frames.cap() == 0
+}
+
+test "tiny groups cannot each inherit a large evicted buffer" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 4 }, [0; 32])
+    let t = origin_track(mut o)?
+    let payload: [u8; 4096] = [9; 4096]
+    for k in 0..4u64 {
+        let g = o.begin_group(t, k, origin_time(k))?
+        let _ = origin_publish_frame(mut o, g, payload, .Some(k))?
+        o.finish_group(g)?
+    }
+    let large: u64 = 0
+    for k in 4..8u64 {
+        let g = o.begin_group(t, k, origin_time(k))?
+        let _ = origin_publish_frame(mut o, g, [1], .None)?
+        let .Some(group) = o.group(g) else { fail NotFound {} }
+        if group.bytes.cap() >= payload.len() { large += 1 }
+        assert group.bytes.view_of() == [1] && group.last_timestamp == k
+        o.finish_group(g)?
+    }
+    assert large == 1
+    assert_accounting(o)
+}
+
+test "streaming frames reuse reserved storage beside a large borrower and trim on cancellation" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 2 }, [0; 32])
+    let t = origin_track(mut o)?
+    let payload: [u8; 4096] = [9; 4096]
+    for k in 0..2u64 {
+        let g = o.begin_group(t, k, origin_time(k))?
+        let _ = origin_publish_frame(mut o, g, payload, .None)?
+        o.finish_group(g)?
+    }
+    let small = o.begin_group(t, 2, origin_time(2))?
+    let _ = o.begin_frame(small, 1)?
+    assert o.borrower == .Some(small)
+    let next = o.begin_group(t, 3, origin_time(3))?
+    let _ = o.begin_frame(next, payload.len())?
+    assert o.group(next) is .Some(g) && g.bytes.cap() >= payload.len()
+    o.append_frame_bytes(next, [1, 2, 3])?
+    origin_release_frame(mut o, next)
+    assert o.group(next) is .Some(g) && g.bytes.cap() < payload.len() && g.bytes.view_of() == [1, 2, 3]
+    origin_resume_frame(mut o, next)?
+    o.append_frame_bytes(next, payload[3..payload.len()])?
+    o.finish_group(next)?
+    assert_accounting(o)
+}

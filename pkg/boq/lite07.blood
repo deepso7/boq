@@ -2009,9 +2009,7 @@ priv fn l7_group_end(n: Node, id: GroupId) -> Option<u64> {
     if g.state != .Complete || g.frames.is_empty() { return .None }
     if n.ends.get_cloned(id) is .Some(end) { return .Some(end) }
     // A frame without a time has that of the one before.
-    let last = g.key
-    for f in g.frames { last = f.timestamp ?? last }
-    .Some(std.num.max(g.key.saturating_add(1), last))
+    .Some(std.num.max(g.key.saturating_add(1), g.last_timestamp))
 }
 
 priv fn l7_group_head(n: Node, si: u64, vi: u64, mut w: Writer) fails { CodecError } {

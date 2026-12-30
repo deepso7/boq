@@ -117,6 +117,8 @@ from `.repos/moq`, `MOQ_REPO` or a fresh clone. `KEEP_LOGS=1` keeps the logs of 
 
 ## Benchmarks (`boq` vs `moq-relay`)
 
+See [in-memory fanout](bench/FANOUT.md) for separate publisher and reader measurements against MoQ’s Rattle implementation.
+
 All results below were measured on `mito` with `boq` at `9f3d381` over `moq-lite-07`.
 
 <picture>

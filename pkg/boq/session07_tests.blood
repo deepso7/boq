@@ -1266,3 +1266,128 @@ test "lite-07 range from a frame still to come keeps it while the media budget i
     let got = hear07_groups(mut s, 0, 9, 0)?
     assert got.len() == 1 && got[0].1.view_of() == want.view_of()
 }
+
+test "lite-07 delivers long timed groups with mixed untimed frames" {
+    let s = sim_pair07()
+    let track = sim_publish(mut s, 0, "a")?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let g = s.nodes[0].begin_group(track, 1000, sim_time(s))?
+    let expected_last: u64 = 1000
+    for i in 0..4096 {
+        if i > 0 && i % 100 == 0 {
+            assert s.nodes[0].publish_frame(g, "u")? == i
+            assert (try s.nodes[0].publish_frame_at(g, "b", expected_last - 1)) == .Err(.InvalidCount)
+        } else {
+            let ts = 1000 + i * 10
+            assert s.nodes[0].publish_frame_at(g, "x", ts)? == i
+            expected_last = ts
+        }
+    }
+    s.nodes[0].finish_group(g)?
+    sim_run(mut s)?
+    assert s.link.resets.is_empty()
+    let .GroupEnded { group_id, .. } = s.logs[1][sim_when(s, 1, { e => e is .GroupEnded { .. } })?] else { fail NotFound {} }
+    let .Some(copy) = s.nodes[1].origin().group(group_id) else { fail NotFound {} }
+    assert copy.state == .Complete && copy.frames.len() == 4096
+    assert copy.frames[0].timestamp == .Some(1000)
+    assert copy.frames[100].timestamp == .Some(1990)
+    assert copy.frames[4095].timestamp == .Some(expected_last)
+    assert copy.last_timestamp == expected_last
+    assert s.nodes[1].ends.get_cloned(group_id) == .Some(expected_last)
+}
+
+test "node publish_frame and publish_frame_at propagate evictions to sessions" {
+    let cfg = NodeConfig {
+        origin_limits: OriginLimits { max_total_bytes: 58 },
+    }
+    let s = sim_new([cfg, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let track = sim_publish(mut s, 0, "a")?
+    s.nodes[0].set_track_info(track, TrackInfo { timescale: 1000 })?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let g1 = s.nodes[0].begin_group(track, 100, sim_time(s))?
+    assert s.nodes[0].publish_frame_at(g1, "ab", 100)? == 0
+    s.nodes[0].finish_group(g1)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].sent.contains(g1)
+
+    let g2 = s.nodes[0].begin_group(track, 200, sim_time(s))?
+    // Failed publish_frame_at neither evicts g1 nor mutates g2.
+    assert (try s.nodes[0].publish_frame_at(g2, "abcd", 201)) == .Err(.InvalidCount)
+    assert (try s.nodes[0].publish_frame_at(g2, [0; 40], 200)) == .Err(.BudgetExceeded)
+    assert s.nodes[0].origin().group(g1).is_some()
+    assert s.nodes[0].sessions[0].serves[0].sent.contains(g1)
+
+    // Timed fused publish triggers eviction and drains it into sessions immediately.
+    assert s.nodes[0].publish_frame_at(g2, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 200)? == 0
+    assert s.nodes[0].origin().group(g1).is_none()
+    assert s.nodes[0].origin.evicted.is_empty()
+    assert !s.nodes[0].sessions[0].serves[0].sent.contains(g1)
+    s.nodes[0].finish_group(g2)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].sent.contains(g2)
+
+    // Untimed fused publish also drains evictions into sessions immediately.
+    let g3 = s.nodes[0].begin_group(track, 300, sim_time(s))?
+    assert s.nodes[0].publish_frame(g3, [1; 20])? == 0
+    assert s.nodes[0].origin().group(g2).is_none()
+    assert s.nodes[0].origin.evicted.is_empty()
+    assert !s.nodes[0].sessions[0].serves[0].sent.contains(g2)
+    s.nodes[0].finish_group(g3)?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, 0).len() == 3 && s.link.resets.is_empty()
+}
+
+test "lite-07 received timed group preserves last_timestamp across replay and release_through" {
+    let s = sim_solo07(NodeConfig {})?
+    let sub1 = sim_subscribe(mut s, 0, 0, "a", VIDEO)?
+    let sub2 = sim_subscribe(mut s, 0, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    // Answer TrackInfo with a timescale so incoming group frames carry timestamps.
+    let asks = [b.stream ?? 0 for b in s.nodes[0].sessions[0].bidis if b.kind == .AskTrack]
+    let info_out = std.bytes.Bytes.new()
+    encode_msg07(mut info_out, TrackInfo07 { priority: 0, timescale: .Some(1000) })?
+    sim_add(mut s, 9, 0, asks[0], info_out, true)?
+    sim_run(mut s)?
+
+    // First stream delivers frame 0 (ts 500) and half of frame 1 (ts 533).
+    let partial = wire07_uni(.Group, GroupHeader07 { subscribe_id: sub1, group_key: 500, frame_start: 0 })?
+    encode_frame_header07(mut partial, 2, .None, .None)?
+    partial.push_str("ab")
+    encode_frame_header07(mut partial, 4, .Some(33), .None)?
+    partial.push_str("cd")
+    let _ = sim_say(mut s, 9, 0, .Uni, partial, false)?
+    sim_run(mut s)?
+    let .GroupStarted { group_id, .. } = s.logs[0][sim_when(s, 0, { e => e is .GroupStarted { .. } })?] else { fail NotFound {} }
+    assert s.nodes[0].origin().group(group_id) is .Some(g) && g.last_timestamp == 533
+
+    // Cancelling sub1 calls origin_release_frame while sub2 keeps the broadcast alive.
+    s.nodes[0].unsubscribe(0, sub1)
+    assert s.nodes[0].origin().group(group_id) is .Some(g) && g.last_timestamp == 533
+
+    // Second stream replays frame 0 and resumes frame 1 (origin_resume_frame), then pauses mid-frame 2.
+    let replay = wire07_uni(.Group, GroupHeader07 { subscribe_id: sub2, group_key: 500, frame_start: 0 })?
+    encode_frame_header07(mut replay, 2, .None, .None)?
+    replay.push_str("ab")
+    encode_frame_header07(mut replay, 4, .Some(33), .None)?
+    replay.push_str("cdef")
+    encode_frame_header07(mut replay, 2, .Some(33), .None)?
+    replay.push_str("g")
+    let st2 = sim_say(mut s, 9, 0, .Uni, replay, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().group(group_id) is .Some(g) && g.last_timestamp == 566
+
+    // Release consumed prefix while frame 2 is still partial.
+    s.nodes[0].release_through(group_id, 1)
+    assert s.nodes[0].origin().group(group_id) is .Some(g) && g.last_timestamp == 566 && g.released_frames == 2
+
+    // Finish frame 2 and end group.
+    let tail = std.bytes.Bytes.new()
+    tail.push_str("h")
+    encode_group_end07(mut tail, 0)
+    sim_add(mut s, 9, 0, st2, tail, true)?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().group(group_id) is .Some(g) && g.state == .Complete && g.last_timestamp == 566
+    assert l7_group_end(s.nodes[0], group_id) == .Some(566)
+}

@@ -1,0 +1,128 @@
+/// In-memory Origin fanout, without session scheduling, wire encoding, or QUIC.
+/// Readers poll synchronously after publication. Origin has no wake/park API.
+namespace boq_fanout
+
+@derive(Copy, cli.Command)
+pub struct Args {
+    @cli.Command(positional: true)
+    pub readers: u64
+    @cli.Command(positional: true)
+    pub iterations: u64
+}
+
+priv const PAYLOAD: [u8; 1100] = [7; 1100]
+priv const NOW: std.time.Instant = std.time.Instant { ns: 0 }
+
+priv fn append(mut origin: boq.Origin, group: boq.GroupId) fails { boq.OriginError } {
+    let _ = origin.begin_frame(group, PAYLOAD.len())?
+    origin.append_frame_bytes(group, PAYLOAD)?
+}
+
+priv fn poll(origin: boq.Origin, track: boq.TrackId, mut cursors: Vec<boq.GroupCursor>, changed: bool) -> u64 {
+    let bytes: u64 = 0
+    for i in 0..cursors.len() {
+        if changed {
+            let .Some(id) = origin.latest_group(track) else { return 0 }
+            if id == cursors[i].group { return 0 }
+            cursors[i] = boq.GroupCursor { group: id }
+        }
+        while origin.frame_slice(cursors[i].group, cursors[i].frame_idx, 0, std.u64.MAX) is .Some(data) {
+            bytes += data.len()
+            cursors[i].frame_idx += 1
+        }
+        if changed && origin.latest_group(track) != .Some(cursors[i].group) { return 0 }
+    }
+    bytes
+}
+
+priv fn run(a: Args, groups: bool) needs { std.sys.Clock, std.sys.Stdio } fails { boq.OriginError, std.sys.IoError } {
+    let origin = boq.Origin.new(boq.OriginLimits { max_groups_per_track: 32 }, [0; 32])
+    let broadcast = origin.announce(boq.Path.empty(), .None, [])?
+    let track = origin.ensure_track(broadcast, "video")?
+    let group = origin.begin_group(track, 0, NOW)?
+    let count: u64 = 262144 / 1100
+    for _ in 0..count { append(mut origin, group)? }
+    if groups { origin.finish_group(group)? }
+    // Fill the default 32 MiB history before attaching readers. Twelve full
+    // groups also exercise steady-state eviction and payload allocation.
+    if !groups {
+        for key in 1..13 {
+            origin.finish_group(group)?
+            group = origin.begin_group(track, key, NOW)?
+            for _ in 0..4096 { append(mut origin, group)? }
+            let _ = origin.take_evicted()
+        }
+        count = 4096
+    }
+    let cursors: Vec<boq.GroupCursor> = []
+    for _ in 0..a.readers {
+        let _ = origin.subscribe(track)?
+        cursors.push(boq.GroupCursor { group, frame_idx: count })
+    }
+    let warmup = std.num.max(64, a.iterations / 10)
+    let start: u64 = 0
+    for i in 0..a.iterations + warmup {
+        if i == warmup { start = std.sys.Clock.now() }
+        // boq retains a whole group. Roll at its default frame limit.
+        let changed = groups || count == 4096
+        if changed {
+            if !groups { origin.finish_group(group)? }
+            group = origin.begin_group(track, i + 13, NOW)?
+            count = 0
+        }
+        append(mut origin, group)?
+        count += 1
+        if groups { origin.finish_group(group)? }
+        let _ = origin.take_evicted()
+        if poll(origin, track, mut cursors, changed) != PAYLOAD.len() * a.readers { fail .MissingFrame }
+    }
+    let elapsed = std.sys.Clock.now() - start
+    let mode = if groups { "groups" } else { "frames" }
+    std.sys.Stdio.write_out("$mode,${a.readers},${a.iterations},$elapsed\n")?
+}
+
+/// Exercise the public publisher at default limits without clients or transport.
+priv fn publish(iterations: u64, timed: bool) needs { std.sys.Clock, std.sys.Stdio } fails { boq.OriginError, std.sys.IoError } {
+    let node = boq.Node.new(boq.NodeConfig {}, [0; 32])
+    let broadcast = node.publish_broadcast(boq.Path.empty())?
+    let track = node.ensure_track(broadcast, "video")?
+    let size: u64 = if timed { 4096 } else { 1 }
+    let warmup: u64 = if timed { 49152 } else { 2048 }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < warmup + iterations {
+        if i == warmup { start = std.sys.Clock.now() }
+        let group = node.begin_group(track, i, NOW)?
+        for _ in 0..size {
+            if timed { let _ = node.publish_frame_at(group, PAYLOAD, i)? }
+            else { let _ = node.publish_frame(group, PAYLOAD)? }
+            i += 1
+            if i == warmup + iterations { break }
+        }
+        node.finish_group(group)?
+    }
+    let elapsed = std.sys.Clock.now() - start
+    let mode = if timed { "node_timed" } else { "node_groups" }
+    std.sys.Stdio.write_out("$mode,0,$iterations,$elapsed\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
+        if a.iterations == 0 { return 2 }
+        try {
+            if a.readers == 0 {
+                publish(a.iterations, true)?
+                publish(a.iterations, false)?
+            }
+            run(a, false)?
+            run(a, true)?
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("fanout failed to publish, deliver every frame, or write the results")
+                1
+            }
+        }
+    }
+}
