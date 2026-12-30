@@ -51,3 +51,31 @@ additional cases through the public Node API with default limits:
   groups. The timestamp increases by one per frame.
 
 The script needs Linux CPU affinity support. The Rattle binary is optional.
+
+## Mito results
+
+[Six alternating rounds](fanout-mito.csv) on a shared EC2 c8i-flex.2xlarge
+(Xeon 6975P-C), pinned to logical CPU 2. Blood 0.0.26 (9278c48e) built
+both the baseline (01d7f64 with this harness) and optimized library (fc1bf06).
+Rust 1.98.1 built the Rattle harness above. The Android emulator was running.
+Small differences can fall within run-to-run variation.
+
+Median nanoseconds per publish without readers, using Node's default limits:
+
+| Workload | Baseline | Optimized |
+| --- | ---: | ---: |
+| One frame per group | 4133.30 | 111.82 |
+| Timestamped frame | 891.45 | 60.15 |
+
+Median nanoseconds per reader with Origin and Rattle polling:
+
+| Readers | Workload | Baseline | Optimized | Rattle |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Frame | 65.68 | 52.49 | 55.05 |
+| 1 | Group | 226.41 | 113.23 | 93.24 |
+| 16 | Frame | 8.03 | 6.24 | 13.80 |
+| 16 | Group | 19.87 | 12.88 | 23.29 |
+| 256 | Frame | 3.94 | 3.85 | 10.74 |
+| 256 | Group | 7.14 | 5.74 | 18.59 |
+| 4096 | Frame | 3.84 | 3.75 | 10.56 |
+| 4096 | Group | 6.20 | 5.35 | 18.47 |
