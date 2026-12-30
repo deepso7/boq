@@ -689,12 +689,20 @@ priv fn sess_outranks(a: Rank, b: Rank) -> bool {
     if a.order == .Descending { a.key > b.key } else { a.key < b.key }
 }
 
-/// The next group to write: from the subscription with the highest priority,
-/// equals in turn, its most urgent.
-priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
-    let best: Option<Pick> = .None
+/// Only a write with room can free a slot by finishing a trailer.
+priv fn sess_pick_write(s: Session, o: Origin, cap: u64) -> Option<Pick> {
     let available = sess_writer_count(s) < cap
     if (!available || s.uni_blocked) && sess_credit_trailer(s) is .Some(p) { return .Some(p) }
+    sess_pick_priority(s, o, available)
+}
+
+/// Reclamation needs the highest runnable priority even when a trailer is queued.
+priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
+    sess_pick_priority(s, o, sess_writer_count(s) < cap)
+}
+
+priv fn sess_pick_priority(s: Session, o: Origin, available: bool) -> Option<Pick> {
+    let best: Option<Pick> = .None
     for vi in 0..s.serves.len() {
         if best is .Some(b) {
             let (p, q) = (s.serves[vi].opts.priority, s.serves[b.serve].opts.priority)

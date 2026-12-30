@@ -1474,3 +1474,40 @@ test "lite-07 a pending trailer frees writer credit without displacing another p
     sim_run(mut s)?
     assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == a }) == 2
 }
+
+test "lite-07 stalled media reclamation follows priority even with a runnable trailer" {
+    let s = sim_new([NodeConfig { max_active_writers: 2 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let mid = sim_publish(mut s, 0, "mid")?
+    let high = sim_publish(mut s, 0, "high")?
+    let low = sim_publish(mut s, 0, "low")?
+    sim_run(mut s)?
+    let m = sim_subscribe(mut s, 1, 0, "mid", SubscribeUpdate { priority: 4, ..VIDEO })?
+    let h = sim_subscribe(mut s, 1, 0, "high", SubscribeUpdate { priority: 8, ..VIDEO })?
+    let _ = sim_subscribe(mut s, 1, 0, "low", VIDEO)?
+    sim_run(mut s)?
+    let active = s.nodes[0].begin_group(high, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(active, "first")?
+    let _ = sim_group(mut s, 0, mid, 1, ["start"])?
+    sim_run(mut s)?
+
+    // Only the priority-4 payload is outstanding. Its trailer needs room.
+    s.link.conns[0].paused = true
+    s.nodes[0].config.media_send_cap = .Some(wire07_group(m, 2, ["data"], false)?.len())
+    let _ = sim_group(mut s, 0, mid, 2, ["data"])?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].ended
+    let _ = s.nodes[0].publish_frame(active, "urgent")?
+    let _ = sim_group(mut s, 0, low, 1, ["waiting"])?
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+    assert sim_resets(s, 0, 0).is_empty()
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    // The urgent writer used the reclaimed room before the subscriber resumed.
+    s.link.at = 0
+    let stream = s.nodes[0].sessions[0].serves[1].writers[0].stream
+    assert (s.link.send_buffered(0, stream) ?? 0) > 0
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 1, h) == ["1:first", "1:urgent"]
+}

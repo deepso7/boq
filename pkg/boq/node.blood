@@ -2038,7 +2038,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     }
     let left = std.num.min(n.config.peer_tick_budget, room)
     while left > 0 && !n.sessions[si].lost {
-        let .Some(pick) = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers) else { return }
+        let .Some(pick) = sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers) else { return }
         n.turn += 1
         n.sessions[si].serves[pick.serve].turn = n.turn
         let wi = pick.index
