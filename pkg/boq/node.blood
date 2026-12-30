@@ -23,6 +23,7 @@ pub struct NodeConfig {
     /// Groups in flight per connection. Additional groups wait for a writer.
     pub max_active_writers: u64 = 16
     /// Stop admitting media at this connection-wide occupancy. Drivers reserve space for control.
+    /// The relay driver treats std.u64.MAX as automatic, based on max_finished_bytes.
     pub media_send_cap: u64 = std.u64.MAX
     pub write_chunk_bytes: u64 = 16_384
     /// What one connection may read, and write of groups, per pump.
@@ -1949,20 +1950,9 @@ priv fn node_settle_writers<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) 
                 continue
             }
             if queued {
-                let (conn, stream) = (n.sessions[si].conn, n.sessions[si].serves[vi].writers[wi].stream)
-                let took = l.write(conn, stream, n.sessions[si].serves[vi].writers[wi].head.view_of()) catch {
-                    error => {
-                        node_write_failed(mut n, si, stream, error)
-                        if n.sessions[si].lost { return }
-                        continue
-                    },
-                }
-                n.sessions[si].serves[vi].writers[wi].head_at = took
-                if took < n.sessions[si].serves[vi].writers[wi].head.len() {
-                    n.sessions[si].serves[vi].writers[wi].blocked = true
-                    wi += 1
-                    continue
-                }
+                // GROUP_END needs media room. Leave it for node_write_group.
+                wi += 1
+                continue
             }
             // Another writer takes this index.
             node_finish_group(mut n, mut l, si, vi, wi)

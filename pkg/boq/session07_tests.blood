@@ -1240,6 +1240,10 @@ test "lite-07 continuation ends with a group that never gets to its first frame"
     let _ = s.nodes[0].publish_frame(g, "c")?
     s.nodes[0].finish_group(g)?
     sim_run(mut s)?
+    // The empty continuation still owes GROUP_END, which needs media room.
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+    s.nodes[0].config.media_send_cap = std.u64.MAX
+    sim_run(mut s)?
     assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
     let got = hear07_groups(mut s, 0, 9, 0)?
     assert got.len() == 2
