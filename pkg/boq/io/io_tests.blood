@@ -102,6 +102,15 @@ test "batch pumps media before subsequent control from either initiator" {
     assert batch_before_read(mut batch, 8)
 }
 
+test "relay can buffer a large keyframe and finish all admitted media before an ACK" {
+    let limits = server_limits()
+    let node = RelayOptions {}.node
+    let room = media_cap(node, limits)
+    assert limits.stream_send_buffer > 524_288
+    assert room >= limits.stream_send_buffer
+    assert room <= node.max_finished_bytes
+}
+
 test "small connections reserve control space" {
     let limits = bquic.Limits { connection_send_buffer: 65_536, ..DEFAULT_LIMITS }
     assert media_cap(boq.NodeConfig {}, limits) == 49_152

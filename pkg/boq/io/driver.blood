@@ -44,10 +44,18 @@ priv fn media_cap(config: boq.NodeConfig, limits: bquic.Limits) -> u64 {
     std.num.min(config.media_send_cap, capacity - reserve)
 }
 
+priv fn relay_node_config() -> boq.NodeConfig {
+    let node = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS }
+    // Leave room for every admitted byte to finish before the next ACK.
+    // Otherwise finishing a burst can reset its first streams as old.
+    node.media_send_cap = node.max_finished_bytes
+    node
+}
+
 pub struct RelayOptions {
     /// Forward each incoming stream as data arrives. A publisher may finish
     /// its last stream first, leaving earlier streams waiting for payload.
-    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS }
+    pub node: boq.NodeConfig = relay_node_config()
     /// Overrides node.hop_id. If both are zero, listen picks a random identity.
     pub hop_id: u64 = 0
 }

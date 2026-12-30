@@ -115,6 +115,10 @@ pub fn MoqClientConfig.into_bquic(move c: MoqClientConfig) -> bquic.io.ClientCon
     bquic.io.ClientConfig { alpn: usable_alpns(move alpn, limits), trust, timeout, idle_timeout, limits }
 }
 
+priv fn server_limits() -> bquic.Limits {
+    bquic.Limits { stream_send_buffer: DEFAULT_LIMITS.stream_window, ..DEFAULT_LIMITS }
+}
+
 /// How to serve. It holds private keys, so it has to be used, by `ServerLink.listen` or `into_bquic`.
 pub struct MoqServerConfig {
     /// One alone is used whatever name a client asks for. Of several, each needs its `names`.
@@ -123,8 +127,9 @@ pub struct MoqServerConfig {
     pub alpn: Vec<str> = default_alpns()
     /// How long nothing may arrive before a connection ends.
     pub idle_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
-    /// What each client may send and open.
-    pub limits: bquic.Limits = DEFAULT_LIMITS
+    /// Buffer up to one stream window so a large keyframe can finish before
+    /// the relay starts another group. All streams share the connection cap.
+    pub limits: bquic.Limits = server_limits()
     pub max_connections: u64 = 10_000
 }
 
