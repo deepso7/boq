@@ -308,8 +308,8 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
 /// Origin reports each eviction once. Only visit the transport backlog when
 /// history actually changed, not on every read and writable notification.
 priv fn node_evictions(mut n: Node) {
+    if n.origin.evicted.is_empty() { return }
     let ids = n.origin.take_evicted()
-    if ids.is_empty() { return }
     n.detached.retain { id => !ids.contains(id) }
     for id in ids { let _ = n.ends.remove(id) }
     for si in 0..n.sessions.len() { sess_evictions(mut n.sessions[si], n.origin) }
@@ -386,9 +386,8 @@ pub fn Node.begin_group(mut n: Node, track: TrackId, key: u64, now: std.time.Ins
 
 /// Adds a whole frame, and returns its index in the group.
 pub fn Node.publish_frame(mut n: Node, group: GroupId, payload: [u8]) -> u64 fails { OriginError } {
-    let index = n.origin.begin_frame(group, payload.len())?
+    let index = origin_publish_frame(mut n.origin, group, payload, .None)?
     node_evictions(mut n)
-    n.origin.append_frame_bytes(group, payload)?
     index
 }
 
@@ -396,13 +395,8 @@ pub fn Node.publish_frame(mut n: Node, group: GroupId, payload: [u8]) -> u64 fai
 /// set_track_info. The first frame's time is the group's key, and time never runs
 /// backwards in a group, or that is InvalidCount.
 pub fn Node.publish_frame_at(mut n: Node, group: GroupId, payload: [u8], timestamp: u64) -> u64 fails { OriginError } {
-    let .Some(g) = n.origin.group(group) else { fail .Stale }
-    let last = g.key
-    for f in g.frames { last = f.timestamp ?? last }
-    if timestamp > MAX_TIMESTAMP07 || timestamp < last || (g.frames.is_empty() && timestamp != g.key) { fail .InvalidCount }
-    let index = n.origin.begin_frame_timed(group, payload.len(), .Some(timestamp))?
+    let index = origin_publish_frame(mut n.origin, group, payload, .Some(timestamp))?
     node_evictions(mut n)
-    n.origin.append_frame_bytes(group, payload)?
     index
 }
 

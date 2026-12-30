@@ -535,3 +535,128 @@ test "origin continues an incomplete group, but no other that ended" {
     assert o.group(g) is .Some(x) && x.state == .Complete && x.frames.len() == 2
     assert_accounting(o)
 }
+
+test "origin cached last_timestamp stays exact across untimed, release, resume, reopen, and errors" {
+    let o = Origin.new(OriginLimits { max_frame_bytes: 8 }, [0; 32])
+    let t = origin_track(mut o)?
+    let g = o.begin_group(t, 500, origin_time(0))?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 500
+
+    // Untimed first frame preserves key as the effective last timestamp.
+    assert o.begin_frame(g, 2)? == 0
+    o.append_frame_bytes(g, [1, 2])?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 500
+
+    // Timed partial frame updates last_timestamp and survives release + resume.
+    assert o.begin_frame_timed(g, 4, .Some(533))? == 1
+    o.append_frame_bytes(g, [3, 4])?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    origin_release_frame(mut o, g)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    origin_resume_frame(mut o, g)?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    o.append_frame_bytes(g, [5, 6])?
+
+    // Compaction via release_through keeps last_timestamp intact.
+    origin_release_through(mut o, g, 0)
+    origin_release_through(mut o, g, 1)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533 && x.released_frames == 2
+
+    // Untimed frame and rejected frames never overwrite last_timestamp.
+    assert o.begin_frame(g, 1)? == 2
+    o.append_frame_bytes(g, [7])?
+    assert (try o.begin_frame_timed(g, 99, .Some(900))) == .Err(.FrameTooLarge)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+
+    // Incomplete close + reopen preserves last_timestamp for subsequent fused publishes.
+    origin_close_group(mut o, g)?
+    assert (try o.begin_frame_timed(g, 1, .Some(900))) == .Err(.ClosedGroup)
+    assert o.group(g) is .Some(x) && x.last_timestamp == 533
+    origin_reopen_group(mut o, g)
+    assert (try origin_publish_frame(mut o, g, "a", .Some(532))) == .Err(.InvalidCount)
+    assert origin_publish_frame(mut o, g, "a", .Some(566))? == 3
+    assert origin_publish_frame(mut o, g, "b", .None)? == 4
+    assert o.group(g) is .Some(x) && x.last_timestamp == 566
+
+    o.abort_group(g)?
+    assert o.group(g) is .Some(x) && x.last_timestamp == 566
+    assert_accounting(o)
+}
+
+test "origin fused publish_frame preserves error order, empty frames, and eviction relocation" {
+    let o = Origin.new(OriginLimits { max_frame_bytes: 8, max_group_bytes: 120, max_frames_per_group: 4 }, [0; 32])
+    let t = origin_track(mut o)?
+    let stale = GroupId { slot: 99, gen: 1 }
+    // Stale beats InvalidCount.
+    assert (try origin_publish_frame(mut o, stale, "x", .Some(MAX_TIMESTAMP07 + 1))) == .Err(.Stale)
+
+    let g = o.begin_group(t, 100, origin_time(0))?
+    // Timestamp checks precede FrameTooLarge, IncompleteFrame, and ClosedGroup.
+    let huge: [u8; 16] = [0; 16]
+    assert (try origin_publish_frame(mut o, g, huge, .Some(101))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, "x", .Some(MAX_TIMESTAMP07 + 1))) == .Err(.InvalidCount)
+    assert origin_publish_frame(mut o, g, "", .Some(100))? == 0
+    assert o.total_bytes() == 0 && o.charged == 24
+    assert (try origin_publish_frame(mut o, g, huge, .Some(99))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, huge, .Some(100))) == .Err(.FrameTooLarge)
+
+    // Pending chunked frame: timestamp check uses its timestamp before IncompleteFrame.
+    assert o.begin_frame_timed(g, 4, .Some(150))? == 1
+    assert (try origin_publish_frame(mut o, g, "x", .Some(149))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, "x", .Some(150))) == .Err(.IncompleteFrame)
+    assert (try origin_publish_frame(mut o, g, "x", .None)) == .Err(.IncompleteFrame)
+    o.append_frame_bytes(g, [])?
+    o.append_frame_bytes(g, [1, 2, 3, 4])?
+    o.append_frame_bytes(g, [])?
+    assert o.total_bytes() == 4
+
+    o.finish_group(g)?
+    assert (try origin_publish_frame(mut o, g, "x", .Some(149))) == .Err(.InvalidCount)
+    assert (try origin_publish_frame(mut o, g, "x", .Some(150))) == .Err(.ClosedGroup)
+    assert (try origin_publish_frame(mut o, g, "x", .None)) == .Err(.ClosedGroup)
+    assert_accounting(o)
+
+    // Eviction under tight total budget relocates dense group index during fused publish and resume.
+    let tight = Origin.new(OriginLimits { max_total_bytes: 58 }, [1; 32])
+    let tt = origin_track(mut tight)?
+    let old = filled_group(mut tight, tt, 1)?
+    let cur = tight.begin_group(tt, 2, origin_time(2))?
+    assert (try origin_publish_frame(mut tight, cur, [9; 35], .Some(2))) == .Err(.BudgetExceeded)
+    assert tight.take_evicted().is_empty() && tight.total_bytes() == 2
+    assert tight.group(cur) is .Some(x) && x.last_timestamp == 2 && x.frames.is_empty()
+
+    assert origin_publish_frame(mut tight, cur, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], .Some(2))? == 0
+    assert tight.take_evicted() == [old]
+    assert tight.total_bytes() == 10 && tight.charged == 34
+    assert tight.track_largest(tt) == .Some(Position { group: 2, frame: 0 })
+    let .Some(slice) = tight.frame_slice(cur, 0, 0, 10) else { fail NotFound {} }
+    assert slice == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert_accounting(tight)
+
+    // Resume exercises both the no-eviction fast path and eviction with dense relocation.
+    let res = Origin.new(OriginLimits { max_total_bytes: 82 }, [2; 32])
+    let video = origin_track(mut res)?
+    let .Some(b) = res.find_broadcast(Path.empty()) else { fail NotFound {} }
+    let audio = res.ensure_track(b, "audio")?
+    let old2 = filled_group(mut res, video, 1)?
+    let other = res.begin_group(audio, 1, origin_time(1))?
+    assert res.begin_frame(other, 4)? == 0
+    res.append_frame_bytes(other, [1])?
+    origin_release_frame(mut res, other)
+    let cur2 = res.begin_group(video, 2, origin_time(2))?
+    assert res.begin_frame_timed(cur2, 7, .Some(2))? == 0
+    res.append_frame_bytes(cur2, [1])?
+    origin_release_frame(mut res, cur2)
+    assert res.take_evicted().is_empty()
+    // Fits without eviction (76 + 3 = 79 <= 82).
+    origin_resume_frame(mut res, other)?
+    assert res.take_evicted().is_empty()
+    // Exceeds budget (79 + 6 = 85 > 82): evicts old2 at index 0 and relocates cur2.
+    origin_resume_frame(mut res, cur2)?
+    assert res.take_evicted() == [old2]
+    res.append_frame_bytes(cur2, [2, 3, 4, 5, 6, 7])?
+    assert res.group(cur2) is .Some(x) && x.last_timestamp == 2
+    let .Some(s2) = res.frame_slice(cur2, 0, 0, 10) else { fail NotFound {} }
+    assert s2 == [1, 2, 3, 4, 5, 6, 7]
+    assert_accounting(res)
+}
