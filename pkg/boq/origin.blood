@@ -546,29 +546,12 @@ priv fn Group.pending(g: Group) -> bool {
     f.received < f.declared_size
 }
 
-@derive(Copy)
-priv struct FrameCheck {
-    priv track: TrackId
-    priv index: u64
-    priv start: u64
-    priv cost: u64
-}
-
-@derive(Copy)
-priv struct FramePrep {
-    priv group: u64
-    priv track: u64
-    priv index: u64
-    priv start: u64
-    priv cost: u64
-}
-
 priv fn Group.check_frame(
     g: Group,
     limits: OriginLimits,
     declared_size: u64,
     check_timestamp: Option<u64>,
-) -> FrameCheck fails { OriginError } {
+) -> TrackId fails { OriginError } {
     if check_timestamp is .Some(ts) {
         if ts > MAX_TIMESTAMP07 || ts < g.last_timestamp || (g.frames.is_empty() && ts != g.key) {
             fail .InvalidCount
@@ -579,38 +562,21 @@ priv fn Group.check_frame(
     let index = g.frames.len()
     if index >= limits.max_frames_per_group { fail .TooManyFrames }
     if declared_size > limits.max_frame_bytes { fail .FrameTooLarge }
-    let start = g.bytes.len()
     let free = limits.max_group_bytes - g.charged - g.released_bytes
     if free < FRAME_COST || declared_size > free - FRAME_COST { fail .GroupTooLarge }
-    FrameCheck { track: g.track, index, start, cost: declared_size + FRAME_COST }
+    g.track
 }
 
 priv fn Group.push_frame(
-    mut g: Group,
-    start: u64,
-    declared_size: u64,
-    timestamp: Option<u64>,
-    cost: u64,
-) -> u64 {
-    g.frames.push(FrameSpan { start, declared_size, received: 0, timestamp })
+    mut g: Group, declared_size: u64, timestamp: Option<u64>, payload: [u8],
+) -> (u64, u64) {
+    let index = g.frames.len()
+    let start = g.bytes.len()
+    if !payload.is_empty() { g.bytes.push_bytes(payload) }
+    g.frames.push(FrameSpan { start, declared_size, received: payload.len(), timestamp })
     if timestamp is .Some(ts) { g.last_timestamp = ts }
-    g.charged += cost
-    g.key
-}
-
-priv fn Group.push_whole_frame(
-    mut g: Group,
-    start: u64,
-    payload: [u8],
-    timestamp: Option<u64>,
-    cost: u64,
-) -> u64 {
-    let size = payload.len()
-    if size > 0 { g.bytes.push_bytes(payload) }
-    g.frames.push(FrameSpan { start, declared_size: size, received: size, timestamp })
-    if timestamp is .Some(ts) { g.last_timestamp = ts }
-    g.charged += cost
-    g.key
+    g.charged += declared_size + FRAME_COST
+    (g.key, index)
 }
 
 priv fn Group.append_bytes(mut g: Group, chunk: [u8]) fails { OriginError } {
@@ -647,17 +613,21 @@ priv fn Track.charge_frame(mut track: Track, cost: u64, key: u64, frame: u64) {
     orig07_update_largest(mut track, key, frame)
 }
 
-priv fn Origin.reserve_frame(
-    mut o: Origin,
-    id: GroupId,
-    declared_size: u64,
-    check_timestamp: Option<u64>,
-) -> FramePrep fails { OriginError } {
+// Local publishers supply the entire payload and enforce timestamp order.
+// Incoming streams reserve space first and validate timestamps in the decoder.
+priv fn Origin.add_frame(
+    mut o: Origin, id: GroupId, declared_size: u64, timestamp: Option<u64>, payload: [u8], local: bool,
+) -> u64 fails { OriginError } {
     let i = o.groups.resolve(id.slot, id.gen)?
-    let check = o.groups.data[i].check_frame(o.limits, declared_size, check_timestamp)?
-    let t = o.tracks.resolve(check.track.slot, check.track.gen)?
-    let i = o.ensure_room(id, i, t, check.cost)?
-    FramePrep { group: i, track: t, index: check.index, start: check.start, cost: check.cost }
+    let track = o.groups.data[i].check_frame(o.limits, declared_size, if local { timestamp } else { .None })?
+    let t = o.tracks.resolve(track.slot, track.gen)?
+    let cost = declared_size + FRAME_COST
+    let i = o.ensure_room(id, i, t, cost)?
+    let (key, index) = o.groups.data[i].push_frame(declared_size, timestamp, payload)
+    o.tracks.data[t].charge_frame(cost, key, index)
+    o.charged += cost
+    o.received += payload.len()
+    index
 }
 
 pub fn Origin.begin_frame_timed(
@@ -666,11 +636,7 @@ pub fn Origin.begin_frame_timed(
     declared_size: u64,
     timestamp: Option<u64>,
 ) -> u64 fails { OriginError } {
-    let prep = o.reserve_frame(id, declared_size, .None)?
-    let key = o.groups.data[prep.group].push_frame(prep.start, declared_size, timestamp, prep.cost)
-    o.tracks.data[prep.track].charge_frame(prep.cost, key, prep.index)
-    o.charged += prep.cost
-    prep.index
+    o.add_frame(id, declared_size, timestamp, [], false)?
 }
 
 pub fn Origin.begin_frame(mut o: Origin, id: GroupId, declared_size: u64) -> u64 fails { OriginError } {
@@ -683,12 +649,7 @@ priv fn origin_publish_frame(
     payload: [u8],
     timestamp: Option<u64>,
 ) -> u64 fails { OriginError } {
-    let prep = o.reserve_frame(id, payload.len(), timestamp)?
-    let key = o.groups.data[prep.group].push_whole_frame(prep.start, payload, timestamp, prep.cost)
-    o.tracks.data[prep.track].charge_frame(prep.cost, key, prep.index)
-    o.charged += prep.cost
-    o.received += payload.len()
-    prep.index
+    o.add_frame(id, payload.len(), timestamp, payload, true)?
 }
 
 pub fn Origin.append_frame_bytes(mut o: Origin, id: GroupId, chunk: [u8]) fails { OriginError } {
