@@ -913,3 +913,58 @@ test "origin byte budget make_room evicts middle and boundary keys on a wrapped 
     o.finish_group(gmax)?
     assert_accounting(o)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn node_publish_churn_zero_alloc(
+    mut n: Node,
+    track: TrackId,
+    start_key: u64,
+    count: u64,
+    frames: u64,
+    payload: [u8],
+) fails { OriginError } {
+    for k in start_key..start_key + count {
+        let g = n.begin_group(track, k, origin_time(k))?
+        for _ in 0..frames {
+            let _ = n.publish_frame(g, payload)?
+        }
+        n.finish_group(g)?
+    }
+}
+
+test "node eviction drainage and buffer reuse avoid per-eviction allocation and trim bursts" {
+    let n = Node.new(NodeConfig {
+        role: .Relay,
+        origin_limits: OriginLimits { max_groups_per_track: 4 },
+    }, [7; 32])
+    let b = n.publish_broadcast(Path.parse("live")?)?
+    let t = n.ensure_track(b, "video")?
+    let payload: [u8; 1024] = [0x42; 1024]
+
+    // Warm up group slots, spare buffers, and the internal eviction list.
+    for k in 0..6u64 {
+        let g = n.begin_group(t, k, origin_time(k))?
+        for _ in 0..4u64 { let _ = n.publish_frame(g, payload)? }
+        n.finish_group(g)?
+    }
+    assert n.origin.evicted.is_empty() && n.origin.evicted.cap() > 0
+    node_publish_churn_zero_alloc(mut n, t, 6, 20, 4, payload)?
+
+    // A bulk withdrawal exceeding the retained capacity releases the oversized evicted list even with another broadcast live.
+    let n2 = Node.new(NodeConfig {
+        role: .Relay,
+        origin_limits: OriginLimits { max_groups_per_track: 512 },
+    }, [8; 32])
+    let keep = n2.publish_broadcast(Path.parse("keep")?)?
+    let _ = n2.ensure_track(keep, "video")?
+    let bulk = n2.publish_broadcast(Path.parse("bulk")?)?
+    let bt = n2.ensure_track(bulk, "video")?
+    for k in 0..300u64 {
+        let g = n2.begin_group(bt, k, origin_time(k))?
+        let _ = n2.publish_frame(g, [1, 2])?
+        n2.finish_group(g)?
+    }
+    n2.unpublish_broadcast(bulk)?
+    assert n2.origin.evicted.is_empty() && n2.origin.evicted.cap() == 0
+    assert n2.origin.spare_bytes.cap() == 0 && n2.origin.spare_frames.cap() == 0
+}

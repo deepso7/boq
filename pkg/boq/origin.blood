@@ -76,15 +76,16 @@ priv fn Slots.resolve<T>(s: Slots<T>, slot: u64, gen: u64) -> u64 fails { Origin
     s.slots[slot].index
 }
 
-priv fn Slots.erase<T>(mut s: Slots<T>, index: u64) fails { OriginError } {
+priv fn Slots.erase<T>(mut s: Slots<T>, index: u64) -> T fails { OriginError } {
     let slot = s.reverse.swap_remove(index) catch { NotFound {} => fail .Stale }
-    let _ = s.data.swap_remove(index) catch { NotFound {} => fail .Stale }
+    let value = s.data.swap_remove(index) catch { NotFound {} => fail .Stale }
     if index < s.data.len() { s.slots[s.reverse[index]].index = index }
     s.slots[slot].index = std.u64.MAX
     if s.slots[slot].gen < std.u64.MAX {
         s.slots[slot].gen += 1
         s.free.push(slot)
     }
+    move value
 }
 
 @derive(Copy, Eq, Show)
@@ -304,6 +305,9 @@ pub struct Origin {
     priv tracks: Slots<Track>
     priv groups: Slots<Group>
     priv evicted: Vec<GroupId>
+    priv spare_bytes: std.bytes.Bytes
+    priv spare_frames: Vec<FrameSpan>
+    priv borrower: Option<GroupId> = .None
     priv received: u64 = 0
     priv charged: u64 = 0
 }
@@ -319,6 +323,7 @@ pub fn Origin.new(limits: OriginLimits, seed: [u8; 32]) -> Origin {
         limits, track_key: std.crypto.SipKey.from_bytes(b),
         paths: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(a)),
         broadcasts: Slots.new(), tracks: Slots.new(), groups: Slots.new(), evicted: [],
+        spare_bytes: std.bytes.Bytes.new(), spare_frames: [],
     }
 }
 
@@ -516,6 +521,32 @@ pub fn Origin.groups_in_range(o: Origin, id: TrackId, start: Option<u64>, end: O
 /// Drain after begin_group, begin_frame or removal, before pumping readers.
 pub fn Origin.take_evicted(mut o: Origin) -> Vec<GroupId> { std.mem.take(mut o.evicted) }
 
+// One spare pair per origin. Only one live group may inherit buffers
+// larger than normal geometric growth would justify for its current data.
+// Recheck it only when a new group wants oversized storage.
+priv const MAX_SPARE_BYTES: u64 = 8 * 1024 * 1024
+priv const MAX_SPARE_FRAMES: u64 = 4096
+
+priv fn Origin.reuse(mut o: Origin, id: GroupId, i: u64, size: u64) {
+    if o.spare_bytes.cap() > size.saturating_mul(2) || o.spare_frames.cap() > 4 {
+        if o.borrower is .Some(prev) && o.group(prev) is .Some(g) {
+            if g.bytes.cap() > g.bytes.len().saturating_mul(2) ||
+                g.frames.cap() > std.num.max(4, g.frames.len().saturating_mul(2)) { return }
+        }
+        o.borrower = .Some(id)
+    }
+    o.groups.data[i].bytes = std.mem.take(mut o.spare_bytes)
+    o.groups.data[i].frames = std.mem.take(mut o.spare_frames)
+}
+
+priv fn origin_clear_evicted(mut o: Origin) {
+    if o.evicted.cap() > 256 || o.broadcasts.data.is_empty() {
+        o.evicted = []
+    } else {
+        o.evicted.clear()
+    }
+}
+
 priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
     let i = o.groups.resolve(id.slot, id.gen)?
     let track = o.groups.data[i].track
@@ -536,7 +567,13 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
     o.received -= o.groups.data[i].bytes.len()
     o.tracks.data[t].charged -= o.groups.data[i].charged
     o.charged -= o.groups.data[i].charged
-    o.groups.erase(i)?
+    let old = o.groups.erase(i)?
+    if old.bytes.cap() <= MAX_SPARE_BYTES && old.frames.cap() <= MAX_SPARE_FRAMES {
+        old.bytes.clear()
+        old.frames.clear()
+        o.spare_bytes = move old.bytes
+        o.spare_frames = move old.frames
+    }
     o.evicted.push(id)
 }
 
@@ -550,10 +587,12 @@ pub fn Origin.unannounce(mut o: Origin, id: BroadcastId) -> RemovedBroadcast fai
         let t = o.tracks.resolve(track.slot, track.gen)?
         let groups = o.groups_in_range(track, .None, .None)
         for group in groups { o.evict(group)? }
-        o.tracks.erase(t)?
+        let _ = o.tracks.erase(t)?
     }
     let _ = o.paths.remove(path.as_str())
-    o.broadcasts.erase(i)?
+    let _ = o.broadcasts.erase(i)?
+    o.spare_bytes = std.bytes.Bytes.new()
+    o.spare_frames = []
     RemovedBroadcast { id, path: move path }
 }
 
@@ -780,6 +819,9 @@ priv fn Origin.add_frame(
     let t = o.tracks.resolve(track.slot, track.gen)?
     let cost = declared_size + FRAME_COST
     let i = o.ensure_room(id, i, t, cost)?
+    if o.groups.data[i].frames.is_empty() && o.spare_frames.cap() > 0 {
+        o.reuse(id, i, payload.len())
+    }
     let (key, index) = o.groups.data[i].push_frame(declared_size, timestamp, payload)
     o.tracks.data[t].charge_frame(cost, key, index)
     o.charged += cost

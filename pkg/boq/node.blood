@@ -309,9 +309,11 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
 /// history actually changed, not on every read and writable notification.
 priv fn node_evictions(mut n: Node) {
     if n.origin.evicted.is_empty() { return }
-    let ids = n.origin.take_evicted()
-    n.detached.retain { id => !ids.contains(id) }
-    for id in ids { let _ = n.ends.remove(id) }
+    if !n.detached.is_empty() { n.detached.retain { id => n.origin.group(id).is_some() } }
+    if !n.ends.is_empty() {
+        for id in n.origin.evicted { let _ = n.ends.remove(id) }
+    }
+    origin_clear_evicted(mut n.origin)
     for si in 0..n.sessions.len() { sess_evictions(mut n.sessions[si], n.origin) }
 }
 
