@@ -69,6 +69,7 @@ priv fn Slots.add<T>(mut s: Slots<T>, move value: T) -> (u64, u64) {
     (slot, s.slots[slot].gen)
 }
 
+@inline
 priv fn Slots.resolve<T>(s: Slots<T>, slot: u64, gen: u64) -> u64 fails { OriginError } {
     if slot >= s.slots.len() || s.slots[slot].gen != gen || s.slots[slot].index == std.u64.MAX {
         fail .Stale
@@ -486,8 +487,8 @@ pub fn Origin.track_largest(o: Origin, id: TrackId) -> Option<Position> {
 }
 
 pub fn Origin.latest_group(o: Origin, id: TrackId) -> Option<GroupId> {
-    let .Some(t) = o.track(id) else { return .None }
-    t.latest_id
+    let .Ok(i) = try o.tracks.resolve(id.slot, id.gen) else { return .None }
+    o.tracks.data[i].latest_id
 }
 
 /// Inclusive bounds, ascending key order. Missing bounds are unbounded.

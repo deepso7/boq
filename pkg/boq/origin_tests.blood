@@ -968,3 +968,25 @@ test "node eviction drainage and buffer reuse avoid per-eviction allocation and 
     assert n2.origin.evicted.is_empty() && n2.origin.evicted.cap() == 0
     assert n2.origin.spare_bytes.cap() == 0 && n2.origin.spare_frames.cap() == 0
 }
+
+test "tiny groups cannot each inherit a large evicted buffer" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 4 }, [0; 32])
+    let t = origin_track(mut o)?
+    let payload: [u8; 4096] = [9; 4096]
+    for k in 0..4u64 {
+        let g = o.begin_group(t, k, origin_time(k))?
+        let _ = origin_publish_frame(mut o, g, payload, .Some(k))?
+        o.finish_group(g)?
+    }
+    let large: u64 = 0
+    for k in 4..8u64 {
+        let g = o.begin_group(t, k, origin_time(k))?
+        let _ = origin_publish_frame(mut o, g, [1], .None)?
+        let .Some(group) = o.group(g) else { fail NotFound {} }
+        if group.bytes.cap() >= payload.len() { large += 1 }
+        assert group.bytes.view_of() == [1] && group.last_timestamp == k
+        o.finish_group(g)?
+    }
+    assert large == 1
+    assert_accounting(o)
+}
