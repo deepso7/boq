@@ -2155,6 +2155,10 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             }
             if took < size {
                 n.sessions[si].serves[vi].writers[wi].blocked = true
+                // A blocked trailer can no longer free the slot this turn.
+                if n.sessions[si].serves[vi].writers[wi].ended {
+                    sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false)
+                }
                 return total
             }
             continue

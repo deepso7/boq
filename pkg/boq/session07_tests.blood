@@ -1437,3 +1437,40 @@ test "lite-07 pending GROUP_END survives writer contention and cache rollover" {
         assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == b }) == (if rollover { 1 } else { 2 })
     }
 }
+
+test "lite-07 a pending trailer frees writer credit without displacing another payload" {
+    let s = sim_new([NodeConfig { max_active_writers: 2 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let low = sim_publish(mut s, 0, "a")?
+    let high = sim_publish(mut s, 0, "b")?
+    sim_run(mut s)?
+    let a = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let b = sim_subscribe(mut s, 1, 0, "b", SubscribeUpdate { priority: 8, ..VIDEO })?
+    sim_run(mut s)?
+    let first = s.nodes[0].begin_group(low, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(first, "one")?
+    sim_run(mut s)?
+    let second = s.nodes[0].begin_group(low, 2, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(second, "two")?
+    let _ = sim_group(mut s, 0, high, 1, ["start"])?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 2
+    // Fill the remaining room with the older group's last frame.
+    let tail = std.bytes.Bytes.new()
+    encode_frame_header07(mut tail, 4, .None, .None)?
+    s.nodes[0].config.media_send_cap = .Some(tail.len() + 4)
+    s.link.conns[0].paused = true
+    let _ = s.nodes[0].publish_frame(first, "last")?
+    s.nodes[0].finish_group(first)?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].ended
+    s.link.conns[0].paused = false
+    let _ = s.nodes[0].publish_frame(second, "more")?
+    let _ = sim_group(mut s, 0, high, 2, ["urgent"])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0).is_empty()
+    assert sim_frames(s, 1, b) == ["1:start", "2:urgent"]
+    s.nodes[0].finish_group(second)?
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == a }) == 2
+}

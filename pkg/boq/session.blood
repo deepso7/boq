@@ -587,33 +587,47 @@ priv fn sess_writer_count(s: Session) -> u64 {
     count
 }
 
+/// When a subscription needs its first writer, finish a runnable GROUP_END
+/// before taking a slot from any other stream.
+priv fn sess_credit_trailer(s: Session) -> Option<Pick> {
+    if s.serves.len() < 2 { return .None }
+    for v in s.serves {
+        if !v.ok_sent || v.queue.is_empty() || !v.writers.is_empty() { continue }
+        for vi in 0..s.serves.len() {
+            for wi in 0..s.serves[vi].writers.len() {
+                let w = s.serves[vi].writers[wi]
+                if w.ended && !w.blocked { return .Some(Pick { serve: vi, queued: false, index: wi }) }
+            }
+        }
+        break
+    }
+    .None
+}
+
 /// Request one credit back for a starved track. Wait for MAX_STREAMS before
 /// displacing another writer, even if many pumps run in the meantime.
 priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64, stalled: bool) {
     if s.displaced || s.serves.len() < 2 || (!s.uni_blocked && sess_writer_count(s) < cap) { return }
+    if !stalled && sess_credit_trailer(s).is_some() { return }
     for v in s.serves {
         if !v.ok_sent || v.queue.is_empty() || !v.writers.is_empty() { continue }
-        let donor: Option<(u64, u64)> = .None
+        let donor: Option<u64> = .None
         let most = 0u64
         for i in 0..s.serves.len() {
             let priority = s.serves[i].opts.priority
             let count = s.serves[i].writers.len()
-            if count <= most || priority > v.opts.priority || (priority == v.opts.priority && count == 1) { continue }
-            let oldest: Option<u64> = .None
-            for j in 0..count {
-                let w = s.serves[i].writers[j]
-                // A runnable trailer frees its own slot on the next write.
-                if w.ended && !w.blocked && !stalled { continue }
-                if oldest is .Some(k) && !sess_outranks(sess_rank(s.serves[i], s.serves[i].writers[k].item.key), sess_rank(s.serves[i], w.item.key)) { continue }
-                oldest = .Some(j)
-            }
-            if oldest is .Some(j) {
-                most = count
-                donor = .Some((i, j))
+            if count > most && (priority < v.opts.priority || (priority == v.opts.priority && count > 1)) {
+                most = s.serves[i].writers.len()
+                donor = .Some(i)
             }
         }
-        let .Some((vi, wi)) = donor else { continue }
-        sess_drop_writer(mut s, mut o, vi, wi, .Old)
+        let .Some(vi) = donor else { continue }
+        let oldest = 0u64
+        for i in 1..most {
+            let (a, b) = (s.serves[vi].writers[oldest].item.key, s.serves[vi].writers[i].item.key)
+            if sess_outranks(sess_rank(s.serves[vi], a), sess_rank(s.serves[vi], b)) { oldest = i }
+        }
+        sess_drop_writer(mut s, mut o, vi, oldest, .Old)
         s.displaced = true
         return
     }
@@ -680,6 +694,7 @@ priv fn sess_outranks(a: Rank, b: Rank) -> bool {
 priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
     let best: Option<Pick> = .None
     let available = sess_writer_count(s) < cap
+    if (!available || s.uni_blocked) && sess_credit_trailer(s) is .Some(p) { return .Some(p) }
     for vi in 0..s.serves.len() {
         if best is .Some(b) {
             let (p, q) = (s.serves[vi].opts.priority, s.serves[b.serve].opts.priority)
