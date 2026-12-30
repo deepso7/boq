@@ -938,7 +938,7 @@ test "finished streams retain their reset handle until FIN is acknowledged" {
 test "a stalled media writer leaves room for another subscription reply" {
     let s = sim_pair()
     s.link.conns[0].connection_window = 65_536
-    s.nodes[0].config.media_send_cap = 49_152
+    s.nodes[0].config.media_send_cap = .Some(49_152)
     let a = sim_publish(mut s, 0, "a")?
     let _ = sim_publish(mut s, 0, "b")?
     let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
@@ -1033,7 +1033,7 @@ priv fn sim_stalled(a_opts: SubscribeUpdate, b_opts: SubscribeUpdate, finished: 
     let s = sim_pair()
     s.link.conns[0].connection_window = 65_536
     s.link.conns[0].window = 49_152
-    s.nodes[0].config.media_send_cap = 49_152
+    s.nodes[0].config.media_send_cap = .Some(49_152)
     let a = sim_publish(mut s, 0, "a")?
     let b = sim_publish(mut s, 0, "b")?
     let _ = sim_subscribe(mut s, 1, 0, "a", a_opts)?
@@ -1059,7 +1059,7 @@ priv fn sim_stalled(a_opts: SubscribeUpdate, b_opts: SubscribeUpdate, finished: 
 test "a full media budget does not hold back the FIN of a group written in full" {
     let s = sim_pair()
     s.link.conns[0].connection_window = 65_536
-    s.nodes[0].config.media_send_cap = 49_152
+    s.nodes[0].config.media_send_cap = .Some(49_152)
     let a = sim_publish(mut s, 0, "a")?
     let b = sim_publish(mut s, 0, "b")?
     let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?

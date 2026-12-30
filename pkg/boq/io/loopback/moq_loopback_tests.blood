@@ -305,8 +305,12 @@ priv fn check_network(scenario: Scenario)
     if scenario == .Backlog { limits.uni_streams = 256 }
     let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?).with_protocol(.Lite04).with_limits(limits)
     let options = boq.io.RelayOptions { hop_id: 77 }
-    // Exercise a 1.5 MiB transport backlog with a 2 MiB history ceiling.
-    if scenario == .Backlog { options.node.max_finished_bytes = 1_572_864 }
+    if scenario == .Backlog {
+        // Admit more than can finish to exercise reset-driven history trimming.
+        // With automatic admission, the stalled peer stops at the finished budget.
+        options.node.media_send_cap = .Some(3_145_728)
+        options.node.max_finished_bytes = 1_572_864
+    }
     let relay = boq.io.Relay.listen(std.sys.SocketAddr.localhost(0), move config, options)?
     defer relay.close()
     let n = Network { at: relay.local_address(), pem, limits, until: std.sys.Clock.now() + 20_000_000_000, path: boq.Path.parse("demo/clock")? }

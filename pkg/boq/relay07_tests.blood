@@ -666,3 +666,24 @@ test "lite-07 relay isolates subscriptions and updates exceeding 64 shared start
     assert got.len() == 1 && got[0].1.view_of() == wire07_group(0, 100, ["ok"], true)?.view_of()
     assert sim_resets(s, 0, 0).is_empty()
 }
+
+test "lite-07 relay waits for media room for GROUP_END at the exact payload boundary" {
+    let (s, track) = sim_relay07(RELAY, .Lite07, [.Lite07])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    let _ = sim_group(mut s, 1, track, 1, ["start"])?
+    sim_run(mut s)?
+    let cap = wire07_group(0, 2, ["a"], true)?.len() + wire07_group(0, 3, ["b"], false)?.len()
+    s.nodes[0].config.media_send_cap = .Some(cap)
+    s.nodes[0].config.max_finished_bytes = cap
+    s.link.conns[1].paused = true
+    let _ = sim_group(mut s, 1, track, 2, ["a"])?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 1, track, 3, ["b"])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 1).is_empty()
+    assert held_bytes(s, 1) == cap
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 2, 0) == ["1:start", "2:a", "3:b"]
+    assert sim_count(s, 2, { e => e is .GroupEnded { .. } }) == 3
+}

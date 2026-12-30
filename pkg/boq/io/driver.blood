@@ -38,24 +38,20 @@ priv fn ReadBatch.readable<L: boq.Link + ?Discard>(mut batch: ReadBatch, mut nod
     node.on_readable(conn, id, now)
 }
 
-priv fn media_cap(config: boq.NodeConfig, limits: bquic.Limits) -> u64 {
+priv fn media_cap(config: boq.NodeConfig, limits: bquic.Limits, role: boq.NodeRole) -> u64 {
     let capacity = limits.connection_send_buffer
     let reserve = std.num.min(262_144u64, capacity / 4)
-    std.num.min(config.media_send_cap, capacity - reserve)
-}
-
-priv fn relay_node_config() -> boq.NodeConfig {
-    let node = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS }
-    // Leave room for every admitted byte to finish before the next ACK.
-    // Otherwise finishing a burst can reset its first streams as old.
-    node.media_send_cap = node.max_finished_bytes
-    node
+    // Resolve the relay default only after the caller has set the finished
+    // budget. A zero budget still permits one stream to make progress.
+    let default_cap = if role == .Relay { std.num.max<u64>(1, config.max_finished_bytes) } else { std.u64.MAX }
+    let cap = config.media_send_cap ?? default_cap
+    std.num.min(cap, capacity - reserve)
 }
 
 pub struct RelayOptions {
     /// Forward each incoming stream as data arrives. A publisher may finish
     /// its last stream first, leaving earlier streams waiting for payload.
-    pub node: boq.NodeConfig = relay_node_config()
+    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS }
     /// Overrides node.hop_id. If both are zero, listen picks a random identity.
     pub hop_id: u64 = 0
 }
@@ -116,7 +112,7 @@ pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerCo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     let config = options.node
     if options.hop_id != 0 { config.hop_id = options.hop_id }
-    config.media_send_cap = media_cap(config, server_config.limits)
+    config.media_send_cap = .Some(media_cap(config, server_config.limits, .Relay))
     let link = ServerLink.listen(address, move server_config)?
     errdefer link.close()
     let node = new_node(config, .Relay)?
@@ -231,7 +227,7 @@ priv fn setup_fits(config: ClientSetup) -> bool {
 pub fn Client.connect(address: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
-    settings.media_send_cap = media_cap(settings, config.limits)
+    settings.media_send_cap = .Some(media_cap(settings, config.limits, .Client))
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
     let setup = take_setup(mut config)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)
@@ -241,7 +237,7 @@ pub fn Client.connect(address: str, move config: MoqClientConfig, options: Clien
 pub fn Client.connect_addr(address: std.sys.SocketAddr, name: str, move config: MoqClientConfig, options: ClientOptions) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, bquic.io.Native } fails { ConnectError } {
     let settings = options.node
-    settings.media_send_cap = media_cap(settings, config.limits)
+    settings.media_send_cap = .Some(media_cap(settings, config.limits, .Client))
     let node = new_node(settings, .Client) catch { e => fail .Transport(e) }
     let setup = take_setup(mut config)
     config.limits.stream_window = std.num.min(config.limits.stream_window, settings.origin_limits.max_track_bytes)

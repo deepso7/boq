@@ -128,6 +128,7 @@ priv struct Writer {
     stop: Option<u64> = .None
     /// Whether GROUP_END is written, or in head.
     ended: bool = false
+    retired: Option<u64> = .None
 }
 
 priv struct Finished {
@@ -481,7 +482,15 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
     let wi: u64 = 0
     while wi < s.serves[vi].writers.len() {
         let item = s.serves[vi].writers[wi].item
-        if sess_stale(item, sess_age_limit(s.serves[vi], item.key), o, now) {
+        let limit = sess_age_limit(s.serves[vi], item.key)
+        // A queued GROUP_END owns all remaining bytes. Cache eviction starts
+        // the same bounded drain as for a stream already awaiting its ACK.
+        let stale = if s.serves[vi].writers[wi].ended && o.group(item.group).is_none() {
+            let until = s.serves[vi].writers[wi].retired ?? now.saturating_add(DRAIN_GRACE_NS)
+            s.serves[vi].writers[wi].retired = .Some(until)
+            until <= now || (sess_expiry(item, limit) ?? std.u64.MAX) <= now
+        } else { sess_stale(item, limit, o, now) }
+        if stale {
             sess_drop_writer(mut s, mut o, vi, wi, .Old)
         } else {
             wi += 1
@@ -578,10 +587,28 @@ priv fn sess_writer_count(s: Session) -> u64 {
     count
 }
 
+/// When a subscription needs its first writer, finish a runnable GROUP_END
+/// before taking a slot from any other stream.
+priv fn sess_credit_trailer(s: Session) -> Option<Pick> {
+    if s.serves.len() < 2 { return .None }
+    for v in s.serves {
+        if !v.ok_sent || v.queue.is_empty() || !v.writers.is_empty() { continue }
+        for vi in 0..s.serves.len() {
+            for wi in 0..s.serves[vi].writers.len() {
+                let w = s.serves[vi].writers[wi]
+                if w.ended && !w.blocked { return .Some(Pick { serve: vi, queued: false, index: wi }) }
+            }
+        }
+        break
+    }
+    .None
+}
+
 /// Request one credit back for a starved track. Wait for MAX_STREAMS before
 /// displacing another writer, even if many pumps run in the meantime.
-priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64) {
+priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64, stalled: bool) {
     if s.displaced || s.serves.len() < 2 || (!s.uni_blocked && sess_writer_count(s) < cap) { return }
+    if !stalled && sess_credit_trailer(s).is_some() { return }
     for v in s.serves {
         if !v.ok_sent || v.queue.is_empty() || !v.writers.is_empty() { continue }
         let donor: Option<u64> = .None
@@ -662,11 +689,20 @@ priv fn sess_outranks(a: Rank, b: Rank) -> bool {
     if a.order == .Descending { a.key > b.key } else { a.key < b.key }
 }
 
-/// The next group to write: from the subscription with the highest priority,
-/// equals in turn, its most urgent.
-priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
-    let best: Option<Pick> = .None
+/// Only a write with room can free a slot by finishing a trailer.
+priv fn sess_pick_write(s: Session, o: Origin, cap: u64) -> Option<Pick> {
     let available = sess_writer_count(s) < cap
+    if (!available || s.uni_blocked) && sess_credit_trailer(s) is .Some(p) { return .Some(p) }
+    sess_pick_priority(s, o, available)
+}
+
+/// Reclamation needs the highest runnable priority even when a trailer is queued.
+priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
+    sess_pick_priority(s, o, sess_writer_count(s) < cap)
+}
+
+priv fn sess_pick_priority(s: Session, o: Origin, available: bool) -> Option<Pick> {
+    let best: Option<Pick> = .None
     for vi in 0..s.serves.len() {
         if best is .Some(b) {
             let (p, q) = (s.serves[vi].opts.priority, s.serves[b.serve].opts.priority)
