@@ -121,6 +121,136 @@ pub enum TrackDemand { Idle, Wanted, Live, Ended }
 @derive(Copy)
 priv struct GroupEntry { priv key: u64, priv id: GroupId }
 
+priv const EMPTY_GROUP_ENTRY: GroupEntry = GroupEntry { key: 0, id: GroupId { slot: 0, gen: 0 } }
+
+// Ordered circular buffer of a track's active groups, sorted strictly by key.
+// Capacity is always 0 or a power of two so logical indices map via bitmask.
+// Appends and front/near-front removals stay O(1) by shifting the shorter side.
+priv struct GroupIndex {
+    priv entries: Vec<GroupEntry>
+    priv head: u64 = 0
+    priv count: u64 = 0
+}
+
+priv fn group_index_new() -> GroupIndex {
+    GroupIndex { entries: [] }
+}
+
+priv fn group_index_len(g: GroupIndex) -> u64 { g.count }
+
+priv fn group_index_is_empty(g: GroupIndex) -> bool { g.count == 0 }
+
+priv fn group_index_at(g: GroupIndex, logical: u64) -> GroupEntry {
+    g.entries[(g.head + logical) & (g.entries.len() - 1)]
+}
+
+priv fn group_index_last(g: GroupIndex) -> Option<GroupEntry> {
+    if g.count == 0 { return .None }
+    .Some(group_index_at(g, g.count - 1))
+}
+
+priv fn group_index_grow(mut g: GroupIndex) {
+    let old_cap = g.entries.len()
+    let new_cap = if old_cap == 0 { 4 } else { old_cap * 2 }
+    let next = Vec.filled(new_cap, EMPTY_GROUP_ENTRY)
+    if old_cap > 0 {
+        let mask = old_cap - 1
+        for i in 0..g.count {
+            next[i] = g.entries[(g.head + i) & mask]
+        }
+    }
+    g.entries = move next
+    g.head = 0
+}
+
+priv fn group_index_lower_bound(g: GroupIndex, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = g.count
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if group_index_at(g, mid).key < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn group_index_insert_at(mut g: GroupIndex, pos: u64, entry: GroupEntry) {
+    if g.count == g.entries.len() { group_index_grow(mut g) }
+    let cap = g.entries.len()
+    let mask = cap - 1
+    if pos < g.count - pos {
+        let new_head = (g.head + cap - 1) & mask
+        for i in 0..pos {
+            g.entries[(new_head + i) & mask] = g.entries[(new_head + i + 1) & mask]
+        }
+        g.entries[(new_head + pos) & mask] = entry
+        g.head = new_head
+    } else {
+        let i = g.count
+        while i > pos {
+            g.entries[(g.head + i) & mask] = g.entries[(g.head + i - 1) & mask]
+            i -= 1
+        }
+        g.entries[(g.head + pos) & mask] = entry
+    }
+    g.count += 1
+}
+
+priv fn group_index_remove_at(mut g: GroupIndex, pos: u64) {
+    let cap = g.entries.len()
+    let mask = cap - 1
+    let tail = g.count - 1
+    if pos < tail - pos {
+        let i = pos
+        while i > 0 {
+            g.entries[(g.head + i) & mask] = g.entries[(g.head + i - 1) & mask]
+            i -= 1
+        }
+        g.head = (g.head + 1) & mask
+    } else {
+        for i in pos..tail {
+            g.entries[(g.head + i) & mask] = g.entries[(g.head + i + 1) & mask]
+        }
+    }
+    g.count = tail
+    if g.count == 0 { g.head = 0 }
+}
+
+priv fn group_index_find_entry(g: GroupIndex, key: u64, id: GroupId) -> Option<u64> {
+    if g.count == 0 { return .None }
+    let first = group_index_at(g, 0)
+    if first.key == key {
+        return if first.id == id { .Some(0) } else { .None }
+    }
+    if g.count == 1 { return .None }
+    let second = group_index_at(g, 1)
+    if second.key == key {
+        return if second.id == id { .Some(1) } else { .None }
+    }
+    if g.count == 2 { return .None }
+    let last_idx = g.count - 1
+    let last = group_index_at(g, last_idx)
+    if last.key == key {
+        return if last.id == id { .Some(last_idx) } else { .None }
+    }
+    if key < first.key || key > last.key { return .None }
+    let pos = group_index_lower_bound(g, key)
+    if pos < g.count {
+        let e = group_index_at(g, pos)
+        if e.key == key && e.id == id { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn group_index_remove_entry(mut g: GroupIndex, key: u64, id: GroupId) -> bool {
+    let .Some(pos) = group_index_find_entry(g, key, id) else { return false }
+    group_index_remove_at(mut g, pos)
+    true
+}
+
 pub struct Track {
     pub broadcast: BroadcastId
     pub name: str
@@ -134,7 +264,7 @@ pub struct Track {
     /// The highest key that was evicted.
     priv evicted_key: Option<u64> = .None
     priv charged: u64 = 0
-    priv groups: Vec<GroupEntry>
+    priv groups: GroupIndex
 }
 
 @derive(Copy, Eq, Show)
@@ -297,7 +427,7 @@ pub fn Origin.ensure_track(mut o: Origin, broadcast: BroadcastId, name: str) -> 
 // Only demand created by a peer can disappear when the last subscriber leaves.
 priv fn origin_prune_track(mut o: Origin, id: TrackId) {
     let .Ok(i) = try o.tracks.resolve(id.slot, id.gen) else { return }
-    if o.tracks.data[i].app_owned || o.tracks.data[i].subscriber_count != 0 || !o.tracks.data[i].groups.is_empty() { return }
+    if o.tracks.data[i].app_owned || o.tracks.data[i].subscriber_count != 0 || !group_index_is_empty(o.tracks.data[i].groups) { return }
     let b = o.tracks.data[i].broadcast
     let .Ok(bi) = try o.broadcasts.resolve(b.slot, b.gen) else { return }
     let _ = o.broadcasts.data[bi].tracks.remove(o.tracks.data[i].name)
@@ -309,7 +439,7 @@ priv fn origin_demand_track(mut o: Origin, broadcast: BroadcastId, name: str) ->
     let i = o.broadcasts.resolve(broadcast.slot, broadcast.gen)?
     if o.find_track(broadcast, name) is .Some(id) { return id }
     if o.broadcasts.data[i].tracks.len() >= o.limits.max_tracks_per_broadcast { fail .TooManyTracks }
-    let (slot, gen) = o.tracks.add(Track { broadcast, name: name.clone(), groups: [] })
+    let (slot, gen) = o.tracks.add(Track { broadcast, name: name.clone(), groups: group_index_new() })
     let id = TrackId { slot, gen }
     o.broadcasts.data[i].tracks.insert(name.clone(), id)
     id
@@ -361,16 +491,33 @@ pub fn Origin.track_largest(o: Origin, id: TrackId) -> Option<Position> {
 
 pub fn Origin.latest_group(o: Origin, id: TrackId) -> Option<GroupId> {
     let .Some(t) = o.track(id) else { return .None }
-    if t.groups.is_empty() { return .None }
-    .Some(t.groups[t.groups.len() - 1].id)
+    if group_index_last(t.groups) is .Some(entry) { .Some(entry.id) } else { .None }
 }
 
 /// Inclusive bounds, ascending key order. Missing bounds are unbounded.
 pub fn Origin.groups_in_range(o: Origin, id: TrackId, start: Option<u64>, end: Option<u64>) -> Vec<GroupId> {
     let ids: Vec<GroupId> = []
     let .Some(t) = o.track(id) else { return move ids }
-    for entry in t.groups {
-        if entry.key >= (start ?? 0) && entry.key <= (end ?? std.u64.MAX) { ids.push(entry.id) }
+    let n = group_index_len(t.groups)
+    if n == 0 { return move ids }
+    let lo = start ?? 0
+    let hi = end ?? std.u64.MAX
+    if lo > hi { return move ids }
+    let first_key = group_index_at(t.groups, 0).key
+    let last_key = group_index_at(t.groups, n - 1).key
+    if hi < first_key || lo > last_key { return move ids }
+    let idx = if start.is_none() || lo <= first_key {
+        0
+    } else if lo == last_key {
+        n - 1
+    } else {
+        group_index_lower_bound(t.groups, lo)
+    }
+    while idx < n {
+        let entry = group_index_at(t.groups, idx)
+        if entry.key > hi { break }
+        ids.push(entry.id)
+        idx += 1
     }
     ids
 }
@@ -382,12 +529,16 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
     let i = o.groups.resolve(id.slot, id.gen)?
     let track = o.groups.data[i].track
     let t = o.tracks.resolve(track.slot, track.gen)?
-    o.tracks.data[t].groups.retain { entry => entry.id != id }
-    if o.tracks.data[t].latest_key == .Some(o.groups.data[i].key) {
-        let count = o.tracks.data[t].groups.len()
-        o.tracks.data[t].latest_key = if count == 0 { .None } else { .Some(o.tracks.data[t].groups[count - 1].key) }
-    }
     let gone = o.groups.data[i].key
+    let removed = group_index_remove_entry(mut o.tracks.data[t].groups, gone, id)
+    assert removed
+    if o.tracks.data[t].latest_key == .Some(gone) {
+        o.tracks.data[t].latest_key = if group_index_last(o.tracks.data[t].groups) is .Some(entry) {
+            .Some(entry.key)
+        } else {
+            .None
+        }
+    }
     o.tracks.data[t].evicted_key = .Some(std.num.max(gone, o.tracks.data[t].evicted_key ?? 0))
     o.received -= o.groups.data[i].bytes.len()
     o.tracks.data[t].charged -= o.groups.data[i].charged
@@ -428,11 +579,12 @@ pub fn Origin.remove_by_owner(mut o: Origin, owner_conn: Option<u64>) -> Vec<Rem
 /// Which group begin_group would evict for a new key, if the track is full.
 priv fn origin_group_victim(o: Origin, track: TrackId, key: u64) -> Option<GroupId> {
     let .Some(t) = o.track(track) else { return .None }
-    if t.ended || t.groups.len() < o.limits.max_groups_per_track { return .None }
+    if t.ended || group_index_len(t.groups) < o.limits.max_groups_per_track { return .None }
     let victim: Option<GroupId> = .None
     let found_unpinned = false
     // Only older keys may yield their slot to this arrival.
-    for entry in t.groups {
+    for idx in 0..group_index_len(t.groups) {
+        let entry = group_index_at(t.groups, idx)
         if entry.key >= key { break }
         if victim.is_none() { victim = .Some(entry.id) }
         if o.group(entry.id) is .Some(g) && g.readers == 0 {
@@ -449,12 +601,20 @@ priv fn origin_group_victim(o: Origin, track: TrackId, key: u64) -> Option<Group
 pub fn Origin.begin_group(mut o: Origin, track: TrackId, key: u64, now: std.time.Instant) -> GroupId fails { OriginError } {
     let t = o.tracks.resolve(track.slot, track.gen)?
     if o.tracks.data[t].ended { fail .Ended }
-    let n = o.tracks.data[t].groups.len()
-    let pos: u64 = 0
-    for entry in o.tracks.data[t].groups {
-        if entry.key == key { fail .DuplicateGroup }
-        if entry.key > key { break }
-        pos += 1
+    let n = group_index_len(o.tracks.data[t].groups)
+    let pos: u64 = if n == 0 {
+        0
+    } else {
+        let last_key = group_index_at(o.tracks.data[t].groups, n - 1).key
+        if key > last_key {
+            n
+        } else if key == last_key {
+            fail .DuplicateGroup
+        } else {
+            let p = group_index_lower_bound(o.tracks.data[t].groups, key)
+            if p < n && group_index_at(o.tracks.data[t].groups, p).key == key { fail .DuplicateGroup }
+            p
+        }
     }
     if n >= o.limits.max_groups_per_track {
         // Never displace newer history with an already expired arrival.
@@ -466,8 +626,8 @@ pub fn Origin.begin_group(mut o: Origin, track: TrackId, key: u64, now: std.time
         track, key, created: now, frames: [], bytes: std.bytes.Bytes.new(), last_timestamp: key,
     })
     let id = GroupId { slot, gen }
-    o.tracks.data[t].groups.insert_copy(pos, GroupEntry { key, id }) catch { NotFound {} => fail .Stale }
-    if pos == o.tracks.data[t].groups.len() - 1 { o.tracks.data[t].latest_key = .Some(key) }
+    group_index_insert_at(mut o.tracks.data[t].groups, pos, GroupEntry { key, id })
+    if pos == group_index_len(o.tracks.data[t].groups) - 1 { o.tracks.data[t].latest_key = .Some(key) }
     o.tracks.data[t].demand = .Live
     id
 }
@@ -491,7 +651,8 @@ priv fn Origin.make_room(mut o: Origin, keep: GroupId, t: u64, local: u64, globa
     let on_track: u64 = 0
     for i in 0..o.tracks.data.len() {
         if global <= local && i != t { continue }
-        for entry in o.tracks.data[i].groups {
+        for idx in 0..group_index_len(o.tracks.data[i].groups) {
+            let entry = group_index_at(o.tracks.data[i].groups, idx)
             if entry.id == keep { continue }
             let .Some(g) = o.group(entry.id) else { fail .Stale }
             if g.state != .Aborted && o.tracks.data[i].latest_key == .Some(entry.key) { continue }

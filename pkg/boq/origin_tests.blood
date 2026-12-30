@@ -660,3 +660,339 @@ test "origin fused publish_frame preserves error order, empty frames, and evicti
     assert s2 == [1, 2, 3, 4, 5, 6, 7]
     assert_accounting(res)
 }
+
+priv fn assert_index_matches(idx: GroupIndex, expected: Vec<GroupEntry>) {
+    assert group_index_len(idx) == expected.len()
+    assert group_index_is_empty(idx) == expected.is_empty()
+    if expected.is_empty() {
+        assert group_index_last(idx).is_none()
+    } else {
+        let .Some(last) = group_index_last(idx) else { assert false; return }
+        let want = expected[expected.len() - 1]
+        assert last.key == want.key && last.id == want.id
+    }
+    for i in 0..expected.len() {
+        let got = group_index_at(idx, i)
+        assert got.key == expected[i].key && got.id == expected[i].id
+        assert group_index_lower_bound(idx, got.key) == i
+        assert group_index_find_entry(idx, got.key, got.id) == .Some(i)
+        // Stale generation at the same key/slot must not match.
+        let stale = GroupId { slot: got.id.slot, gen: got.id.gen + 1 }
+        assert group_index_find_entry(idx, got.key, stale).is_none()
+    }
+}
+
+test "group index handles wrap around growth and two sided middle shifts" {
+    let idx = group_index_new()
+    let expected: Vec<GroupEntry> = []
+    let next_gen: u64 = 1
+
+    // Fill to initial cap (4), pop front twice so head wraps, then append across wrap.
+    for k in [10u64, 20, 30, 40] {
+        let e = GroupEntry { key: k, id: GroupId { slot: k, gen: next_gen } }
+        group_index_insert_at(mut idx, group_index_len(idx), e)
+        expected.push(e)
+        next_gen += 1
+    }
+    assert_index_matches(idx, expected)
+    for _ in 0..2 {
+        assert group_index_remove_entry(mut idx, expected[0].key, expected[0].id)
+        let _ = expected.remove_copy(0)?
+    }
+    assert idx.head == 2
+    for k in [50u64, 60] {
+        let e = GroupEntry { key: k, id: GroupId { slot: k, gen: next_gen } }
+        group_index_insert_at(mut idx, group_index_len(idx), e)
+        expected.push(e)
+        next_gen += 1
+    }
+    assert_index_matches(idx, expected)
+
+    // Grow while wrapped (head == 2, count == 4 -> cap 8).
+    let g70 = GroupEntry { key: 70, id: GroupId { slot: 70, gen: next_gen } }
+    group_index_insert_at(mut idx, group_index_len(idx), g70)
+    expected.push(g70)
+    next_gen += 1
+    assert idx.head == 0 && idx.entries.len() == 8
+    assert_index_matches(idx, expected)
+
+    // Advance head to 6 so live elements straddle slots [6, 7, 0, 1, 2].
+    for _ in 0..6 {
+        let last_k = expected[expected.len() - 1].key + 10
+        assert group_index_remove_entry(mut idx, expected[0].key, expected[0].id)
+        let _ = expected.remove_copy(0)?
+        let e = GroupEntry { key: last_k, id: GroupId { slot: last_k, gen: next_gen } }
+        group_index_insert_at(mut idx, group_index_len(idx), e)
+        expected.push(e)
+        next_gen += 1
+    }
+    assert idx.head == 6
+    assert_index_matches(idx, expected)
+
+    // Insert near front (left shift, head wraps 6 -> 5) and prepend at 0 (5 -> 4).
+    let mid_left = GroupEntry { key: expected[1].key + 5, id: GroupId { slot: 1, gen: next_gen } }
+    let pos_left = group_index_lower_bound(idx, mid_left.key)
+    assert pos_left == 2
+    group_index_insert_at(mut idx, pos_left, mid_left)
+    expected.insert_copy(pos_left, mid_left)?
+    next_gen += 1
+    assert_index_matches(idx, expected)
+
+    let front = GroupEntry { key: 0, id: GroupId { slot: 2, gen: next_gen } }
+    group_index_insert_at(mut idx, 0, front)
+    expected.insert_copy(0, front)?
+    next_gen += 1
+    assert_index_matches(idx, expected)
+
+    // Insert near back (right shift across physical wrap boundary) while cap is full next.
+    let mid_right = GroupEntry { key: expected[expected.len() - 2].key + 5, id: GroupId { slot: 3, gen: next_gen } }
+    let pos_right = group_index_lower_bound(idx, mid_right.key)
+    group_index_insert_at(mut idx, pos_right, mid_right)
+    expected.insert_copy(pos_right, mid_right)?
+    next_gen += 1
+    assert group_index_len(idx) == 8
+    assert_index_matches(idx, expected)
+
+    // Remove near front (index 1, index 2), near back (len - 2, len - 1), and middle across wrap.
+    for target_pos in [1u64, 2, 4, 3, 0, 2, 0, 0] {
+        let victim = expected[target_pos]
+        // Wrong generation must fail to remove.
+        assert !group_index_remove_entry(mut idx, victim.key, GroupId { slot: victim.id.slot, gen: victim.id.gen + 99 })
+        assert group_index_remove_entry(mut idx, victim.key, victim.id)
+        let _ = expected.remove_copy(target_pos)?
+        assert_index_matches(idx, expected)
+    }
+    assert group_index_is_empty(idx) && idx.head == 0
+}
+
+test "group index matches sorted reference across pseudo random wrap and middle edits" {
+    let idx = group_index_new()
+    let model: Vec<GroupEntry> = []
+    let state: u64 = 0x9e3779b97f4a7c15
+    let next_gen: u64 = 1
+    for step in 0..400u64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let op = state % 10
+        if model.len() >= 16 || (!model.is_empty() && op < 4) {
+            // Exercise front (0), index 1, middle, and back removals.
+            let pos = if op == 0 {
+                0
+            } else if op == 1 && model.len() > 1 {
+                1
+            } else if op == 2 {
+                model.len() - 1
+            } else {
+                (state >> 8) % model.len()
+            }
+            let victim = model[pos]
+            assert group_index_remove_entry(mut idx, victim.key, victim.id)
+            let _ = model.remove_copy(pos)?
+        } else {
+            let key = if op == 9 && !model.is_empty() {
+                model[model.len() - 1].key + 1 + ((state >> 16) % 7)
+            } else {
+                (state >> 16) % 97
+            }
+            let pos = group_index_lower_bound(idx, key)
+            if pos < model.len() && model[pos].key == key {
+                assert group_index_at(idx, pos).key == key
+            } else {
+                let entry = GroupEntry { key, id: GroupId { slot: step, gen: next_gen } }
+                next_gen += 1
+                group_index_insert_at(mut idx, pos, entry)
+                model.insert_copy(pos, entry)?
+            }
+        }
+        assert_index_matches(idx, model)
+    }
+}
+
+test "origin wrapped ring supports ordered appends index 1 eviction and range queries" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 8 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Pin index 0 so steady-state evictions repeatedly remove index 1 across multiple wraps.
+    let pinned = filled_group(mut o, t, 10)?
+    o.pin_group(pinned)?
+    let live: Vec<GroupId> = [pinned]
+    for i in 1..8u64 {
+        let g = filled_group(mut o, t, 10 + i * 10)?
+        live.push(g)
+    }
+    assert o.take_evicted().is_empty()
+
+    for i in 8..40u64 {
+        let key = 10 + i * 10
+        let g = filled_group(mut o, t, key)?
+        let expected_evicted = live[1]
+        assert o.take_evicted() == [expected_evicted]
+        assert o.group(expected_evicted).is_none()
+        let _ = live.remove_copy(1)?
+        live.push(g)
+        assert o.latest_group(t) == .Some(g)
+        let .Some(track) = o.track(t) else { fail NotFound {} }
+        assert track.latest_key == .Some(key)
+    }
+
+    assert o.groups_in_range(t, .None, .None) == live
+    assert o.groups_in_range(t, .Some(10), .Some(10)) == [pinned]
+    assert o.groups_in_range(t, .Some(340), .Some(340)) == [live[1]]
+    assert o.groups_in_range(t, .Some(400), .Some(400)) == [live[7]]
+    assert o.groups_in_range(t, .Some(350), .Some(380)) == [live[2], live[3], live[4], live[5]]
+    assert o.groups_in_range(t, .Some(355), .Some(359)).is_empty()
+    assert o.groups_in_range(t, .Some(380), .Some(350)).is_empty()
+    assert o.groups_in_range(t, .Some(0), .Some(9)).is_empty()
+    assert o.groups_in_range(t, .Some(401), .None).is_empty()
+
+    // Duplicate detection at front, index 1, middle, and back must not evict anything.
+    for dup_key in [10u64, 340, 370, 400] {
+        assert (try o.begin_group(t, dup_key, origin_time(dup_key))) == .Err(.DuplicateGroup)
+        assert o.take_evicted().is_empty()
+    }
+    assert (try o.begin_group(t, 5, origin_time(5))) == .Err(.TooOld)
+    assert o.take_evicted().is_empty()
+    assert_accounting(o)
+}
+
+test "origin wrapped eviction respects pinned and receiving priority and out of order keys" {
+    let o = Origin.new(OriginLimits { max_groups_per_track: 4 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Wrap head first so index 0 sits at a non-zero physical slot.
+    for k in 1..6u64 { let _ = filled_group(mut o, t, k)? }
+    let _ = o.take_evicted()
+
+    // Replace with [10 (pinned), 20 (receiving), 30 (complete), 40 (complete)].
+    let g10 = filled_group(mut o, t, 10)?
+    o.pin_group(g10)?
+    let g20 = o.begin_group(t, 20, origin_time(20))?
+    let g30 = filled_group(mut o, t, 30)?
+    let g40 = filled_group(mut o, t, 40)?
+    let _ = o.take_evicted()
+
+    // Key 35 arrives out of order: skips pinned 10 and receiving 20, evicts finished 30 at index 2.
+    let g35 = filled_group(mut o, t, 35)?
+    assert o.take_evicted() == [g30]
+    assert o.groups_in_range(t, .None, .None) == [g10, g20, g35, g40]
+    assert o.latest_group(t) == .Some(g40)
+
+    // Key 25 arrives out of order: only 10 (pinned) and 20 (unpinned receiving) are older -> evicts 20 at index 1!
+    let g25 = o.begin_group(t, 25, origin_time(25))?
+    assert o.take_evicted() == [g20]
+    assert o.groups_in_range(t, .None, .None) == [g10, g25, g35, g40]
+    assert o.latest_group(t) == .Some(g40)
+
+    // Key 15 arrives out of order: only pinned 10 is older -> evicts pinned 10 at index 0!
+    let g15 = filled_group(mut o, t, 15)?
+    assert o.take_evicted() == [g10]
+    assert o.groups_in_range(t, .None, .None) == [g15, g25, g35, g40]
+    assert o.latest_group(t) == .Some(g40)
+
+    // Re-inserting evicted key 10 after a fresh slot reuse must keep old g10 stale.
+    let _ = filled_group(mut o, t, 50)?
+    assert o.take_evicted() == [g15]
+    assert o.group(g10).is_none() && o.group(g15).is_none()
+    assert (try o.finish_group(g20)) == .Err(.Stale)
+    assert (try o.unpin_group(g10)) == .Err(.Stale)
+    assert_accounting(o)
+}
+
+test "origin default 1024 group window wraps cleanly and updates latest on middle and back evictions" {
+    let o = Origin.new(OriginLimits { max_total_bytes: 1_000_000 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Push 2200 ordered groups so the 1024-entry circular index wraps more than twice.
+    for key in 0..2200u64 {
+        let g = o.begin_group(t, key, origin_time(key))?
+        o.finish_group(g)?
+        let evicted = o.take_evicted()
+        if key < 1024 {
+            assert evicted.is_empty()
+        } else {
+            assert evicted.len() == 1
+        }
+    }
+    let all = o.groups_in_range(t, .None, .None)
+    assert all.len() == 1024
+    let .Some(first) = o.group(all[0]) else { fail NotFound {} }
+    let .Some(last) = o.group(all[1023]) else { fail NotFound {} }
+    assert first.key == 1176 && last.key == 2199
+    assert o.latest_group(t) == .Some(all[1023])
+    assert o.groups_in_range(t, .Some(1176), .Some(1176)) == [all[0]]
+    assert o.groups_in_range(t, .Some(1700), .Some(1702)) == [all[524], all[525], all[526]]
+    assert o.groups_in_range(t, .Some(2199), .Some(std.u64.MAX)) == [all[1023]]
+
+    // Release a middle group and the back group directly to verify two-sided removal and latest fallback.
+    let mid = all[512]
+    let back = all[1023]
+    let prev_back = all[1022]
+    origin_release_group(mut o, mid)
+    assert o.take_evicted() == [mid]
+    assert o.groups_in_range(t, .Some(1688), .Some(1688)).is_empty()
+    assert o.latest_group(t) == .Some(back)
+
+    origin_release_group(mut o, back)
+    assert o.take_evicted() == [back]
+    assert o.latest_group(t) == .Some(prev_back)
+    let .Some(track) = o.track(t) else { fail NotFound {} }
+    assert track.latest_key == .Some(2198)
+    assert track.groups.entries.len() == 1024
+    assert o.groups_in_range(t, .None, .None).len() == 1022
+    assert_accounting(o)
+}
+
+test "origin byte budget make_room evicts middle and boundary keys on a wrapped ring" {
+    // 4 groups * 26 bytes (24 FRAME_COST + 2 payload) = 104 bytes.
+    let o = Origin.new(OriginLimits { max_groups_per_track: 4, max_track_bytes: 104, max_total_bytes: 104 }, [0; 32])
+    let t = origin_track(mut o)?
+
+    // Seed two uncharged groups first so subsequent evictions advance head past 0.
+    let seed1 = o.begin_group(t, 1, origin_time(1))?
+    o.finish_group(seed1)?
+    let seed2 = o.begin_group(t, 2, origin_time(2))?
+    o.finish_group(seed2)?
+
+    let g50 = o.begin_group(t, 50, origin_time(10))?
+    let _ = o.begin_frame(g50, 2)?
+    o.append_frame_bytes(g50, [3, 4])?
+    o.finish_group(g50)?
+
+    let g100 = o.begin_group(t, 100, origin_time(30))?
+    let _ = o.begin_frame(g100, 2)?
+    o.append_frame_bytes(g100, [5, 6])?
+    o.finish_group(g100)?
+
+    // Evict seed1 and seed2 so head advances to 2 and live slots wrap around cap 4.
+    let g200 = o.begin_group(t, 200, origin_time(35))?
+    o.finish_group(g200)?
+    let gmax = o.begin_group(t, std.u64.MAX, origin_time(40))?
+    let _ = o.begin_frame(gmax, 2)?
+    o.append_frame_bytes(gmax, [7, 8])?
+    assert o.take_evicted() == [seed1, seed2]
+
+    // Release g200 and prepend key 0 (created=20) so the wrapped ring holds [0, 50, 100, MAX].
+    origin_release_group(mut o, g200)
+    assert o.take_evicted() == [g200]
+    let g0 = o.begin_group(t, 0, origin_time(20))?
+    let _ = o.begin_frame(g0, 2)?
+    o.append_frame_bytes(g0, [1, 2])?
+    o.finish_group(g0)?
+
+    let .Some(wrapped) = o.track(t) else { fail NotFound {} }
+    assert wrapped.groups.head != 0
+    assert o.groups_in_range(t, .Some(0), .Some(0)) == [g0]
+    assert o.groups_in_range(t, .Some(std.u64.MAX), .Some(std.u64.MAX)) == [gmax]
+    assert (try o.begin_group(t, std.u64.MAX, origin_time(41))) == .Err(.DuplicateGroup)
+
+    // Another frame on gmax forces make_room to evict middle key 50 (oldest created time).
+    let _ = o.begin_frame(gmax, 2)?
+    assert o.take_evicted() == [g50]
+    assert o.groups_in_range(t, .None, .None) == [g0, g100, gmax]
+    assert o.groups_in_range(t, .Some(50), .Some(50)).is_empty()
+    assert o.latest_group(t) == .Some(gmax)
+    o.append_frame_bytes(gmax, [9, 10])?
+    o.finish_group(gmax)?
+    assert_accounting(o)
+}
