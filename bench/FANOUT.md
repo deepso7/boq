@@ -36,7 +36,7 @@ python3 "$boq/bench/compare_fanout.py" /tmp/boq_fanout --rattle ./rattle_fanout 
 ```
 
 
-For a paired comparison, pass `--baseline /path/to/old_binary` as well.
+For a paired comparison, pass `--rounds 12 --baseline /path/to/old_binary` as well.
 Build that binary using the same benchmark source with the earlier library.
 For each reader count the runner alternates execution order between rounds.
 Report median elapsed time divided by publishes and, for fanout, by readers.
@@ -54,9 +54,9 @@ The script needs Linux CPU affinity support. The Rattle binary is optional.
 
 ## Mito results
 
-[Six alternating rounds](fanout-mito.csv) on a shared EC2 c8i-flex.2xlarge
+[Twelve alternating rounds](fanout-mito.csv) on a shared EC2 c8i-flex.2xlarge
 (Xeon 6975P-C), pinned to logical CPU 2. Blood 0.0.26 (9278c48e) built
-both the baseline (01d7f64 with this harness) and optimized library (fc1bf06).
+both the baseline (01d7f64 with this harness) and optimized library (716b353).
 Rust 1.98.1 built the Rattle harness above. The Android emulator was running.
 Small differences can fall within run-to-run variation.
 
@@ -64,18 +64,18 @@ Median nanoseconds per publish without readers, using Node's default limits:
 
 | Workload | Baseline | Optimized |
 | --- | ---: | ---: |
-| One frame per group | 4133.30 | 111.82 |
-| Timestamped frame | 891.45 | 60.15 |
+| One frame per group | 5185.98 | 157.65 |
+| Timestamped frame | 1146.81 | 83.78 |
 
 Median nanoseconds per reader with Origin and Rattle polling:
 
 | Readers | Workload | Baseline | Optimized | Rattle |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | Frame | 65.68 | 52.49 | 55.05 |
-| 1 | Group | 226.41 | 113.23 | 93.24 |
-| 16 | Frame | 8.03 | 6.24 | 13.80 |
-| 16 | Group | 19.87 | 12.88 | 23.29 |
-| 256 | Frame | 3.94 | 3.85 | 10.74 |
-| 256 | Group | 7.14 | 5.74 | 18.59 |
-| 4096 | Frame | 3.84 | 3.75 | 10.56 |
-| 4096 | Group | 6.20 | 5.35 | 18.47 |
+| 1 | Frame | 93.77 | 72.54 | 79.75 |
+| 1 | Group | 315.68 | 151.70 | 135.02 |
+| 16 | Frame | 10.87 | 8.49 | 19.79 |
+| 16 | Group | 28.72 | 16.77 | 37.38 |
+| 256 | Frame | 4.45 | 4.75 | 14.70 |
+| 256 | Group | 7.34 | 8.27 | 21.35 |
+| 4096 | Frame | 5.29 | 5.29 | 17.56 |
+| 4096 | Group | 9.15 | 7.64 | 28.23 |
