@@ -1,0 +1,6 @@
+Package {
+    name: "boq_fanout"
+    entry: "boq_fanout.main"
+    caps: [.Clock, .Env, .Stdio, .Process]
+    deps: [Dep { name: "boq" }]
+}
