@@ -2208,12 +2208,15 @@ priv fn node_send_cap(n: Node) -> Option<u64> {
     .Some(std.num.min(share, n.config.media_send_cap ?? std.u64.MAX))
 }
 
-/// How much more media the transport may hold, and since when that is nothing.
+/// The soft share limits new writes. Only the per-connection cap can start
+/// the stall timer or justify reclaiming buffered streams.
 priv fn node_media_room<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, limit: Option<u64>) -> u64 {
     let .Some(cap) = limit else { return std.u64.MAX }
-    let room = cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
-    n.sessions[si].media_full_since = if room > 0 { .None } else { .Some(n.sessions[si].media_full_since ?? now.ns) }
-    room
+    let buffered = l.conn_send_buffered(n.sessions[si].conn)
+    n.sessions[si].media_full_since = if n.config.media_send_cap is .Some(hard) && buffered >= hard {
+        .Some(n.sessions[si].media_full_since ?? now.ns)
+    } else { .None }
+    cap.saturating_sub(buffered)
 }
 
 /// Whether the transport should first send some of what it has. Copies made any
@@ -2521,7 +2524,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
             node_act(mut n, mut l, si)
             room = node_media_room(mut n, mut l, si, now, cap)
         }
-        while stalled && room == 0 && node_reclaim_media(mut n, mut l, si) {
+        while stalled && n.sessions[si].media_full_since.is_some() && node_reclaim_media(mut n, mut l, si) {
             room = node_media_room(mut n, mut l, si, now, cap)
         }
     }
