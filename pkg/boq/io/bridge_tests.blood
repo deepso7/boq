@@ -1,0 +1,541 @@
+/// The connection between workers, without a server: that takes `bquic.io.Native`.
+namespace boq.io
+
+priv const TO_0: u64 = std.u64.MAX
+priv const TO_1: u64 = std.u64.MAX - 1
+priv const TO_2: u64 = std.u64.MAX - 2
+
+/// The first two workers of a relay.
+priv linear struct Pair {
+    hub: WorkerHub
+    a: WorkerPort
+    b: WorkerPort
+}
+
+priv fn new_pair() -> Pair {
+    let hub = WorkerHub.new(2)
+    let a = port_of(hub, 0)
+    let b = port_of(hub, 1)
+    Pair { hub, a, b }
+}
+
+priv fn close_pair(move p: Pair) {
+    let Pair { hub, a, b } = p
+    leave_workers(move a)
+    leave_workers(move b)
+    hub.close()
+}
+
+/// The first three.
+priv linear struct Trio {
+    hub: WorkerHub
+    a: WorkerPort
+    b: WorkerPort
+    c: WorkerPort
+}
+
+priv fn new_trio() -> Trio {
+    let hub = WorkerHub.new(3)
+    let a = port_of(hub, 0)
+    let b = port_of(hub, 1)
+    let c = port_of(hub, 2)
+    Trio { hub, a, b, c }
+}
+
+priv fn close_trio(move t: Trio) {
+    let Trio { hub, a, b, c } = t
+    leave_workers(move a)
+    leave_workers(move b)
+    leave_workers(move c)
+    hub.close()
+}
+
+/// All that a worker has to hear, up to the first `.None`.
+priv fn hear(mut p: WorkerPort) -> Vec<ServerEvent> {
+    let out: Vec<ServerEvent> = []
+    while next_bridge_event(mut p) is .Some(e) { out.push(e) }
+    out
+}
+
+priv fn read_all(mut p: WorkerPort, conn: u64, id: u64) -> (str, bool) fails { boq.LinkError } {
+    let out = std.bytes.Bytes.new()
+    let got = p.read(conn, id, mut out, std.u64.MAX)?
+    (out.to_str() ?? "?", got.fin)
+}
+
+priv fn open_with(mut p: WorkerPort, conn: u64, dir: boq.Dir, data: [u8]) -> u64 fails { boq.LinkError } {
+    let id = p.open(conn, dir)?
+    let _ = p.write(conn, id, data)?
+    id
+}
+
+/// How many streams a pipe still has a record of.
+priv fn kept(p: WorkerPort, conn: u64) -> u64 { p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => q.streams.len() } }
+
+test "worker streams have the numbers of QUIC and arrive whole" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let ids = [p.a.open(TO_1, .Bidi)?, p.a.open(TO_1, .Uni)?, p.b.open(TO_0, .Bidi)?, p.b.open(TO_0, .Uni)?, p.a.open(TO_1, .Bidi)?]
+    assert ids == [0, 2, 1, 3, 4]
+    // Nobody hears of a stream before there is something on it.
+    assert hear(mut p.a).is_empty() && hear(mut p.b).is_empty()
+    assert p.a.write(TO_1, 2, "ab")? == 2 && p.a.write(TO_1, 2, "cd")? == 2
+    p.a.finish(TO_1, 2)
+    assert p.a.write(TO_1, 2, "late")? == 0
+    assert hear(mut p.b) == [.Opened { conn: TO_0, id: 2, dir: .Uni }, .Readable { conn: TO_0, id: 2 }]
+    let part = std.bytes.Bytes.new()
+    assert p.b.read(TO_0, 2, mut part, 3)? == boq.Got { len: 3, fin: false }
+    assert p.a.send_buffered(TO_1, 2) == .Some(1) && p.a.conn_send_buffered(TO_1) == 1 && p.a.conn_unsent(TO_1) == 0
+    assert p.b.read(TO_0, 2, mut part, 3)? == boq.Got { len: 1, fin: true }
+    assert part.to_str()? == "abcd"
+    assert p.a.send_buffered(TO_1, 2) == .None && p.a.conn_send_buffered(TO_1) == 0
+    // Both ways on one stream.
+    let _ = p.a.write(TO_1, 0, "ask")?
+    p.a.finish(TO_1, 0)
+    assert hear(mut p.b) == [.Opened { conn: TO_0, id: 0, dir: .Bidi }, .Readable { conn: TO_0, id: 0 }]
+    assert read_all(mut p.b, TO_0, 0)? == ("ask", true)
+    let _ = p.b.write(TO_0, 0, "answer")?
+    p.b.finish(TO_0, 0)
+    assert hear(mut p.a) == [.Readable { conn: TO_1, id: 0 }]
+    assert read_all(mut p.a, TO_1, 0)? == ("answer", true)
+}
+
+test "the end of a stream counts as delivered only once it was read" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let id = p.a.open(TO_1, .Uni)?
+    p.a.finish(TO_1, id)
+    assert p.a.send_buffered(TO_1, id) == .Some(0)
+    assert read_all(mut p.b, TO_0, id)? == ("", true)
+    assert p.a.send_buffered(TO_1, id) == .None
+}
+
+test "any number of writes is one event" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let id = p.a.open(TO_1, .Uni)?
+    for _ in 0..5_000 { let _ = p.a.write(TO_1, id, "x")? }
+    assert hear(mut p.b).len() == 2
+    assert read_all(mut p.b, TO_0, id)?.0.len() == 5_000
+    // What was read already needs no event.
+    let _ = p.a.write(TO_1, id, "y")?
+    let _ = read_all(mut p.b, TO_0, id)?
+    assert hear(mut p.b).is_empty()
+}
+
+test "a pipe full of groups still carries requests" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let mib: Vec<u8> = [7u8 for _ in 0..1_048_576u64]
+    let ids: Vec<u64> = []
+    for _ in 0..3 {
+        let id = p.a.open(TO_1, .Uni)?
+        assert p.a.write(TO_1, id, mib)? == mib.len()
+        assert p.a.writable(TO_1, id)? == 0
+        ids.push(id)
+    }
+    assert p.a.conn_send_buffered(TO_1) == PIPE_MEDIA_BYTES
+    let late = p.a.open(TO_1, .Uni)?
+    assert p.a.write(TO_1, late, "group")? == 0
+    // A request, an announcement on a stream of its own, and the answer.
+    let ask = open_with(mut p.a, TO_1, .Bidi, "track?")?
+    let control = p.a.open(TO_1, .Uni)?
+    p.a.set_priority(TO_1, control, std.i64.MAX)
+    assert p.a.write(TO_1, control, mib)? == PIPE_CONTROL_WINDOW
+    assert read_all(mut p.b, TO_0, ask)? == ("track?", false)
+    assert p.b.write(TO_0, ask, "info")? == 4
+    assert read_all(mut p.a, TO_1, ask)? == ("info", false)
+    // One group is read, and those that wait hear of it: the reader's own first come, first served.
+    let _ = hear(mut p.a)
+    let _ = read_all(mut p.b, TO_0, ids[1])?
+    let heard = hear(mut p.a)
+    assert heard.contains(.Writable { conn: TO_1, id: late })
+    assert p.a.write(TO_1, late, "group")? == 5
+}
+
+test "all who wait for room get it in the end" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let mib: Vec<u8> = [7u8 for _ in 0..1_048_576u64]
+    let full: Vec<u64> = []
+    for _ in 0..3 { full.push(open_with(mut p.a, TO_1, .Uni, mib)?) }
+    let waiting: Vec<u64> = []
+    for _ in 0..200 {
+        let id = p.a.open(TO_1, .Uni)?
+        assert p.a.write(TO_1, id, "x")? == 0
+        waiting.push(id)
+    }
+    // A small read offers its room to few, and none of them has to take it.
+    let some = std.bytes.Bytes.new()
+    let _ = p.b.read(TO_0, full[0], mut some, 1_000)?
+    let told: Vec<ServerEvent> = hear(mut p.a)
+    assert told == [.Writable { conn: TO_1, id: waiting[0] }]
+    for id in full { let _ = read_all(mut p.b, TO_0, id)? }
+    told.append_move(hear(mut p.a))
+    for id in waiting { assert told.contains(.Writable { conn: TO_1, id }) }
+}
+
+test "a writer hears that room came back though none of its streams waits" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let data: Vec<u8> = [7u8 for _ in 0..200_000u64]
+    let id = open_with(mut p.a, TO_1, .Uni, data)?
+    assert p.a.conn_send_buffered(TO_1) == 200_000
+    let out = std.bytes.Bytes.new()
+    let _ = p.b.read(TO_0, id, mut out, 50_000)?
+    assert hear(mut p.a).is_empty()
+    let _ = p.b.read(TO_0, id, mut out, 100_000)?
+    assert hear(mut p.a) == [.Wake]
+    let _ = p.b.read(TO_0, id, mut out, 100_000)?
+    assert hear(mut p.a).is_empty()
+}
+
+test "groups that the other worker leaves unread are limited, and idle ones aren't" {
+    let p = new_pair()
+    defer close_pair(move p)
+    // Tracks that stay in one group for good.
+    for _ in 0..1_000 { let _ = open_with(mut p.a, TO_1, .Uni, "idle")? }
+    let ids: Vec<u64> = []
+    for _ in 0..PIPE_ENDING_STREAMS {
+        let id = open_with(mut p.a, TO_1, .Uni, "x")?
+        p.a.finish(TO_1, id)
+        p.a.forget(TO_1, id)
+        ids.push(id)
+    }
+    assert (try p.a.open(TO_1, .Uni)) == .Err(.StreamLimit)
+    assert p.a.open(TO_1, .Bidi)? == 0
+    // Events are no more than the streams there are.
+    assert hear(mut p.b).len() == 2 * (1_000 + PIPE_ENDING_STREAMS)
+    assert hear(mut p.a).is_empty()
+    assert read_all(mut p.b, TO_0, ids[0])? == ("x", true)
+    p.b.forget(TO_0, ids[0])
+    assert hear(mut p.a) == [.StreamsAvailable { conn: TO_1, dir: .Uni }]
+    let _ = p.a.open(TO_1, .Uni)?
+}
+
+test "resets reach the reader, and stops the writer, once" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let a = open_with(mut p.a, TO_1, .Uni, "lost")?
+    p.a.reset(TO_1, a, .Old)
+    p.a.forget(TO_1, a)
+    assert p.a.conn_send_buffered(TO_1) == 0
+    assert hear(mut p.b).len() == 2
+    assert (try read_all(mut p.b, TO_0, a)).err() == .Some(.StreamReset(0x34))
+    p.b.forget(TO_0, a)
+    let b = open_with(mut p.a, TO_1, .Uni, "unwanted")?
+    let _ = hear(mut p.b)
+    p.b.stop(TO_0, b, .Cancelled)
+    p.b.forget(TO_0, b)
+    assert p.a.conn_send_buffered(TO_1) == 0
+    assert hear(mut p.a) == [.Writable { conn: TO_1, id: b }]
+    assert (try p.a.write(TO_1, b, "more")) == .Err(.StreamStopped(1))
+    assert p.a.write(TO_1, b, "more")? == 0
+    p.a.reset(TO_1, b, .Cancelled)
+    p.a.forget(TO_1, b)
+    // An answer can be turned down before the question is sent.
+    let q = p.a.open(TO_1, .Bidi)?
+    p.a.stop(TO_1, q, .Cancelled)
+    let _ = p.a.write(TO_1, q, "only this")?
+    p.a.finish(TO_1, q)
+    p.a.forget(TO_1, q)
+    assert hear(mut p.b).len() == 2
+    assert read_all(mut p.b, TO_0, q)? == ("only this", true)
+    assert (try p.b.write(TO_0, q, "answer")) == .Err(.StreamStopped(1))
+    p.b.forget(TO_0, q)
+    // One that nobody heard of leaves nothing behind.
+    let c = p.a.open(TO_1, .Bidi)?
+    p.a.abandon(TO_1, c, .Internal)
+    p.a.forget(TO_1, c)
+    assert hear(mut p.b).is_empty()
+    assert kept(p.a, TO_1) == 0
+    assert (try p.a.writable(TO_1, a)) == .Err(.Unknown)
+}
+
+test "streams that both workers forgot leave nothing behind" {
+    let p = new_pair()
+    defer close_pair(move p)
+    for round in 0..3_000u64 {
+        let dir = if round % 2 == 0 { boq.Dir.Uni } else { boq.Dir.Bidi }
+        let id = open_with(mut p.a, TO_1, dir, "data")?
+        // Ended properly, or just forgotten by either.
+        if round % 3 == 0 { p.a.finish(TO_1, id) }
+        let _ = hear(mut p.b)
+        if round % 5 == 0 { let _ = read_all(mut p.b, TO_0, id)? }
+        if round % 7 == 0 { p.b.forget(TO_0, id) }
+        p.a.forget(TO_1, id)
+        let _ = hear(mut p.b)
+        p.b.forget(TO_0, id)
+        let _ = hear(mut p.a)
+        assert kept(p.a, TO_1) == 0
+        assert p.a.conn_send_buffered(TO_1) == 0
+    }
+    assert p.a.pipes.view_linear()[0].with_mutex { mut q =>
+        q.sides[0].open == [0, 0] && q.sides[0].ending == 0 && q.sides[0].waiting.is_empty() && q.index.is_empty()
+    }
+}
+
+test "groups given up while the pipe is full don't pile up" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let mib: Vec<u8> = [7u8 for _ in 0..1_048_576u64]
+    for _ in 0..3 { let _ = open_with(mut p.a, TO_1, .Uni, mib)? }
+    for _ in 0..1_000 {
+        let id = p.a.open(TO_1, .Uni)?
+        assert p.a.writable(TO_1, id)? == 0
+        p.a.reset(TO_1, id, .Old)
+        p.a.forget(TO_1, id)
+    }
+    assert kept(p.a, TO_1) == 3
+    assert p.a.pipes.view_linear()[0].with_mutex { mut q => q.sides[0].waiting.is_empty() }
+}
+
+test "what arrived before the end can be read, and the end is the last to be heard" {
+    let t = new_trio()
+    defer close_trio(move t)
+    let id = open_with(mut t.b, TO_0, .Uni, "last words")?
+    let other = open_with(mut t.c, TO_0, .Uni, "still here")?
+    leave_worker(t.b, TO_0)
+    let heard = hear(mut t.a)
+    assert heard.len() == 5
+    assert heard.contains(.Closed { conn: TO_1, cause: .Application { code: 0, reason: "" } })
+    assert (try t.a.open(TO_1, .Uni)) == .Err(.Closed)
+    assert read_all(mut t.a, TO_1, id)? == ("last words", false)
+    assert (try read_all(mut t.a, TO_1, id)).err() == .Some(.Closed)
+    leave_worker(t.a, TO_1)
+    assert (try t.a.open(TO_1, .Uni)) == .Err(.Unknown)
+    // The others go on.
+    assert read_all(mut t.a, TO_2, other)? == ("still here", false)
+    // Whoever ends it hears so too.
+    t.a.disconnect(TO_2, .ProtocolViolation, "bad")
+    assert hear(mut t.a) == [.Closed { conn: TO_2, cause: .Local }]
+    assert hear(mut t.a).is_empty()
+}
+
+test "workers are heard in turn" {
+    let t = new_trio()
+    defer close_trio(move t)
+    for _ in 0..20 { let _ = open_with(mut t.b, TO_0, .Uni, "flood")? }
+    let _ = open_with(mut t.c, TO_0, .Uni, "one")?
+    let first: Vec<u64> = []
+    for _ in 0..4 { if next_bridge_event(mut t.a) is .Some(.Opened { conn, .. } | .Readable { conn, .. }) { first.push(conn) } }
+    assert first.contains(TO_2)
+}
+
+test "a relay with one worker has nothing to hear" {
+    let hub = WorkerHub.new(1)
+    let port = port_of(hub, 0)
+    assert port.pipes.len_linear() == 0
+    assert next_bridge_event(mut port) == .None
+    leave_workers(move port)
+    hub.close()
+}
+
+/// Handles all that a worker hears, then lets its node work. Returns whether there was anything.
+priv fn turn(mut n: boq.Node, mut p: WorkerPort, now: std.time.Instant) -> bool {
+    let busy = false
+    while next_bridge_event(mut p) is .Some(e) {
+        busy = true
+        match e {
+            .Opened { conn, id, dir } => n.on_opened(conn, id, dir, now)
+            .Readable { conn, id } => n.on_readable(conn, id, now)
+            .Writable { conn, id } => n.on_writable(conn, id, now)
+            .StreamsAvailable { conn, dir } => n.on_streams_available(conn, dir, now)
+            _ => {}
+        }
+    }
+    n.pump(mut p, now) || busy
+}
+
+@derive(Copy)
+priv struct Received { frames: u64 = 0, bytes: u64 = 0, ended: u64 = 0, lost: u64 = 0 }
+
+priv fn count_received(mut n: boq.Node, mut r: Received) {
+    for e in n.take_events() {
+        match e {
+            .FrameReceived { size, .. } => {
+                r.frames += 1
+                r.bytes += size
+            }
+            .GroupEnded { .. } => { r.ended += 1 }
+            .SubscribeDrop { .. } | .SubCancelled { .. } => { r.lost += 1 }
+            _ => {}
+        }
+    }
+}
+
+priv fn worker_node(index: u64) -> boq.Node {
+    let n = boq.Node.new(boq.NodeConfig { role: .Relay, hop_id: 77, worker_index: index }, [index.to_u8() + 1; 32])
+    n.on_worker_connected(std.u64.MAX - (1 - index), std.time.Instant { ns: 1 })
+    n
+}
+
+test "nodes carry a track from worker to worker" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let (a, b) = (worker_node(0), worker_node(1))
+    let path = boq.Path.parse("live/a")?
+    let track = a.ensure_track(a.publish_broadcast(path)?, "video")?
+    let now = std.time.Instant { ns: 1_000_000_000 }
+    // The first worker writes all it has to say before the second even looks.
+    while a.pump(mut p.a, now) {}
+    for _ in 0..50 {
+        let _ = turn(mut a, mut p.a, now)
+        let _ = turn(mut b, mut p.b, now)
+    }
+    let _ = b.subscribe(TO_0, path, "video", 0, 60_000, .None, .None)?
+    for _ in 0..50 {
+        let _ = turn(mut a, mut p.a, now)
+        let _ = turn(mut b, mut p.b, now)
+    }
+    let r = Received {}
+    let frame: Vec<u8> = [9u8 for _ in 0..100_000u64]
+    // More than the pipe holds, in groups that overlap.
+    for key in 0..100u64 {
+        now.ns += 1_000_000
+        let g = a.begin_group(track, key, now)?
+        for _ in 0..3 { let _ = a.publish_frame(g, frame)? }
+        a.finish_group(g)?
+        for _ in 0..20 {
+            let _ = turn(mut a, mut p.a, now)
+            let _ = turn(mut b, mut p.b, now)
+            count_received(mut b, mut r)
+        }
+    }
+    let rounds = 0u64
+    while turn(mut a, mut p.a, now) || turn(mut b, mut p.b, now) || rounds < 10 {
+        count_received(mut b, mut r)
+        rounds += 1
+        assert rounds < 10_000
+    }
+    count_received(mut b, mut r)
+    assert r.lost == 0
+    assert r.ended == 100 && r.frames == 300
+    assert r.bytes == 30_000_000
+    assert p.a.conn_send_buffered(TO_1) == 0
+}
+
+/// The byte at a place in a stream.
+priv fn pattern(id: u64, at: u64) -> u8 { ((id * 31 + at * 7 + at / 251) % 256).to_u8() }
+
+@derive(Copy)
+priv struct Flow { id: u64, at: u64 = 0, size: u64 }
+
+/// Writes `count` streams of many sizes, some at a time, and ends with an empty one. Only a full pipe makes it wait,
+/// and only what the reader does ends that. False if that never came.
+priv fn send_flows(mut p: WorkerPort, conn: u64, count: u64, until: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { boq.LinkError } {
+    let flows: Vec<Flow> = []
+    let opened = 0u64
+    let refused = false
+    let blocked: Set<u64> = Set.new()
+    let buf: Vec<u8> = []
+    while opened < count || !flows.is_empty() {
+        if std.sys.Clock.now() >= until { return false }
+        while next_bridge_event(mut p) is .Some(e) {
+            match e {
+                .Writable { id, .. } => { let _ = blocked.remove(id) }
+                .StreamsAvailable { .. } => { refused = false }
+                _ => {}
+            }
+        }
+        while flows.len() < 40 && opened < count && !refused {
+            match try p.open(conn, .Uni) {
+                .Ok(id) => {
+                    flows.push(Flow { id, size: (opened * 7_919) % 300_000 })
+                    opened += 1
+                }
+                .Err(.StreamLimit) => { refused = true }
+                .Err(e) => fail e
+            }
+        }
+        let moved = false
+        let i = 0u64
+        while i < flows.len() {
+            let (id, at, size) = (flows[i].id, flows[i].at, flows[i].size)
+            if blocked.contains(id) {
+                i += 1
+                continue
+            }
+            moved = true
+            let len = std.num.min<u64>(size - at, 1 + (at * 13 + id * 977) % 65_536)
+            buf.clear()
+            for k in at..at + len { buf.push(pattern(id, k)) }
+            let took = p.write(conn, id, buf)?
+            flows[i].at += took
+            if took < len { blocked.insert(id) }
+            if flows[i].at == size {
+                p.finish(conn, id)
+                p.forget(conn, id)
+                let _ = try flows.swap_remove(i)
+                continue
+            }
+            i += 1
+        }
+        if !moved || refused { let _ = try std.tasks.sleep(std.time.nanos(20_000)) }
+    }
+    true
+}
+
+/// Reads until `count` streams have ended, checking each byte. Returns how many bytes came, or `.None` if time ran out
+/// or something was wrong.
+priv fn receive_flows(mut p: WorkerPort, conn: u64, count: u64, until: u64) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks } fails { boq.LinkError } {
+    let at: Map<u64, u64> = Map.new()
+    let total = 0u64
+    let ended = 0u64
+    let out = std.bytes.Bytes.new()
+    while ended < count {
+        if std.sys.Clock.now() >= until { return .None }
+        let .Some(e) = next_bridge_event(mut p) else {
+            let _ = try std.tasks.sleep(std.time.nanos(20_000))
+            continue
+        }
+        match e {
+            .Opened { id, .. } => at.insert(id, 0)
+            .Readable { id, .. } => loop {
+                let .Some(from) = at.get_cloned(id) else { break }
+                out.clear()
+                let got = p.read(conn, id, mut out, 1 + (from * 17 + id * 501) % 100_000)?
+                let data = out.view_of()
+                for k in 0..data.len() { if data[k] != pattern(id, from + k) { return .None } }
+                total += got.len
+                at.insert(id, from + got.len)
+                if got.fin {
+                    p.forget(conn, id)
+                    let _ = at.remove(id)
+                    ended += 1
+                    break
+                }
+                if got.len == 0 { break }
+            }
+            _ => {}
+        }
+    }
+    .Some(total)
+}
+
+priv fn send_as_worker(h: WorkerHub, count: u64, until: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { boq.LinkError } {
+    let p = port_of(h, 0)
+    defer leave_workers(move p)
+    send_flows(mut p, TO_1, count, until)?
+}
+
+priv fn receive_as_worker(h: WorkerHub, count: u64, until: u64) -> Option<u64> needs { std.sys.Clock, std.tasks.Tasks } fails { boq.LinkError } {
+    let p = port_of(h, 1)
+    defer leave_workers(move p)
+    receive_flows(mut p, TO_0, count, until)?
+}
+
+test "two threads fill and empty a pipe, and no event is lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hub = WorkerHub.new(2)
+        defer hub.close()
+        let count: u64 = 1_500
+        let until = std.sys.Clock.now() + 60_000_000_000
+        let want = 0u64
+        for i in 0..count { want += (i * 7_919) % 300_000 }
+        let (sent, got) = all { send_as_worker(hub, count, until)?, receive_as_worker(hub, count, until)? }
+        assert sent
+        assert got == .Some(want)
+        assert hub.pipes.view_linear()[0].with_mutex { mut q => q.streams.is_empty() && q.sides[0].media == 0 }
+    }
+}

@@ -1,4 +1,4 @@
-/// All connections of a server as one `boq.Link`.
+/// All connections of a server as one `boq.Link`, and those to the relay's other workers.
 namespace boq.io
 
 /// Something that happened on a server. Connections and streams are named by their numbers, for `boq.Link`.
@@ -40,6 +40,11 @@ pub linear struct ServerLink {
     priv next_conn: u64 = 1
     /// Queued by `disconnect`, until `flush`.
     priv closing: Vec<(bquic.ConnId, Closing)> = []
+    /// Of a relay with several workers: how many there are, and the way to the others. The connection to each is
+    /// `std.u64.MAX` less its index.
+    priv workers: u64 = 0
+    /// One or none.
+    priv ports: Vec<WorkerPort>
 }
 
 /// Starts serving clients at `address`. With port 0 the system picks one, which `local_address` tells.
@@ -47,8 +52,38 @@ pub fn ServerLink.listen(address: std.sys.SocketAddr, move config: MoqServerConf
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, bquic.io.Native }
     fails { bquic.io.Error } {
     let server = bquic.io.listen(address, config.into_bquic())?
-    ServerLink { server, conns: Map.new(), numbers: Map.new() }
+    ServerLink { server, conns: Map.new(), numbers: Map.new(), ports: Vec.new_linear() }
 }
+
+/// Serves the clients of one worker. `h` connects it to the others: see `bridge_event`. Each worker can do this once.
+pub fn ServerLink.from_worker(move server: bquic.io.Server, h: WorkerHub, index: u64) -> ServerLink
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bquic.io.Error } {
+    let waker = server.waker() catch { error => {
+        server.close()
+        fail error
+    } }
+    let port = join_workers(h, index, move waker) catch { error => {
+        server.close()
+        fail error
+    } }
+    let workers = port.count
+    let ports: Vec<WorkerPort> = Vec.new_linear()
+    ports.push_linear(move port)
+    ServerLink { server, conns: Map.new(), numbers: Map.new(), workers, ports }
+}
+
+/// The next event from another worker, without waiting. `Wake` means that others have read much of what was written to
+/// them, so that more may fit. A worker's `Closed` is handled like a client's.
+///
+/// Call it until it returns `.None` before `next_within` may wait: only after that does an event interrupt the wait.
+pub fn ServerLink.bridge_event(mut l: ServerLink) -> Option<ServerEvent> {
+    if l.workers < 2 { return .None }
+    next_bridge_event(mut l.ports[0])
+}
+
+/// Whether a connection leads to another worker, and not to a client.
+priv fn is_worker(l: ServerLink, conn: u64) -> bool { worker_conn(conn) < l.workers }
 
 pub fn ServerLink.local_address(l: ServerLink) -> std.sys.SocketAddr { l.server.local_address() }
 
@@ -131,6 +166,7 @@ pub fn ServerLink.waker(mut l: ServerLink) -> bquic.io.Waker fails { bquic.io.Er
 
 /// The protocol that was agreed with a client. `.None` if the connection is unknown.
 pub fn ServerLink.version(l: ServerLink, conn: u64) -> Option<boq.Version> {
+    if is_worker(l, conn) { return .Some(.Lite07) }
     let c = l.conns.get_view(conn)?
     .Some(c.version)
 }
@@ -138,15 +174,19 @@ pub fn ServerLink.version(l: ServerLink, conn: u64) -> Option<boq.Version> {
 /// Forgets a connection and all its streams. Call it for each `Closed`, once what had arrived is read. A connection
 /// that is still open is disconnected with code 0, and there are no more events of it.
 pub fn ServerLink.cleanup_conn(mut l: ServerLink, conn: u64) {
+    if is_worker(l, conn) { return leave_worker(l.ports[0], conn) }
     if l.conns.get_view(conn) is .Some(c) && !c.is_closed { l.disconnect(conn, .None, "") }
     if l.conns.remove(conn) is .Some(c) { let _ = l.numbers.remove(c.id) }
 }
 
-/// How many connections are known: those that connected and weren't cleaned up.
+/// How many connections of clients are known: those that connected and weren't cleaned up.
 pub fn ServerLink.conn_count(l: ServerLink) -> u64 { l.conns.len() }
 
 /// How many streams of a connection are known: those that were opened by either side and not forgotten.
-pub fn ServerLink.stream_count(l: ServerLink, conn: u64) -> u64 { if l.conns.get_view(conn) is .Some(c) { c.streams.len() } else { 0 } }
+pub fn ServerLink.stream_count(l: ServerLink, conn: u64) -> u64 {
+    if is_worker(l, conn) { return port_stream_count(l.ports[0], conn) }
+    if l.conns.get_view(conn) is .Some(c) { c.streams.len() } else { 0 }
+}
 
 /// Refuses new clients, waits until the others have acknowledged everything that was written, and closes their
 /// connections with code 0. After this `next_within` returns what events are left, and then `.None`. `close` must
@@ -157,10 +197,11 @@ pub fn ServerLink.shutdown(mut l: ServerLink, limit: std.time.Duration) needs { 
 }
 
 /// Frees the server. Open connections are closed first, but nothing waits for what wasn't delivered: that is what
-/// `shutdown` is for.
+/// `shutdown` is for. The connections to other workers end too.
 pub fn ServerLink.close(move l: ServerLink) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     l.flush()
-    let ServerLink { server, .. } = l
+    let ServerLink { server, ports, .. } = l
+    ports.drain_with { move p => leave_workers(move p) }
     server.close()
 }
 
@@ -180,6 +221,7 @@ priv fn open_server_stream(l: ServerLink, conn: u64, id: u64) -> bquic.io.Stream
 
 impl boq.Link for ServerLink {
     fn open(mut l: Self, conn: u64, dir: boq.Dir) -> u64 fails { boq.LinkError } {
+        if is_worker(l, conn) { return l.ports[0].open(conn, dir)? }
         let .Some(c) = l.conns.get_view(conn) else { fail .Unknown }
         if c.is_closing { fail .Closed }
         let connection = c.id
@@ -188,41 +230,64 @@ impl boq.Link for ServerLink {
         s.id()
     }
     fn read(mut l: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> boq.Got fails { boq.LinkError } {
+        if is_worker(l, conn) { return l.ports[0].read(conn, id, mut out, max)? }
         let s = server_stream(l, conn, id)?
         let r = l.server.read(s, mut out, max) catch { error => fail link_error(error) }
         got(r, max, is_closing(l, conn))?
     }
     fn write(mut l: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { boq.LinkError } {
+        if is_worker(l, conn) { return l.ports[0].write(conn, id, data)? }
         let s = open_server_stream(l, conn, id)?
         l.server.write(s, data) catch { error => fail link_error(error) }
     }
     fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { boq.LinkError } {
+        if is_worker(l, conn) { return l.ports[0].writable(conn, id)? }
         let s = open_server_stream(l, conn, id)?
         l.server.writable(s) catch { error => fail link_error(error) }
     }
     fn conn_send_buffered(l: Self, conn: u64) -> u64 {
+        if is_worker(l, conn) { return l.ports[0].conn_send_buffered(conn) }
         let .Some(c) = l.conns.get_view(conn) else { return 0 }
         let .Some(stats) = l.server.stats(c.id) else { return 0 }
         stats.send_buffered
     }
     fn conn_unsent(l: Self, conn: u64) -> u64 {
+        if is_worker(l, conn) { return l.ports[0].conn_unsent(conn) }
         let .Some(c) = l.conns.get_view(conn) else { return 0 }
         let .Some(stats) = l.server.stats(c.id) else { return 0 }
         stats.send_buffered.saturating_sub(stats.in_flight)
     }
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
+        if is_worker(l, conn) { return l.ports[0].send_buffered(conn, id) }
         let .Ok(s) = try server_stream(l, conn, id) else { return .None }
         l.server.send_buffered(s)
     }
     fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64) {
+        if is_worker(l, conn) { return l.ports[0].set_priority(conn, id, priority) }
         if (try server_stream(l, conn, id)) is .Ok(s) { l.server.set_priority(s, priority) }
     }
-    fn finish(mut l: Self, conn: u64, id: u64) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.finish(s) } }
-    fn reset(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.reset(s, stream_code(code)) } }
-    fn stop(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.stop(s, stream_code(code)) } }
-    fn abandon(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) { if (try server_stream(l, conn, id)) is .Ok(s) { l.server.abandon(s, stream_code(code)) } }
-    fn forget(mut l: Self, conn: u64, id: u64) { let _ = l.conns.modify(conn) { mut c => { let _ = c.streams.remove(id) } } }
+    fn finish(mut l: Self, conn: u64, id: u64) {
+        if is_worker(l, conn) { return l.ports[0].finish(conn, id) }
+        if (try server_stream(l, conn, id)) is .Ok(s) { l.server.finish(s) }
+    }
+    fn reset(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) {
+        if is_worker(l, conn) { return l.ports[0].reset(conn, id, code) }
+        if (try server_stream(l, conn, id)) is .Ok(s) { l.server.reset(s, stream_code(code)) }
+    }
+    fn stop(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) {
+        if is_worker(l, conn) { return l.ports[0].stop(conn, id, code) }
+        if (try server_stream(l, conn, id)) is .Ok(s) { l.server.stop(s, stream_code(code)) }
+    }
+    fn abandon(mut l: Self, conn: u64, id: u64, code: boq.StreamCode) {
+        if is_worker(l, conn) { return l.ports[0].abandon(conn, id, code) }
+        if (try server_stream(l, conn, id)) is .Ok(s) { l.server.abandon(s, stream_code(code)) }
+    }
+    fn forget(mut l: Self, conn: u64, id: u64) {
+        if is_worker(l, conn) { return l.ports[0].forget(conn, id) }
+        let _ = l.conns.modify(conn) { mut c => { let _ = c.streams.remove(id) } }
+    }
     fn disconnect(mut l: Self, conn: u64, code: boq.SessionCode, reason: str) {
+        if is_worker(l, conn) { return l.ports[0].disconnect(conn, code, reason) }
         let .Some(c) = l.conns.get_view(conn) else { return }
         if c.is_closing || c.is_closed { return }
         l.closing.push((c.id, Closing { code: session_code(code), reason: reason.clone() }))
