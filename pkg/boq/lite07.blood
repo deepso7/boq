@@ -1472,6 +1472,17 @@ priv fn l7_find_range(ranges: Vec<Range07>, id: u64) -> u64 fails { CodecError }
     fail .InvalidRange
 }
 
+/// A complete group also owes GROUP_END if the range starts past its last frame.
+priv fn l7_partial_ready(origin: Origin, v: Serve) -> bool {
+    for p in v.partial {
+        let .Some(next) = p.waiting else { continue }
+        let .Some(g) = origin.group(p.group) else { continue }
+        if g.state == .Aborted { continue }
+        if g.state == .Complete || next < g.frames.len() { return true }
+    }
+    false
+}
+
 /// Updates active writers' frame bounds and resumes groups that stopped early when
 /// ranges extend past their previous frame stop.
 priv fn l7_sync_partial(origin: Origin, mut v: Serve, now: std.time.Instant) {
@@ -1490,11 +1501,11 @@ priv fn l7_sync_partial(origin: Origin, mut v: Serve, now: std.time.Instant) {
         for item in v.queue { if item.group == p.group { active = true } }
         if active { continue }
         let .Some(next) = l7_next_frame(v.ranges, p.key, p.frame) else {
-            keep.push(p)
+            keep.push(Partial07 { waiting: .None, ..p })
             continue
         }
-        if g.state == .Incomplete && g.frames.len() <= next {
-            keep.push(p)
+        if g.state != .Complete && g.frames.len() <= next {
+            keep.push(Partial07 { waiting: .Some(next), ..p })
             continue
         }
         let late = v.newest is .Some(newest) && newest > p.key

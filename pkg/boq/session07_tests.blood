@@ -2170,11 +2170,24 @@ priv fn check_reclaimed_ranges(delayed: bool) fails { PathError, OriginError, Co
     assert sim_resets(s, 0, 0).len() == 1
     if delayed {
         assert s.nodes[0].sessions[0].serves[0].partial.len() == 1
-        // A second upstream stream reopens and offers the same group.
+        // A short replay only repeats frame 0. Neither its header nor its
+        // incomplete FIN should open a stream for frame 2.
+        origin_reopen_group(mut s.nodes[0].origin, id)
+        node_offer(mut s.nodes[0], track, id, 5, sim_time(s))
+        sim_run(mut s)?
+        origin_close_group(mut s.nodes[0].origin, id)?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].serves[0].partial.len() == 1
+        assert s.nodes[0].sessions[0].reclaimed_for.is_some()
+        // The third stream reaches the requested frame.
         origin_reopen_group(mut s.nodes[0].origin, id)
         node_offer(mut s.nodes[0], track, id, 5, sim_time(s))
         let _ = s.nodes[0].publish_frame(id, "gap")?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].serves[0].partial.len() == 1
         let _ = s.nodes[0].publish_frame(id, "c")?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
         s.nodes[0].finish_group(id)?
         sim_run(mut s)?
     }
