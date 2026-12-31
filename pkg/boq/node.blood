@@ -20,6 +20,10 @@ pub struct NodeConfig {
     pub hop_id: u64 = 0
     pub limits: ResourceLimits = ResourceLimits {}
     pub origin_limits: OriginLimits = OriginLimits {}
+    /// Above this many bytes, a relay's track keeps only its latest group and those that a
+    /// subscription still needs, up to origin_limits. None uses 32 MiB on the relay driver while
+    /// max_track_bytes has its default there, and no target elsewhere.
+    pub track_history_target: Option<u64> = .None
     /// Groups in flight per connection. Additional groups wait for a writer.
     pub max_active_writers: u64 = 16
     /// Stop admitting media at this connection-wide occupancy. Drivers reserve space for control.
@@ -101,6 +105,8 @@ pub struct Node {
     priv mint: u64
     /// Read buffer, kept for its capacity.
     priv scratch: std.bytes.Bytes
+    /// Whether node_read_turn reads beyond the budget, where a frame waits rather than evict anything.
+    priv ahead: bool = false
 }
 
 /// The seed keys the hash tables that peers fill, so it should be random.
@@ -266,7 +272,8 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
     if !refused {
         for b in mut n.sessions[si].bidis { b.readable = b.stream.is_some() && !b.rx_done }
         for r in mut n.sessions[si].rxs { r.readable = true }
-        node_read(mut n, mut l, si, now, std.u64.MAX)
+        let _ = node_read_control(mut n, mut l, si, now, std.u64.MAX)
+        let _ = node_read_groups(mut n, mut l, si, now, std.u64.MAX)
         refused = n.sessions[si].refused
     }
     let ended_recvs: Vec<(TrackId, Option<u64>)> = []
@@ -324,11 +331,12 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
 /// more could be done at once: poll for events without waiting, and pump again.
 pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instant) -> bool {
     let trimmed: Vec<GroupId> = []
+    let ahead = node_read_ahead(n)
     for si in 0..n.sessions.len() {
         n.sessions[si].ack_retry = std.u64.MAX
         sess_refresh_finished(mut n.sessions[si], n.origin, mut l, mut trimmed)
         node_act(mut n, mut l, si)
-        if !n.sessions[si].lost { node_read(mut n, mut l, si, now, n.config.peer_tick_budget) }
+        if !n.sessions[si].lost { ahead -= node_read_turn(mut n, mut l, si, now, ahead) }
     }
     for id in trimmed { node_trim_retired_group(mut n, id) }
     node_evictions(mut n)
@@ -1525,7 +1533,61 @@ priv fn sess_read_newest_first(s: Session) -> bool {
     false
 }
 
-priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64) {
+/// How many turns' worth of one group a relay may read at once from a peer that sends oldest first, for one subscriber.
+priv const READ_AHEAD_TURNS: u64 = 8
+
+/// What all connections together may read in one pump beyond their budgets. Every subscriber takes a turn to
+/// write what one turn reads, and a long run would go cold before the last did, so more of them shorten it. It
+/// also stays small next to a track's limit.
+priv fn node_read_ahead(n: Node) -> u64 {
+    if n.config.role != .Relay { return 0 }
+    let peers = 0u64
+    for s in n.sessions { if !s.lost && !s.serves.is_empty() { peers += 1 } }
+    let turns = READ_AHEAD_TURNS / std.num.max<u64>(1, peers)
+    let limits = n.config.origin_limits
+    let most = std.num.min(n.config.peer_tick_budget.saturating_mul(turns), std.num.min(limits.max_track_bytes, limits.max_total_bytes) / 64)
+    most.saturating_sub(n.config.peer_tick_budget)
+}
+
+/// Reads one turn's worth on average, and returns how much of `ahead` it took.
+///
+/// Oldest first, whole groups wait in the transport, which copies what is left of a large stream when another
+/// is read. Reading a longer run of one stream and then pausing saves most of those copies at the same rate.
+/// The run never starts another group, which could evict or supersede one that subscribers had no turn to send.
+/// Newest first, little waits and the next group may be urgent, so there each turn reads its own share.
+priv fn node_read_turn<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, ahead: u64) -> u64 {
+    let left = node_read_control(mut n, mut l, si, now, n.config.peer_tick_budget)
+    // Control may have changed the order. Only what it left of the budget pays for groups read before.
+    let oldest_first = !sess_read_newest_first(n.sessions[si])
+    if oldest_first { left = sess_repay_read(mut n.sessions[si], left) }
+    if left == 0 { return 0 }
+    let (rest, last) = node_read_groups(mut n, mut l, si, now, left)
+    if !oldest_first {
+        let _ = sess_repay_read(mut n.sessions[si], rest)
+        return 0
+    }
+    if rest > 0 || ahead == 0 { return 0 }
+    let .Some(stream) = last else { return 0 }
+    let .Some(ri) = sess_rx(n.sessions[si], stream) else { return 0 }
+    let .Some(id) = n.sessions[si].rxs[ri].group else { return 0 }
+    // Taking up a frame that lost its reservation could evict others.
+    if origin_missing_charge(n.origin, id) > 0 { return 0 }
+    n.ahead = true
+    let took = node_read_group(mut n, mut l, si, stream, now, ahead)
+    n.ahead = false
+    n.sessions[si].read_debt = took
+    took
+}
+
+/// Pays back what was read ahead, and returns what is left of `budget`.
+priv fn sess_repay_read(mut s: Session, budget: u64) -> u64 {
+    let paid = std.num.min(s.read_debt, budget)
+    s.read_debt -= paid
+    budget - paid
+}
+
+/// Reads what isn't a group, and returns what is left of the budget.
+priv fn node_read_control<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64) -> u64 {
     let left = budget
     let keys: Vec<u64> = []
     for b in n.sessions[si].bidis {
@@ -1535,10 +1597,21 @@ priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         if b.readable && b.stream.is_some() && b.kind != .RecvSub { keys.push(b.key) }
     }
     for key in keys { left = left.saturating_sub(node_read_bidi(mut n, mut l, si, key, now, left)) }
+    // Groups may be of what the peer announces just now.
+    let control: Vec<u64> = []
+    for r in n.sessions[si].rxs { if l7_is_control(r) && r.readable { control.push(r.stream) } }
+    for stream in control { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
+    left
+}
+
+/// Reads groups, and returns what is left of the budget and the last stream that it read.
+priv fn node_read_groups<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64) -> (u64, Option<u64>) {
+    let left = budget
+    let last: Option<u64> = .None
     let pinned: Vec<u64> = []
     let streams: Vec<u64> = []
     for r in n.sessions[si].rxs {
-        if !node_rx_ready(n, r) { continue }
+        if l7_is_control(r) || !node_rx_ready(n, r) { continue }
         if n.config.role == .Relay && r.group is .Some(id) && n.origin.group(id) is .Some(g) && g.readers > 0 && !g.frames.is_empty() && g.frames[g.frames.len() - 1].received < g.frames[g.frames.len() - 1].declared_size {
             pinned.push(r.stream)
         } else {
@@ -1550,12 +1623,13 @@ priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         pinned.reverse()
         streams.reverse()
     }
-    // Groups may be of what the peer announces just now.
-    let control: Vec<u64> = []
-    for r in n.sessions[si].rxs { if l7_is_control(r) && r.readable { control.push(r.stream) } }
-    for stream in control { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
-    for stream in pinned { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
-    for stream in streams { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
+    pinned.append_move(streams)
+    for stream in pinned {
+        if left == 0 { break }
+        left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left))
+        last = .Some(stream)
+    }
+    (left, last)
 }
 
 /// Reads until nothing is left, or the budget is, and returns how much it was.
@@ -1774,16 +1848,17 @@ priv fn node_evicts_unread(n: Node, track: TrackId, key: u64) -> bool {
     let .Some(victim) = origin_group_victim(n.origin, track, key) else { return false }
     // A known key continues its group.
     if !n.origin.groups_in_range(track, .Some(key), .Some(key)).is_empty() { return false }
-    for e in n.events {
-        let unread = match e {
-            .GroupStarted { group_id, .. } => group_id == victim,
-            .FrameReceived { group_id, .. } => group_id == victim,
-            .GroupEnded { group_id, .. } => group_id == victim,
-            _ => false,
-        }
-        if unread { return true }
-    }
+    for e in n.events { if node_event_group(e) == .Some(victim) { return true } }
     false
+}
+
+priv fn node_event_group(e: NodeEvent) -> Option<GroupId> {
+    match e {
+        .GroupStarted { group_id, .. } => .Some(group_id),
+        .FrameReceived { group_id, .. } => .Some(group_id),
+        .GroupEnded { group_id, .. } => .Some(group_id),
+        _ => .None,
+    }
 }
 
 /// Keeps a group back, leaving the rest of its stream under QUIC flow control.
@@ -1804,7 +1879,7 @@ priv fn node_hold_group(mut n: Node, si: u64, ri: u64, header: GroupHeader, rest
 
 priv fn node_rx_ready(n: Node, r: Rx) -> bool {
     if r.held is .Some(h) { return !h.needs_info && !node_evicts_unread(n, h.track, h.header.group_key) }
-    if r.pending is .Some(p) && r.group is .Some(id) { return !origin_wait_frame(n.origin, id, p.size) }
+    if r.pending is .Some(p) && r.group is .Some(id) { return (n.config.role == .Relay && !n.ahead) || !origin_wait_frame(n.origin, id, p.size) }
     r.readable
 }
 
@@ -1823,18 +1898,23 @@ priv fn node_read_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, stre
             continue
         }
         if std.mem.take(mut n.sessions[si].rxs[ri].pending) is .Some(p) {
-            let .Some(id) = n.sessions[si].rxs[ri].group else { break }
-            if (try n.origin.begin_frame_timed(id, p.size, p.timestamp)) is .Err(error) {
-                node_refuse_group(mut n, si, stream, node_group_code(error))
-                break
+            // Another stream of the group may have brought the frame meanwhile.
+            match try node_rx_frame(mut n, si, ri, p.size, p.timestamp, p.tail.view_of(), p.fin) {
+                .Err(code) => {
+                    node_refuse_group(mut n, si, stream, code)
+                    break
+                },
+                .Ok(waits) => if waits { break },
             }
             node_feed_group(mut n, si, ri, p.tail.view_of(), p.fin, now) catch { code => node_refuse_group(mut n, si, stream, code) }
             continue
         }
         let buf = std.mem.take(mut n.scratch)
         buf.clear()
-        let max = std.num.min(budget - total, n.config.write_chunk_bytes)
-        let read = try l.read(n.sessions[si].conn, stream, mut buf, max)
+        let chunk = if n.config.role == .Relay && budget != std.u64.MAX {
+            n.config.write_chunk_bytes.saturating_mul(READ_AHEAD_TURNS)
+        } else { n.config.write_chunk_bytes }
+        let read = try l.read(n.sessions[si].conn, stream, mut buf, std.num.min(budget - total, chunk))
         let .Ok(got) = read else {
             n.scratch = move buf
             n.sessions[si].rxs[ri].readable = false
@@ -1954,7 +2034,7 @@ priv fn node_rx_frame(mut n: Node, si: u64, ri: u64, size: u64, timestamp: Optio
         }
         return false
     }
-    if n.config.role == .Client && origin_wait_frame(n.origin, id, size) {
+    if (n.config.role == .Client || n.ahead) && origin_wait_frame(n.origin, id, size) {
         // The decoder consumed the length. Keep only the unread suffix
         // of this chunk and leave subsequent bytes under QUIC flow control.
         let tail = std.bytes.Bytes.new()
@@ -1964,6 +2044,43 @@ priv fn node_rx_frame(mut n: Node, si: u64, ri: u64, size: u64, timestamp: Optio
     }
     let _ = n.origin.begin_frame_timed(id, size, timestamp) catch { error => fail node_group_code(error) }
     false
+}
+
+/// Drops history that no subscription needs once a relayed track outgrows its target.
+/// One pass marks what is in use, rather than looking for each group in every session.
+priv fn node_trim_to_target(mut n: Node, id: GroupId, cost: u64) {
+    if n.config.role != .Relay { return }
+    let .Some(target) = n.config.track_history_target else { return }
+    let track = if n.origin.group(id) is .Some(g) { g.track } else { return }
+    if !origin_trim_due(mut n.origin, track, target, cost) { return }
+    n.origin.trim_pass += 1
+    for e in n.events {
+        if node_event_group(e) is .Some(group) { origin_mark_needed(mut n.origin, group) }
+    }
+    for s in n.sessions {
+        // Groups still arriving. A prefix that no stream feeds is only history.
+        for r in s.rxs { if r.group is .Some(group) { origin_mark_needed(mut n.origin, group) } }
+        if s.lost { continue }
+        for v in s.serves {
+            if v.track != track || v.finishing { continue }
+            // Which groups it gets isn't settled, so it may need any of them.
+            if !v.lite07 && (!v.ok_sent || v.floor_pending) { return }
+            for r in v.ranges {
+                if r.empty || r.told { continue }
+                if !r.placed { return }
+                // An unanswered bounded range only needs history inside its bounds.
+                for group in n.origin.groups_in_range(track, .Some(r.from), r.to) {
+                    origin_mark_needed(mut n.origin, group)
+                }
+            }
+            for item in v.queue { origin_mark_needed(mut n.origin, item.group) }
+            // Even an idle cursor can resume on a range update.
+            for p in v.partial { origin_mark_needed(mut n.origin, p.group) }
+        }
+        // Without its group, a stream has only a short grace to be acknowledged.
+        for f in s.finished { origin_mark_needed(mut n.origin, f.item.group) }
+    }
+    origin_trim_track(mut n.origin, track, target)
 }
 
 priv fn node_rx_chunk(mut n: Node, si: u64, ri: u64, chunk: [u8]) fails { StreamCode } {
@@ -1981,6 +2098,7 @@ priv fn node_rx_frame_end(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
     let id = n.sessions[si].rxs[ri].group ?? fail .Internal
     let (frame_idx, size) = (n.sessions[si].rxs[ri].frame, n.sessions[si].rxs[ri].offset)
     n.sessions[si].rxs[ri].frame += 1
+    node_trim_to_target(mut n, id, size.saturating_add(FRAME_COST))
     if node_is_app(n, si, ri) {
         let sub_id = n.sessions[si].rxs[ri].sub ?? 0
         n.events.push(.FrameReceived { conn: n.sessions[si].conn, sub_id, group_id: id, frame_idx, size })
@@ -2056,7 +2174,15 @@ priv fn node_on_header(mut n: Node, si: u64, ri: u64, header: GroupHeader, now: 
     n.origin.mark_live(track) catch { error => fail node_group_code(error) }
     n.sessions[si].recvs[i].confirmed = true
     node_offer(mut n, track, id, key, now)
-    if !app && n.origin.group(id) is .Some(g) && g.state == .Complete { fail .Old }
+    if !app && n.origin.group(id) is .Some(g) && g.state == .Complete {
+        // A fresh upstream subscription can replay a group from the previous one.
+        // Record its delivery before refusing the redundant stream.
+        if n.sessions[si].version == .Lite07 {
+            let end = std.num.max(n.ends.get_cloned(id) ?? 0, key.saturating_add(1))
+            l7_settle(mut n.sessions[si].recvs[i].settled, key, end)
+        }
+        fail .Old
+    }
     n.sessions[si].rxs[ri].sub = .Some(sub_id)
     n.sessions[si].rxs[ri].group = .Some(id)
     n.sessions[si].rxs[ri].key = key

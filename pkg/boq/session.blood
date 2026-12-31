@@ -286,6 +286,8 @@ priv struct Session {
     /// Keep reset handles in completion order, even across subscription turnover.
     finished: Vec<Finished> = []
     media_blocked: bool = false
+    /// Group bytes read ahead of peer_tick_budget. Oldest first, no group is read until later budgets pay it back.
+    read_debt: u64 = 0
     /// Since when media_send_cap has left no room, in clock nanoseconds.
     media_full_since: Option<u64> = .None
     /// Subscription and group allowed to use reclaimed capacity above the soft share.

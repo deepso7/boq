@@ -107,9 +107,14 @@ connection gets room for at least one write chunk, subject to its own send cap. 
 slows new writes without cancelling bytes already buffered. The budget is a soft target. Set
 `RelayOptions.node.fanout_send_budget` to `.None` to use only per-connection limits.
 
-By default, a single track can use the relay’s full 64 MiB shared cache to help paused readers catch up.
-This leaves less history for other tracks when one is busy. Set `RelayOptions.node.origin_limits.max_track_bytes`
-to 33,554,432 to restore the previous 32 MiB per-track limit.
+By default, the relay aims to keep about 32 MiB of history per track. It drops the oldest groups that no subscriber
+still needs. The relay protects queued groups, active writes, unacknowledged streams, partial groups that a
+range update can resume, and groups referenced by unread application events. These can use the full 64 MiB
+shared cache, which helps paused readers catch up but leaves less history for other tracks. The relay trims
+history as frames finish arriving. The hard limits still apply when it reserves space for a frame.
+
+`RelayOptions.node.track_history_target` changes the 32 MiB target. If you change `origin_limits.max_track_bytes` from
+its 64 MiB default, the track keeps history up to that limit and has no lower target unless you set one.
 
 To keep partial frames from filling a subscriber’s receive window, the scheduler prefers finishing a frame
 before starting another at the same priority. `NodeConfig.max_incomplete_frame_bytes` defaults to 1.5 MiB
@@ -143,6 +148,24 @@ from `.repos/moq`, `MOQ_REPO` or a fresh clone. `KEEP_LOGS=1` keeps the logs of 
 ## Benchmarks (`boq` vs `moq-relay`)
 
 See [in-memory fanout](bench/FANOUT.md) for separate publisher and reader measurements against MoQ’s Rattle implementation.
+
+### Relay changes on a quiet host
+
+We compared `a04a748` and `f8794c6` on `mito` with identical Rust clients over `moq-lite-07`.
+Each row shows the mean of ten unpaced runs per build with one subscriber. We alternated builds
+and left CPU affinity unrestricted. All 52,480 frames arrived across the 60 runs.
+
+| Workload | MB/s before | MB/s after | Peak RSS before (MiB) | Peak RSS after (MiB) |
+|---|---:|---:|---:|---:|
+| Bulk (100 MiB) | 399.0 | 416.6 | 80.4 | 49.6 |
+| Large keyframes (512 KiB) | 374.0 | 387.4 | 52.3 | 53.3 |
+| Fanout (one reader) | 335.7 | 349.6 | 44.7 | 43.3 |
+
+In a separate single-core test, both builds delivered every frame at 8, 32 and 64 subscribers.
+Median throughput over three runs went from 932 to 951 MB/s at 8 subscribers, 938 to 926 at 32,
+and 898 to 860 at 64. The [per-run data](docs/benchmarks-f8794c6.csv) covers both tests.
+
+### Earlier comparison with moq-relay on a shared host
 
 We measured both relays on `mito` with `boq` at `a04a748` over `moq-lite-07`.
 The main suite ran under heavy CPU contention. For example, eight-subscriber unpaced throughput

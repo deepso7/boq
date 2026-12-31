@@ -1669,6 +1669,7 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
         }
         edge = .Largest { group: l.group, frame: l.frame, ended }
     }
+    let answered: Vec<Range07> = []
     for i in 0..n.sessions[si].serves[vi].ranges.len() {
         let r = n.sessions[si].serves[vi].ranges[i].clone()
         if r.told { continue }
@@ -1700,6 +1701,8 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
             l7_sync_serve_partial(mut n, si, vi, now)
         }
         let .Some(at) = l7_range_start(n, n.sessions[si].serves[vi], r, largest, first, fed, over) else { continue }
+        // Forgotten spans may contain live gaps. Keep the requested frame tied
+        // to its original group and name only gaps we can prove settled.
         r.told = true
         r.start = at ?? 0
         if at.is_none() { r.empty = true }
@@ -1708,9 +1711,41 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
         n.sessions[si].serves[vi].ranges[i] = r.clone()
         n.sessions[si].serves[vi].ok_sent = true
         l7_reply(mut n, si, vi, .Start { range_id: r.id, start: at, largest: edge })
+        if recv.is_some() && !r.empty { answered.push(r.clone()) }
     }
     if !n.sessions[si].serves[vi].early.is_empty() {
         for reply in std.mem.take(mut n.sessions[si].serves[vi].early) { l7_name_gone(mut n, si, vi, reply) }
+    }
+    if recv is .Some((from, ri)) {
+        for r in answered { l7_name_evicted(mut n, si, vi, r, from, ri) }
+    }
+}
+
+/// Names the groups of a new range that its publisher is done with and we no longer
+/// have: no stream will bring them. Those still on their way stay unnamed.
+priv fn l7_name_evicted(mut n: Node, si: u64, vi: u64, r: Range07, from: u64, ri: u64) {
+    let held: Vec<W07Span> = []
+    for id in n.origin.groups_in_range(n.sessions[si].serves[vi].track, .Some(r.start), r.to) {
+        let .Some(g) = n.origin.group(id) else { continue }
+        if g.state == .Aborted { continue }
+        held.push(W07Span { start: g.key, end: std.num.max(g.key.saturating_add(1), n.ends.get_cloned(id) ?? 0) })
+    }
+    let missing = l7_gaps(held, r.start, (r.to ?? std.u64.MAX).saturating_add(1))
+    let gone: Vec<W07Span> = []
+    let at: u64 = 0
+    for s in n.sessions[from].recvs[ri].settled.spans {
+        while at < missing.len() && missing[at].end <= s.start { at += 1 }
+        let i = at
+        while i < missing.len() && missing[i].start < s.end {
+            let part = W07Span { start: std.num.max(s.start, missing[i].start), end: std.num.min(s.end, missing[i].end) }
+            // What it got before, or was told of, needs no other word.
+            for gap in l7_gaps(n.sessions[si].serves[vi].named.spans, part.start, part.end) { gone.push(gap) }
+            i += 1
+        }
+    }
+    for gap in gone {
+        l7_settle(mut n.sessions[si].serves[vi].named, gap.start, gap.end)
+        l7_reply(mut n, si, vi, .Drop { start: gap.start, end: gap.end })
     }
 }
 

@@ -48,6 +48,17 @@ priv fn media_cap(config: boq.NodeConfig, limits: bquic.Limits, role: boq.NodeRo
     std.num.min(cap, capacity - reserve)
 }
 
+priv const RELAY_TRACK_BYTES: u64 = 67_108_864
+priv const RELAY_TRACK_TARGET: u64 = 33_554_432
+
+/// A caller who sets the track limit gets all of it as history, unless they also set a target.
+priv fn history_target(config: boq.NodeConfig) -> Option<u64> {
+    if config.track_history_target.is_some() || config.origin_limits.max_track_bytes != RELAY_TRACK_BYTES {
+        return config.track_history_target
+    }
+    .Some(RELAY_TRACK_TARGET)
+}
+
 pub struct RelayOptions {
     /// Forward each incoming stream as data arrives. A publisher may finish
     /// its last stream first, leaving earlier streams waiting for payload.
@@ -57,7 +68,8 @@ pub struct RelayOptions {
         unsent_target: .Some(65_536),
         fanout_send_budget: .Some(16_777_216),
         // A single busy track can use the shared cache while a reader catches up.
-        origin_limits: boq.OriginLimits { max_track_bytes: 67_108_864 },
+        // Otherwise listen has it keep less: see track_history_target.
+        origin_limits: boq.OriginLimits { max_track_bytes: RELAY_TRACK_BYTES },
     }
     /// Overrides node.hop_id. If both are zero, listen picks a random identity.
     pub hop_id: u64 = 0
@@ -120,6 +132,7 @@ pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerCo
     let config = options.node
     if options.hop_id != 0 { config.hop_id = options.hop_id }
     config.media_send_cap = .Some(media_cap(config, server_config.limits, .Relay))
+    config.track_history_target = history_target(config)
     let link = ServerLink.listen(address, move server_config)?
     errdefer link.close()
     let node = new_node(config, .Relay)?
