@@ -1,0 +1,189 @@
+/// One relay on several threads.
+///
+/// Each worker is a `Relay` with its own connections, node and cache. The system spreads clients over them, and what a
+/// client publishes on one reaches the clients of the others over an in-process bridge. This package starts no tasks.
+/// The caller forks one for each worker, and watches over them:
+///
+/// ```blood
+/// let w = boq.io.RelayWorkers.listen(address, move config, options, 4)?
+/// defer w.close()
+/// scope {
+///     let tasks: Vec<std.tasks.Task<(), boq.io.WorkerError>> = Vec.new_linear()
+///     for _ in 0..w.count() { tasks.push_linear(fork { w.run()? }) }
+///     // Call w.stop once it is time.
+///     tasks.drain_with { move t => if t.join() is .Err(e) { complain(e) } }
+/// }
+/// ```
+namespace boq.io
+
+/// The most workers that `RelayWorkers.listen` takes.
+pub const MAX_WORKERS: u64 = 32
+
+/// How long a wait of a worker's lasts at most, so that it notices that it has to stop.
+priv const WORKER_TURN: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+/// How long all workers together may take to start.
+priv const START_LIMIT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+/// How long the others may go on delivering once a worker has failed.
+priv const FAILED_LIMIT: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+
+/// Why a worker ended early.
+@derive(Eq, Show)
+pub enum WorkerError {
+    Start { error: bquic.io.Error }
+    /// Not all workers were running in time, as when the system refuses more threads.
+    NotStarted
+    Relay { error: bquic.io.Error }
+    /// `Timeout` only means that some clients may lack their last frames.
+    Shutdown { error: bquic.io.Error }
+}
+
+/// A port, and a relay for each worker. Lend it to the tasks that run them. Get rid of it with `close`.
+// Not declared linear, or tasks couldn't share it. The compiler refuses to drop it all the same.
+pub struct RelayWorkers {
+    priv listener: bquic.io.Listener
+    priv hub: WorkerHub
+    /// With the hop ID that all have in common: to other relays they are one.
+    priv config: boq.NodeConfig
+    /// How many have asked for a number, and how many run.
+    priv taken: std.sync.Atomic<u64>
+    priv running: std.sync.Atomic<u64>
+    /// Set once all run, or once they never will.
+    priv started: std.sync.WaitFlag
+    priv start_by: u64
+    /// When all have to be through, in ns, or 0 while they go on.
+    priv stop_at: std.sync.Atomic<u64>
+    priv stopping: std.sync.WaitFlag
+}
+
+/// The soft send budget of one worker. An even split would starve the worker that happens to get most subscribers, so
+/// each has twice its share, enough for one connection's full buffer, and never more than a relay with one worker.
+priv fn worker_budget(budget: u64, media_cap: u64, workers: u64) -> u64 {
+    let share = budget / std.num.max<u64>(1, workers)
+    std.num.min(budget, std.num.max(share.saturating_add(share), media_cap))
+}
+
+/// Opens the port for up to `workers` relays, from 1 to `MAX_WORKERS`, but serves nobody before they `run`. Only Linux
+/// spreads clients over several, so elsewhere there is one: `count` tells. `max_connections` is for all together, and
+/// the limits of `options.node` are for each, other than `fanout_send_budget`, which they share loosely.
+pub fn RelayWorkers.listen(address: std.sys.SocketAddr, move server_config: MoqServerConfig, options: RelayOptions, workers: u64) -> RelayWorkers
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error }
+    requires workers >= 1 && workers <= MAX_WORKERS {
+    let config = relay_config(options, server_config.limits)
+    let listener = bquic.io.Listener.new(address, server_config.into_bquic(), workers)?
+    errdefer listener.close()
+    let random = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
+    config.hop_id = hop_or(config.hop_id, random)
+    let count = listener.cores()
+    if config.fanout_send_budget is .Some(budget) {
+        config.fanout_send_budget = .Some(worker_budget(budget, config.media_send_cap ?? 0, count))
+    }
+    RelayWorkers {
+        listener
+        hub: WorkerHub.new(count)
+        config
+        taken: std.sync.Atomic.new(0u64)
+        running: std.sync.Atomic.new(0u64)
+        started: std.sync.WaitFlag.new()
+        start_by: time_limit(START_LIMIT)
+        stop_at: std.sync.Atomic.new(0u64)
+        stopping: std.sync.WaitFlag.new()
+    }
+}
+
+/// How many workers there are to run.
+pub fn RelayWorkers.count(w: RelayWorkers) -> u64 { w.listener.cores() }
+pub fn RelayWorkers.local_address(w: RelayWorkers) -> std.sys.SocketAddr { w.listener.local_address() }
+
+/// Waits until all workers run. False if they don't within `limit`, or if they are stopping.
+pub fn RelayWorkers.wait_running(w: RelayWorkers, limit: std.time.Duration) -> bool {
+    w.started.wait_timeout(wait_ns(limit)) && !w.is_stopping()
+}
+
+/// Waits until the workers have to stop, because of `stop` or because one failed. False if `limit` passes first.
+pub fn RelayWorkers.wait_stopping(w: RelayWorkers, limit: std.time.Duration) -> bool { w.stopping.wait_timeout(wait_ns(limit)) }
+pub fn RelayWorkers.is_stopping(w: RelayWorkers) -> bool { w.stop_at.load(.Acquire) != 0 }
+
+priv fn wait_ns(limit: std.time.Duration) -> u64 { std.num.max<i64>(limit.ns, 0).to_u64() }
+
+/// Has every worker deliver what it wrote, and end within `limit`. It doesn't wait for that. Only the first call counts.
+pub fn RelayWorkers.stop(w: RelayWorkers, limit: std.time.Duration) needs { std.sys.Clock } { let _ = stop_first(w, limit) }
+
+/// Returns whether nobody had stopped them before.
+priv fn stop_first(w: RelayWorkers, limit: std.time.Duration) -> bool needs { std.sys.Clock } {
+    let (_, is_first) = w.stop_at.compare_exchange(0, std.num.max<u64>(time_limit(limit), 1), .AcqRel, .Acquire)
+    if is_first {
+        w.stopping.notify_all()
+        w.started.notify_all()
+    }
+    is_first
+}
+
+/// Runs one worker until all stop. Call it in `count` tasks at once. If one fails, it stops the others, and only that
+/// one says why: their bridge to it is gone, so they may fail for no reason of their own.
+pub fn RelayWorkers.run(w: RelayWorkers)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { WorkerError } {
+    // This one may have been queued until the others were through.
+    if w.is_stopping() { return }
+    let r = start_worker(w) catch { error => {
+        if stop_first(w, FAILED_LIMIT) { fail .Start(error) }
+        return
+    } }
+    defer r.close()
+    if w.running.fetch_add(1, .AcqRel) + 1 == w.count() { w.started.notify_all() }
+    serve_worker(w, mut r) catch { error => {
+        // The others must hear of it before the link closes, or they would take that for a failure.
+        if stop_first(w, FAILED_LIMIT) { fail error }
+    } }
+    r.shutdown(time_left(w.stop_at.load(.Acquire))) catch { error => fail .Shutdown(error) }
+}
+
+priv fn serve_worker(w: RelayWorkers, mut r: Relay)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { WorkerError } {
+    while !w.is_stopping() {
+        // Without threads the pool runs a task inside its fork, and then nobody would start the next or call stop.
+        if !w.started.is_set() && std.sys.Clock.now() >= w.start_by { fail .NotStarted }
+        let goes_on = r.step(WORKER_TURN) catch { error => fail .Relay(error) }
+        let _ = r.take_events()
+        if !goes_on { fail .Relay(.Gone) }
+    }
+}
+
+priv fn start_worker(w: RelayWorkers) -> Relay needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { bquic.io.Error } {
+    let index = w.taken.fetch_add(1, .AcqRel)
+    if index >= w.count() { fail .NoCoreLeft }
+    let config = w.config
+    config.worker_index = index
+    // Each has its own seed. The hop ID is set, and stays.
+    let node = new_node(config, .Relay)?
+    let link = ServerLink.from_worker(w.listener.server()?, w.hub, index)?
+    let now = instant()
+    for other in 0..w.count() { if other != index { node.on_worker_connected(std.u64.MAX - other, now) } }
+    let runnable = node.pump(mut link, now)
+    Relay { node, link, runnable, is_worker: true }
+}
+
+/// Frees the port, once every task that ran a worker has ended.
+pub fn RelayWorkers.close(move w: RelayWorkers) needs { std.sys.Net, std.sys.Poll } {
+    let RelayWorkers { listener, hub, started, stopping, .. } = w
+    listener.close()
+    hub.close()
+    started.close()
+    stopping.close()
+}
+
+test "workers share the soft budget loosely, and never get more than one relay" {
+    let (budget, cap) = (16_777_216u64, 3_145_728u64)
+    assert worker_budget(budget, cap, 1) == budget && worker_budget(budget, cap, 2) == budget
+    assert worker_budget(budget, cap, 4) == budget / 2
+    // A connection alone on its worker can still fill its buffer.
+    assert worker_budget(budget, cap, MAX_WORKERS) == cap
+    assert worker_budget(1_000, cap, 4) == 1_000 && worker_budget(std.u64.MAX, cap, 1) == std.u64.MAX
+}
+
+test "a relay keeps the hop ID it was given, and otherwise makes one that is valid" {
+    let random: [u8; 8] = [255; 8]
+    assert hop_or(77, random) == 77
+    assert hop_or(0, random) == boq.MAX_VARINT
+    assert hop_or(0, [0u8; 8]) == 1
+    assert relay_config(RelayOptions { hop_id: 9 }, DEFAULT_LIMITS).hop_id == 9
+}
