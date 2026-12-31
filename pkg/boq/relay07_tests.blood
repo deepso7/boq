@@ -1203,3 +1203,40 @@ test "lite-07 relay scopes late AskTrack failures to active route without cancel
         assert (try sim_hear(mut s, 7, down2, serve_audio)).err() == .Some(.StreamReset(0x33))
     }
 }
+
+test "lite-07 relay history past its target keeps a group whose requested frames are still to come" {
+    for more in [true, false] {
+        let s = sim_middle07()?
+        s.nodes[0].config.track_history_target = .Some(120)
+        // Frame 0 of group 5 and, for one reader, frame 2, which the first stream lacks.
+        let ranges: Vec<SubRange07> = [SubRange07 { start: position07(5, 0), end: position07(5, 1) }]
+        if more { ranges.push(SubRange07 { start: position07(5, 2), end: position07(5, 3) }) }
+        ranges.push(SubRange07 { start: position07(6, 0) })
+        let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
+        let (up, _) = upstream07_ask(mut s)?
+        sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(5), largest: largest07(5) }])?, false)?
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 5, ["a"], false)?, true)?
+        sim_run(mut s)?
+        let track = s.nodes[0].sessions[1].serves[0].track
+        let seen = hear07_groups(mut s, 1, 8, 0)?.len()
+        assert seen == 1
+        for key in 6..=15 {
+            let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["0123456789abcdef"], true)?, true)?
+            sim_run(mut s)?
+            seen += hear07_groups(mut s, 1, 8, seen)?.len()
+            sim_run(mut s)?
+        }
+        assert s.nodes[0].origin().charged <= 120
+        assert s.nodes[0].origin().groups_in_range(track, .Some(5), .Some(5)).is_empty() != more
+        if !more { continue }
+        // A second stream replays the group, and has the rest of it.
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 5, ["a", "b", "c"], true)?, true)?
+        sim_run(mut s)?
+        let got = hear07_groups(mut s, 1, 8, seen)?
+        assert got.len() == 1 && got[0].0 == 5
+        let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 0, group_key: 5, frame_start: 2 })?
+        encode_frame_header07(mut want, 1, .None, .None)?
+        want.push_str("c")
+        assert got[0].1.view_of()[0..want.len()] == want.view_of()
+    }
+}

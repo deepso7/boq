@@ -262,6 +262,8 @@ pub struct Track {
     priv retired: bool = false
     priv drain_until: Option<u64> = .None
     priv charged: u64 = 0
+    /// Bytes still to arrive before readers' groups are looked at again.
+    priv trim_wait: u64 = 0
     priv groups: GroupIndex
     priv latest_id: Option<GroupId> = .None
 }
@@ -299,6 +301,8 @@ pub struct Group {
     priv released_frames: u64 = 0
     priv released_bytes: u64 = 0
     priv charged: u64 = 0
+    /// The last trim pass that found this group in use.
+    priv needed: u64 = 0
 }
 
 // Three u64 fields per retained FrameSpan, even for empty frames.
@@ -316,6 +320,7 @@ pub struct Origin {
     priv spare_frames: Vec<FrameSpan>
     priv borrower: Option<GroupId> = .None
     priv retired_tracks: u64 = 0
+    priv trim_pass: u64 = 0
     priv received: u64 = 0
     priv charged: u64 = 0
 }
@@ -1054,6 +1059,47 @@ priv fn origin_release_group(mut o: Origin, id: GroupId) {
     if g.state == .Receiving || g.readers != 0 { return }
     let removed = try o.evict(id)
     assert removed.is_ok()
+}
+
+/// Whether a track that just grew by cost should be trimmed to target. While readers
+/// hold it above that, a pass runs only once per 1/32 of the target.
+priv fn origin_trim_due(mut o: Origin, id: TrackId, target: u64, cost: u64) -> bool {
+    let .Ok(t) = try o.tracks.resolve(id.slot, id.gen) else { return false }
+    if o.tracks.data[t].charged <= target {
+        o.tracks.data[t].trim_wait = 0
+        return false
+    }
+    if o.tracks.data[t].trim_wait > cost {
+        o.tracks.data[t].trim_wait -= cost
+        return false
+    }
+    o.tracks.data[t].trim_wait = std.num.max<u64>(1, target / 32)
+    true
+}
+
+/// Protects a group from the current trim pass.
+priv fn origin_mark_needed(mut o: Origin, id: GroupId) {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return }
+    o.groups.data[i].needed = o.trim_pass
+}
+
+/// Evicts the oldest groups that the current pass found no use for, down to target.
+/// The latest group always stays.
+priv fn origin_trim_track(mut o: Origin, id: TrackId, target: u64) {
+    let .Ok(t) = try o.tracks.resolve(id.slot, id.gen) else { return }
+    let at = 0u64
+    while o.tracks.data[t].charged > target && at < group_index_len(o.tracks.data[t].groups) {
+        let entry = group_index_at(o.tracks.data[t].groups, at)
+        let keep = if o.group(entry.id) is .Some(g) {
+            g.readers != 0 || g.needed == o.trim_pass || g.charged == 0
+        } else { true }
+        if keep || o.tracks.data[t].latest_id == .Some(entry.id) {
+            at += 1
+            continue
+        }
+        let removed = try o.evict(entry.id)
+        assert removed.is_ok()
+    }
 }
 
 /// Only wait for space that another group can actually release. An impossible

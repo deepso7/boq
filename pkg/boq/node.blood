@@ -20,6 +20,10 @@ pub struct NodeConfig {
     pub hop_id: u64 = 0
     pub limits: ResourceLimits = ResourceLimits {}
     pub origin_limits: OriginLimits = OriginLimits {}
+    /// Above this many bytes, a relay's track keeps only its latest group and those that a
+    /// subscription still needs, up to origin_limits. None uses 32 MiB on the relay driver while
+    /// max_track_bytes has its default there, and no target elsewhere.
+    pub track_history_target: Option<u64> = .None
     /// Groups in flight per connection. Additional groups wait for a writer.
     pub max_active_writers: u64 = 16
     /// Stop admitting media at this connection-wide occupancy. Drivers reserve space for control.
@@ -1963,7 +1967,34 @@ priv fn node_rx_frame(mut n: Node, si: u64, ri: u64, size: u64, timestamp: Optio
         return true
     }
     let _ = n.origin.begin_frame_timed(id, size, timestamp) catch { error => fail node_group_code(error) }
+    node_trim_to_target(mut n, id, size.saturating_add(FRAME_COST))
     false
+}
+
+/// Drops history that no subscription needs once a relayed track outgrows its target.
+/// One pass marks what is in use, rather than looking for each group in every session.
+priv fn node_trim_to_target(mut n: Node, id: GroupId, cost: u64) {
+    if n.config.role != .Relay { return }
+    let .Some(target) = n.config.track_history_target else { return }
+    let track = if n.origin.group(id) is .Some(g) { g.track } else { return }
+    if !origin_trim_due(mut n.origin, track, target, cost) { return }
+    n.origin.trim_pass += 1
+    for s in n.sessions {
+        // Groups still arriving. A prefix that no stream feeds is only history.
+        for r in s.rxs { if r.group is .Some(group) { origin_mark_needed(mut n.origin, group) } }
+        if s.lost { continue }
+        for v in s.serves {
+            if v.track != track || v.finishing { continue }
+            // Which groups it gets isn't settled, so it may need any of them.
+            if !v.ok_sent || v.floor_pending { return }
+            for r in v.ranges { if !r.placed && !r.empty { return } }
+            for item in v.queue { origin_mark_needed(mut n.origin, item.group) }
+            for p in v.partial { if p.waiting.is_some() { origin_mark_needed(mut n.origin, p.group) } }
+        }
+        // Without its group, a stream has only a short grace to be acknowledged.
+        for f in s.finished { origin_mark_needed(mut n.origin, f.item.group) }
+    }
+    origin_trim_track(mut n.origin, track, target)
 }
 
 priv fn node_rx_chunk(mut n: Node, si: u64, ri: u64, chunk: [u8]) fails { StreamCode } {

@@ -117,6 +117,20 @@ test "a relay track can use the shared origin budget without increasing it" {
     assert limits.max_total_bytes == boq.OriginLimits {}.max_total_bytes
 }
 
+test "a relay prefers less history unless the caller sets a track limit" {
+    let node = RelayOptions {}.node
+    assert history_target(node) == .Some(33_554_432)
+    node.track_history_target = .Some(1_000)
+    assert history_target(node) == .Some(1_000)
+    for bytes in [16_777_216u64, 134_217_728] {
+        let custom = RelayOptions {}.node
+        custom.origin_limits.max_track_bytes = bytes
+        assert history_target(custom).is_none()
+        custom.track_history_target = .Some(1_000)
+        assert history_target(custom) == .Some(1_000)
+    }
+}
+
 test "small connections reserve control space" {
     let limits = bquic.Limits { connection_send_buffer: 65_536, ..DEFAULT_LIMITS }
     assert media_cap(boq.NodeConfig {}, limits, .Client) == 49_152

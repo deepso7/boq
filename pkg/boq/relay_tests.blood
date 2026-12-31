@@ -799,3 +799,96 @@ test "relay shares the fanout budget among active subscribers only" {
     }
     assert s.link.resets.is_empty()
 }
+
+// Each group below costs 16 payload bytes plus 24 metadata bytes.
+priv const TARGETED: NodeConfig = NodeConfig {
+    origin_limits: OriginLimits { max_track_bytes: 400 },
+    track_history_target: .Some(120),
+    ..RELAY
+}
+
+priv fn relay_keys(s: Sim) -> Vec<u64> fails { PathError, NotFound } {
+    let o = s.nodes[0].origin()
+    [g.key for id in o.groups_in_range(relay_track(s)?, .None, .None) if o.group(id) is .Some(g)]
+}
+
+test "relay history stays at its target while readers keep up" {
+    let (s, track) = sim_relay(TARGETED, 2)?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    for key in 1..=20 {
+        let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])?
+        sim_run(mut s)?
+        assert s.nodes[0].origin().charged <= 120
+    }
+    assert relay_keys(s)? == [18, 19, 20]
+    for node in 2..4 { assert sim_frames(s, node, 0).len() == 20 }
+}
+
+test "relay history passes its target for a paused reader and shrinks once it catches up" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 1, ..TARGETED }, 2)?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=10 {
+        let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])?
+        sim_run(mut s)?
+    }
+    // Exactly the hard limit, all of it queued or partly written.
+    assert relay_keys(s)? == [i for i in 1..11u64]
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    for node in 2..4 { assert sim_frames(s, node, 0).len() == 10 }
+    assert s.link.resets.is_empty()
+    let _ = sim_group(mut s, 1, track, 11, ["0123456789abcdef"])?
+    sim_run(mut s)?
+    assert relay_keys(s)? == [9, 10, 11]
+}
+
+test "a reader that never resumes cannot take relay history past the hard limit" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 1, ..TARGETED }, 2)?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=30 {
+        let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])?
+        sim_run(mut s)?
+        assert s.nodes[0].origin().charged <= 400
+    }
+    assert relay_keys(s)?.len() == 10
+    // The excess goes with the reader that held it.
+    s.link.conns[1].closed = true
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 1, track, 31, ["0123456789abcdef"])?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().charged <= 120
+}
+
+test "relay history past its target keeps groups whose streams await acknowledgement" {
+    let (s, track) = sim_relay(TARGETED, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    for key in 1..=8 {
+        let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])?
+        sim_run(mut s)?
+    }
+    assert relay_keys(s)?.len() == 8
+    // Eviction would have started the drain grace of these streams.
+    sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000 + 1)?
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert s.link.resets.is_empty()
+    assert sim_frames(s, 2, 0).len() == 8
+}
+
+test "a held relay track is searched once per 1/32 of its target" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 1, origin_limits: OriginLimits { max_track_bytes: 40_000 }, track_history_target: .Some(12_800), ..RELAY }, 1)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    let id = s.nodes[1].begin_group(track, 1, sim_time(s))?
+    // 40 bytes a frame, so 600 frames bring 11_200 past the target: 28 steps of 400.
+    for _ in 0..600 { let _ = s.nodes[1].publish_frame(id, "0123456789abcdef")? }
+    sim_run(mut s)?
+    assert s.nodes[0].origin().charged == 24_000
+    assert s.nodes[0].origin().trim_pass == 28
+}

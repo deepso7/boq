@@ -107,9 +107,13 @@ connection gets room for at least one write chunk, subject to its own send cap. 
 slows new writes without cancelling bytes already buffered. The budget is a soft target. Set
 `RelayOptions.node.fanout_send_budget` to `.None` to use only per-connection limits.
 
-By default, a single track can use the relay’s full 64 MiB shared cache to help paused readers catch up.
-This leaves less history for other tracks when one is busy. Set `RelayOptions.node.origin_limits.max_track_bytes`
-to 33,554,432 to restore the previous 32 MiB per-track limit.
+By default, the relay aims to keep about 32 MiB of history per track. It drops the oldest groups that no subscriber
+still needs. Groups that are queued, being sent, awaiting acknowledgement, or partly delivered with more requested can
+take a track up to the full 64 MiB shared cache, which helps paused readers catch up but leaves less history for other
+tracks. The extra history is dropped as more media arrives after the readers catch up.
+
+`RelayOptions.node.track_history_target` changes the 32 MiB target. If you change `origin_limits.max_track_bytes` from
+its 64 MiB default, the track keeps history up to that limit and has no lower target unless you set one.
 
 To keep partial frames from filling a subscriber’s receive window, the scheduler prefers finishing a frame
 before starting another at the same priority. `NodeConfig.max_incomplete_frame_bytes` defaults to 1.5 MiB
