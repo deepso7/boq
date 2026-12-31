@@ -837,7 +837,7 @@ priv fn l7_sweep_tracks(mut n: Node, si: u64) {
     if n.sessions[si].version != .Lite07 { return }
     let known: Vec<KnownInfo07> = []
     for k in n.sessions[si].infos {
-        if n.origin.track(k.track).is_some() && !origin_track_retired(n.origin, k.track) {
+        if n.origin.track(k.track) is .Some(t) && !(t.retired && t.ended) {
             known.push(KnownInfo07 { track: k.track, info: k.info })
         }
     }
@@ -845,7 +845,7 @@ priv fn l7_sweep_tracks(mut n: Node, si: u64) {
     let keys: Vec<u64> = []
     for b in n.sessions[si].bidis {
         let waits = b.kind == .ServeTrack && b.asked && !b.fin
-        let moot = b.kind == .AskTrack && !b.fin && b.track is .Some(track) && (n.origin.track(track).is_none() || origin_track_retired(n.origin, track))
+        let moot = b.kind == .AskTrack && !b.fin && b.track is .Some(track) && !(n.origin.track(track) is .Some(t) && !(t.retired && t.ended))
         if waits || moot { keys.push(b.key) }
     }
     for key in keys {
@@ -1631,7 +1631,7 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
     let largest = t.largest
     let start: Option<u64> = .None
     let recv: Option<(u64, u64)> = .None
-    if !t.retired && node_owner(n, t.broadcast) is .Some(conn) && n.index.get_cloned(conn) is .Some(from) {
+    if !(t.retired && t.ended) && node_owner(n, t.broadcast) is .Some(conn) && n.index.get_cloned(conn) is .Some(from) {
         if sess_shared_recv(n.sessions[from], track) is .Some(ri) {
             let edge = n.sessions[from].recvs[ri].edge
             if edge is .Some(e) && (largest is .None || (largest is .Some(l) && e.group > l.group)) { largest = edge }

@@ -907,3 +907,180 @@ test "lite-07 relay expires retired track for stalled subscriber and evicts unde
     sim_run(mut s)?
     assert sim_frames(s, 2, sub) == ["1:aaaaaaaaaaaaaaaa", "1:bbbbbbbbbbbbbbbb"]
 }
+
+test "lite-07 relay delivers buffered group completed in same pump as SUBSCRIBE_END and withdrawal" {
+    for budget in [65_536u64, 32] {
+        let s = sim_new([NodeConfig { max_active_writers: 1, peer_tick_budget: budget, ..RELAY }, NodeConfig {}, NodeConfig {}])
+        let up = sim_connect_as(mut s, 0, 9, .Lite07)
+        let down = sim_connect_as(mut s, 1, 0, .Lite07)
+        let watch = sim_connect_as(mut s, 2, 0, .Lite07)
+        let _ = sim_say(mut s, 9, up, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+        let ann_stream = sim_say(mut s, 9, up, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
+        let _ = s.nodes[2].watch_announcements(watch, Path.empty())?
+        sim_run(mut s)?
+        let sub = sim_subscribe(mut s, 1, down, "a", VIDEO)?
+        let (up_sub, _) = upstream07_ask(mut s)?
+        sim_add(mut s, 9, up, up_sub, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: largest07(1) }])?, false)?
+        sim_run(mut s)?
+        // Pause subscriber so completed groups remain queued in the relay origin.
+        s.link.conns[down].paused = true
+        s.link.conns[down].window = 8
+        let _ = sim_say(mut s, 9, up, .Uni, wire07_group(0, 1, ["first"], true)?, true)?
+        sim_run(mut s)?
+        // Start group 2 with header and partial frame payload so it enters .Receiving.
+        let body = "second-group-payload-that-spans-multiple-chunks-0123456789abcdef"
+        let full = wire07_group(0, 2, [body.clone()], true)?
+        let split = full.len() / 2
+        let head = std.bytes.Bytes.new()
+        head.push_bytes(full.view_of()[..split])
+        let tail = std.bytes.Bytes.new()
+        tail.push_bytes(full.view_of()[split..])
+        let g2_stream = sim_say(mut s, 9, up, .Uni, head, false)?
+        sim_run(mut s)?
+        assert node_receiving(s.nodes[0].sessions[0], 0)
+        // Make remaining group 2 payload + GROUP_END + FIN, SUBSCRIBE_END, and withdrawal readable in one pump.
+        sim_add(mut s, 9, up, g2_stream, tail, true)?
+        sim_add(mut s, 9, up, up_sub, wire07_replies([.End { group: 3 }])?, false)?
+        sim_add(mut s, 9, up, ann_stream, wire07_announce(false, [.End { id: 0, lost: false }])?, false)?
+        sim_run(mut s)?
+        assert s.nodes[0].origin().find_broadcast(Path.parse("a")?).is_none()
+        assert sim_count(s, 2, { e => e is .Announced { active: false, .. } }) == 1
+        assert s.nodes[0].origin().retired_tracks == 1
+        s.link.conns[down].paused = false
+        sim_run(mut s)?
+        sim_wait(mut s, 250)?
+        let got = sim_frames(s, 1, sub)
+        got.sort()
+        assert got == ["1:first", "2:$body"]
+        assert sim_count(s, 1, { e => e is .GroupEnded { .. } }) == 2
+        assert sim_count(s, 1, { e => e is .TrackEnded { .. } }) == 1
+        assert sim_count(s, 1, { e => e is .SubCancelled { .. } }) == 0
+        assert sim_resets(s, 0, down).is_empty()
+        assert s.nodes[0].origin().retired_tracks == 0
+        assert s.nodes[0].origin().total_bytes() == 0
+    }
+}
+
+test "lite-07 relay chain drains ended track when upstream relay withdraws before SUBSCRIBE_END" {
+    let s = sim_new([
+        NodeConfig { max_active_writers: 1, ..RELAY },
+        NodeConfig { role: .Relay, hop_id: 78, max_active_writers: 1 },
+        NodeConfig {},
+        NodeConfig {},
+        NodeConfig {},
+    ])
+    let ab = sim_connect_as(mut s, 0, 1, .Lite07)
+    let pub_a = sim_connect_as(mut s, 2, 0, .Lite07)
+    let sub_b = sim_connect_as(mut s, 3, 1, .Lite07)
+    let backup_b = sim_connect_as(mut s, 4, 1, .Lite07)
+    let track = sim_publish(mut s, 2, "live/a")?
+    let _ = s.nodes[3].watch_announcements(sub_b, Path.empty())?
+    sim_run(mut s)?
+    // Register a backup publisher on Relay B to verify immediate failover promotion.
+    let backup_track = sim_publish(mut s, 4, "live/a")?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 3, sub_b, "live/a", VIDEO)?
+    sim_run(mut s)?
+    // Publish group 1 with narrow window and hold its uni stream on Relay A -> Relay B
+    // so Relay A queues groups 2..4 while Announce07.End still reaches Relay B immediately.
+    s.link.conns[ab].window = 16
+    let _ = sim_group(mut s, 2, track, 1, ["0123456789abcdef0123456789abcdef"])?
+    // Pump until Relay A opens the first media uni stream to Relay B, then hold that stream.
+    let held_idx: Option<u64> = .None
+    for _ in 0..200 {
+        let _ = sim_step(mut s)
+        for i in 0..s.link.conns[ab].streams.len() {
+            let st = s.link.conns[ab].streams[i]
+            // Streams 0 and 1 opened by Relay A (end 0) are Setup and Announce; index >= 2 is media.
+            if st.opener == 0 && st.dir == .Uni && sim_streams(s, ab, 0, .Uni).len() >= 3 && st.id == sim_streams(s, ab, 0, .Uni)[2] {
+                s.link.conns[ab].streams[i].held = true
+                held_idx = .Some(i)
+                break
+            }
+        }
+        if held_idx.is_some() { break }
+    }
+    let .Some(hi) = held_idx else { fail NotFound {} }
+    for key in 2..=4u64 {
+        let _ = sim_group(mut s, 2, track, key, ["tail $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[2].end_track(track)?
+    sim_wait(mut s, 300)?
+    s.link.conns[pub_a].closed = true
+    sim_run(mut s)?
+    // Relay A retired and withdrew immediately; Relay B promoted backup immediately (and
+    // re-announced the backup route to Relay A) while keeping its upstream receive alive.
+    let .Some(b_on_b) = s.nodes[1].origin().find_broadcast(Path.parse("live/a")?) else { fail NotFound {} }
+    assert node_owner(s.nodes[1], b_on_b) == .Some(backup_b)
+    assert s.nodes[0].origin().retired_tracks == 1
+    assert s.nodes[1].origin().retired_tracks == 1
+    assert sim_count(s, 3, { e => e is .Announced { active: true, .. } }) == 2
+    assert sim_count(s, 3, { e => e is .Announced { active: false, .. } }) == 1
+    // A new subscriber on Relay B immediately routes to the promoted backup publisher.
+    let sub2 = sim_subscribe(mut s, 3, sub_b, "live/a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 4, backup_track, 10, ["from-backup"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 3, sub2) == ["10:from-backup"]
+    // Release the held stream on Relay A -> Relay B so Relay A finishes draining groups 1..4 + SUBSCRIBE_END.
+    s.link.conns[ab].streams[hi].held = false
+    s.link.conns[ab].window = 65_536
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    let got = sim_frames(s, 3, sub)
+    got.sort()
+    assert got == ["1:0123456789abcdef0123456789abcdef", "2:tail 2", "3:tail 3", "4:tail 4"]
+    assert sim_count(s, 3, { e => e is .TrackEnded { sub_id, .. } && sub_id == sub }) == 1
+    assert sim_count(s, 3, { e => e is .SubCancelled { .. } }) == 0
+    assert sim_resets(s, 0, ab).is_empty() && sim_resets(s, 1, sub_b).is_empty()
+    assert s.nodes[0].origin().retired_tracks == 0 && s.nodes[0].origin().total_bytes() == 0
+    assert s.nodes[1].origin().retired_tracks == 0
+}
+
+test "lite-07 relay bounds withdrawn active receive and cancels immediately on upstream disconnect" {
+    // 1. Peer withdraws announcement and leaves subscription open forever: bounded by RETIRED_DRAIN_NS.
+    let s = sim_new([RELAY, NodeConfig {}])
+    let up = sim_connect_as(mut s, 0, 9, .Lite07)
+    let down = sim_connect_as(mut s, 1, 0, .Lite07)
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let ann_stream = sim_say(mut s, 9, up, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, down, "a", VIDEO)?
+    let (up_sub, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, up, up_sub, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: largest07(1) }])?, false)?
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_group(0, 1, ["x"], true)?, true)?
+    sim_run(mut s)?
+    sim_add(mut s, 9, up, ann_stream, wire07_announce(false, [.End { id: 0, lost: false }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().find_broadcast(Path.parse("a")?).is_none()
+    assert s.nodes[0].origin().retired_tracks == 1
+    sim_wait(mut s, RETIRED_DRAIN_NS / 1_000_000 - 1)?
+    assert s.nodes[0].origin().retired_tracks == 1
+    sim_wait(mut s, 1)?
+    assert s.nodes[0].origin().retired_tracks == 0
+    assert s.nodes[0].origin().total_bytes() == 0
+    assert s.nodes[0].sessions[0].recvs.is_empty()
+    assert sim_count(s, 1, { e => e is .SubCancelled { .. } }) == 1
+
+    // 2. Peer withdraws announcement while active, then disconnects without SUBSCRIBE_END: cancels immediately.
+    let s = sim_new([RELAY, NodeConfig {}])
+    let up = sim_connect_as(mut s, 0, 9, .Lite07)
+    let down = sim_connect_as(mut s, 1, 0, .Lite07)
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let ann_stream = sim_say(mut s, 9, up, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, down, "a", VIDEO)?
+    let (up_sub, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, up, up_sub, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: largest07(1) }])?, false)?
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_group(0, 1, ["x"], true)?, true)?
+    sim_run(mut s)?
+    sim_add(mut s, 9, up, ann_stream, wire07_announce(false, [.End { id: 0, lost: false }])?, false)?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().retired_tracks == 1
+    s.link.conns[up].closed = true
+    sim_run(mut s)?
+    assert s.nodes[0].origin().retired_tracks == 0
+    assert s.nodes[0].origin().total_bytes() == 0
+    assert sim_count(s, 1, { e => e is .SubCancelled { .. } }) == 1
+}

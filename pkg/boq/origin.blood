@@ -635,6 +635,11 @@ priv fn origin_set_end_key(mut o: Origin, id: TrackId, end_key: u64) {
     o.tracks.data[i].end_key = .Some(std.num.max(o.tracks.data[i].end_key ?? 0, end_key))
 }
 
+priv fn origin_cap_drain_until(mut o: Origin, id: TrackId, until: u64) {
+    let .Ok(i) = try o.tracks.resolve(id.slot, id.gen) else { return }
+    o.tracks.data[i].drain_until = .Some(std.num.min(until, o.tracks.data[i].drain_until ?? std.u64.MAX))
+}
+
 priv fn origin_abort_receiving(mut o: Origin, id: TrackId) {
     for gid in o.groups_in_range(id, .None, .None) {
         let state = if o.group(gid) is .Some(g) { g.state } else { continue }
