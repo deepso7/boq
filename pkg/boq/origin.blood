@@ -638,12 +638,9 @@ priv fn origin_set_end_key(mut o: Origin, id: TrackId, end_key: u64) {
 priv fn origin_abort_receiving(mut o: Origin, id: TrackId) {
     for gid in o.groups_in_range(id, .None, .None) {
         let state = if o.group(gid) is .Some(g) { g.state } else { continue }
-        if state == .Receiving {
-            let _ = try o.abort_group(gid)
-            let _ = try o.evict(gid)
-        } else if state == .Aborted {
-            let _ = try o.evict(gid)
-        }
+        if state != .Receiving && state != .Aborted { continue }
+        let removed = try o.evict(gid)
+        assert removed.is_ok()
     }
 }
 
@@ -653,15 +650,17 @@ priv fn origin_erase_track(mut o: Origin, id: TrackId) {
     let name = o.tracks.data[t].name.clone()
     let was_retired = o.tracks.data[t].retired
     for group in o.groups_in_range(id, .None, .None) {
-        let _ = try o.evict(group)
+        let removed = try o.evict(group)
+        assert removed.is_ok()
     }
-    let .Ok(t) = try o.tracks.resolve(id.slot, id.gen) else { return }
-    let _ = try o.tracks.erase(t)
+    let erased = try o.tracks.erase(t)
+    assert erased.is_ok()
     if was_retired { o.retired_tracks -= 1 }
     let .Ok(bi) = try o.broadcasts.resolve(b_id.slot, b_id.gen) else { return }
     let _ = o.broadcasts.data[bi].tracks.remove(name)
     if o.broadcasts.data[bi].retired && o.broadcasts.data[bi].tracks.is_empty() {
-        let _ = try o.broadcasts.erase(bi)
+        let removed = try o.broadcasts.erase(bi)
+        assert removed.is_ok()
         if o.broadcasts.data.is_empty() {
             o.spare_bytes = std.bytes.Bytes.new()
             o.spare_frames = []

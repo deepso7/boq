@@ -92,6 +92,10 @@ tail -f app.log | ./boq publish relay.example.com:4443 logs/app lines
 A relay subscribes to a track once, however many subscribers it has, and only while it has any. New subscribers start
 at the latest group. When one falls behind, the oldest groups are dropped, so that it stays live.
 
+When a publisher finishes a track and then disconnects or withdraws the broadcast, existing subscribers
+have up to five seconds to receive queued groups, subject to the usual cache limits. Another publisher
+can reuse the path immediately. Tracks without an explicit end are cancelled on disconnect.
+
 ### Relay flow control
 
 The relay keeps media in the shared origin while a subscriber has at least 64 KiB waiting to be sent.

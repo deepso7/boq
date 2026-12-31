@@ -786,7 +786,7 @@ priv fn node_retire_broadcast(mut n: Node, id: BroadcastId, until: Option<u64>) 
             keep.push(track)
         }
     }
-    let .Ok(gone) = try origin_retire_broadcast(mut n.origin, id, keep.clone(), until) else { return .None }
+    let .Ok(gone) = try origin_retire_broadcast(mut n.origin, id, keep, until) else { return .None }
     for track in keep { node_trim_retired_track(mut n, track) }
     .Some(move gone)
 }
