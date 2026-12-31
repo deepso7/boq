@@ -1,0 +1,97 @@
+# Multi-worker relay
+
+On Linux, `boq relay --workers <n>` spreads client QUIC connections across multiple worker threads in one process.
+Each worker owns its own connections, `boq.Node`, and `boq.Origin` cache, and workers exchange announcements,
+subscriptions, and groups over an in-process `moq-lite-07` bridge while appearing to external peers as one relay hop.
+
+Published numbers in [README.md](../README.md) and [docs/BENCHMARKS.md](BENCHMARKS.md) come from earlier
+single-threaded builds prior to multi-worker support. Multi-worker benchmarks are not yet published.
+
+## CLI usage and fallback
+
+```sh
+./boq relay --listen 127.0.0.1:4443 --cert cert.pem --key key.pem --workers 4
+```
+
+- **Default and range:** `--workers` defaults to `1` and accepts `1` to `32` (`boq.io.MAX_WORKERS`). Invalid values
+  exit with status `2`. With `1` worker, `boq relay` uses the single-task `boq.io.Relay` path with no `SO_REUSEPORT`,
+  no bridge, and no extra threads.
+- **Port `0`, `--hop-id`, and `--version`:** Ephemeral port `0` works with multiple workers (the first socket claims
+  a free port, the rest bind it, and stderr prints one `listening <addr>` line once all workers run). All workers share
+  one `--hop-id` (explicit or random). `--version` controls client ALPN (`auto`, `lite-07`, `lite-04`) while the
+  internal worker bridge always speaks `moq-lite-07`, bridging `04 ↔ 07 ↔ 04` across workers.
+- **Linux port sharing and fallback:** On Linux, `bquic.io.Listener` opens `N` `SO_REUSEPORT` sockets on the same port
+  (after confirming the port is free) and hands stray datagrams to the owning worker if a client migrates addresses.
+  On non-Linux systems, or on Linux if `SO_REUSEPORT` cannot be enabled, `boq` prints a notice to stderr and falls back
+  to `1` worker.
+- **Interop:** `./scripts/interop.sh` accepts `BOQ_RELAY_WORKERS=<n>` to test the interoperability matrix against a
+  multi-worker `boq relay`.
+
+## Bridge, memory, and flow skew
+
+- **In-process bridge (`pkg/boq/io/bridge.blood`):** `WorkerHub` creates one bounded pipe per worker pair
+  (`N * (N - 1) / 2` pipes). Each direction buffers up to **3 MiB** of unread media (1 MiB per stream) plus a separate
+  **1 MiB** control budget (64 KiB per stream) so announcements and subscriptions do not stall behind media, with up to
+  8,192 open streams per kind and 512 unread ended uni streams.
+- **Routing:** Workers apply split horizon (announcing only local-client broadcasts to peer workers), deduplicate to
+  one upstream subscription per track per worker, break duplicate-publisher ties deterministically by lowest
+  `worker_index`, and fail over to waiting publishers on other workers when an active publisher leaves.
+- **Per-worker memory and limits:** Unlike single-worker `07 ↔ 04` relaying (which shares one `Origin` without copying
+  payloads), cross-worker fanout copies serialized `moq-lite-07` frames through the bridge and mirrors cached groups in
+  each worker's `Origin`. All `RelayOptions.node` limits apply **per worker** (default 64 MiB `Origin` max with a
+  32 MiB history target, 3 MiB client `media_send_cap`), except `fanout_send_budget` (default 16 MiB), which is shared
+  loosely as `min(budget, max(2 * (budget / workers), media_send_cap))` (16, 8, and 4 MiB/worker at 2, 4, and 8
+  workers, floored at 3 MiB/worker from 11 to 32 workers). `MoqServerConfig.max_connections` (default 10,000) is shared
+  globally across all workers.
+- **Flow skew:** Linux assigns UDP flows to `SO_REUSEPORT` sockets by 4-tuple hash. Small client counts can cluster on
+  a subset of workers. Each publisher's QUIC receive path lives on one worker, which serves local subscribers and up to
+  `N - 1` bridge pipes.
+
+## Limitations
+
+- **Linux only:** Other OSes always fall back to `1` worker.
+- **Shutdown drains QUIC only:** Stopping calls `Relay.shutdown` on each worker (a shared 2-second deadline in the
+  CLI), which only waits for acknowledgments on data already handed off to `bquic` for client connections. It stops
+  pumping `boq.Node` and the worker bridge, so frames still in `Origin` or crossing the bridge between workers may be
+  lost on shutdown.
+- **Lite-04 unnamed hops:** `moq-lite-04` allows unnamed `0` entries in `Announce.hops`, which `moq-lite-07` claim
+  chains cannot represent. Crossing the internal Lite-07 worker bridge strips `0` entries from the hop chain (preserving
+  Lite-07 hop cost), so Lite-04 subscribers on other workers receive only named hop IDs. Library callers wiring
+  `boq.Node.on_worker_connected` directly without `RelayWorkers` must also configure a shared non-zero `hop_id` for
+  peer failover promotion and loop detection.
+- **Scheduler threads and startup timeout:** Every worker holds a thread for its lifetime. If the runtime cannot start
+  all `w.count()` workers within 10 seconds, startup fails with `WorkerError.NotStarted` and shuts down.
+- **All-or-nothing lifecycle:** All `w.count()` workers must run immediately because the kernel hashes packets to all
+  bound sockets from startup. Any worker failure stops all sibling workers (2-second drain limit) rather than running
+  degraded.
+- **`SO_REUSEPORT` port sharing:** While a multi-worker relay runs on Linux, `SO_REUSEPORT` remains enabled until all
+  workers close, so another process running as the same UID can bind the same port with `SO_REUSEPORT` and receive a
+  share of clients. `--workers 1` binds exclusively.
+- **Lite-07 distinct start ranges:** To stay within the 64-range upstream `moq-lite-07` cap across all workers, each
+  worker limits its external clients to `max(1, 64 / workers)` distinct start anchors per track (`NotSupported` above
+  that). Live subscriptions share one start kind and are unaffected.
+- **No per-worker handle or events:** `RelayWorkers.run` drives the loop internally and discards `NodeEvent`s. Use
+  `boq.io.Relay.listen` when you need custom `step` driving, `take_events`, `conn_count`, `origin_bytes`, or
+  `peer_setup`.
+- **Single-process and experimental:** No multi-host clustering, WebTransport, or relay authorization, and the
+  underlying TLS and QUIC implementations are unaudited.
+
+## Library lifecycle (`boq.io.RelayWorkers`)
+
+`pkg/boq/io` starts no tasks and needs no `.Scheduler` capability. Callers declare `.Scheduler`, provide
+`std.tasks.PoolTasks` alongside `std.sys.Host` and `bquic.io.Native`, and supervise worker tasks directly. For a full
+compiled example, see `relay_workers` in [apps/boq/main.blood](../apps/boq/main.blood) and the API docs in
+[pkg/boq/io/workers.blood](../pkg/boq/io/workers.blood).
+
+- **Listen and validate:** Check `1 <= workers <= boq.io.MAX_WORKERS` before `RelayWorkers.listen` (enforced as a
+  precondition). Read `w.count()` for the actual worker count after platform fallback and `w.local_address()` for the
+  bound port.
+- **Ownership and signals:** Place `defer w.close()` outside the `scope` so every forked task joins before closing.
+  Install signal handlers before forking so worker threads do not intercept them.
+- **Run and readiness:** Fork exactly `w.count()` tasks calling `w.run()` (fewer hits `WorkerError.NotStarted` after
+  10 s, extra calls fail with `WorkerError.Start(.NoCoreLeft)`). Wait for `w.wait_running(limit)` to return `true`
+  before treating the relay as ready.
+- **Stop and errors:** `w.stop(limit)` is non-blocking and only the first call sets the shared shutdown deadline. Idle
+  workers notice within one 200 ms poll turn and run `Relay.shutdown` with the remaining time. On failure, only the
+  first failing worker returns `Start`, `NotStarted`, or `Relay` while siblings shut down cleanly (or return
+  `Shutdown(.Timeout)` if clients miss final ACKs).

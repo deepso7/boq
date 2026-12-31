@@ -9,7 +9,7 @@ pub struct RelayArgs {
     pub cert: str
     @cli.Command(value_name: "PEM", help: "Private key of the certificate")
     pub key: str
-    @cli.Command(value_name: "N", help: "Worker threads, 1 to 32, Linux only; macOS falls back to 1 (default: 1)")
+    @cli.Command(value_name: "N", help: "Worker threads, 1 to 32 (Linux only, falls back to 1, default: 1)")
     pub workers: Option<u64>
     @cli.Command(value_name: "ID", help: "Relay ID for loop detection, 1 to 2^62-1 (default: random)")
     pub hop_id: Option<u64>

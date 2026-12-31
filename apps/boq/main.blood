@@ -75,7 +75,7 @@ priv fn fallback_text(count: u64) -> str {
 priv fn worker_failure(error: boq.io.WorkerError) -> str {
     match error {
         .Start(e) => "start a worker: $e"
-        .NotStarted => "start the workers: the system didn't run all of them"
+        .NotStarted => "start the workers: not all workers started in time (try fewer --workers)"
         .Relay(e) => "relay: $e"
         .Shutdown(e) => "shutdown: $e"
     }

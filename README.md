@@ -43,7 +43,7 @@ Then, in three terminals:
 ## Commands
 
 ```text
-boq relay     --listen <ip:port> --cert <pem> --key <pem> [--hop-id <id>]
+boq relay     --listen <ip:port> --cert <pem> --key <pem> [--workers <n>] [--hop-id <id>]
 boq publish   <addr> <broadcast> <track> [--ca <pem>] [--sni <name>] [--count <n>] [--clock | --group-every <n>]
 boq subscribe <addr> <broadcast> <track> [--ca <pem>] [--sni <name>] [--count <n>] [--clock]
 boq announced <addr> [prefix]            [--ca <pem>] [--sni <name>] [--count <n>]
@@ -54,6 +54,10 @@ boq announced <addr> [prefix]            [--ca <pem>] [--sni <name>] [--count <n
 - `<addr>` is `ip:port`, `[ipv6]:port`, or `host:port`. `--sni` defaults to the host (or `localhost` for an IP), and
   `--ca` replaces the system trust store.
 - `relay` prints `listening <addr>` to stderr once ready. Port `0` picks a free port.
+- `--workers <n>` runs `1` to `32` relay worker threads (default `1`). Only Linux distributes clients across multiple
+  workers on a shared UDP port. Other systems (and Linux setups that cannot share the port) print a notice to stderr
+  and fall back to `1` worker. See [docs/MULTICORE.md](docs/MULTICORE.md) for memory, flow skew, limitations, and
+  library usage.
 - `publish` sends each stdin line as a frame, starting a new group every `--group-every` lines (default 10). With
   `--clock`, it emits UTC time each second in upstream's `clock` format.
 - `subscribe` prints each frame on its own line (`--clock` prepends each group's first frame).
@@ -72,12 +76,15 @@ tail -f app.log | ./boq publish relay.example.com:4443 logs/app lines
 | Package | What it does |
 |---|---|
 | `pkg/boq` | The protocol without I/O: paths, codecs, sessions, the `Origin` group store, and the `Node` router/scheduler. Needs no capabilities and is tested over an in-memory link. |
-| `pkg/boq/io` | Connects a `Node` to bquic. `Relay` and `Client` are single-task event loops driven with `step`. |
+| `pkg/boq/io` | Connects a `Node` to bquic. `Relay` and `Client` are single-task event loops driven with `step`. `RelayWorkers` runs a multi-worker relay over an in-process bridge. |
 | `apps/boq` | The command line tool, using only the public API of the other two. |
 | `bench/boq_bench` | Loopback publisher and subscriber for throughput and latency benchmarks. |
 
-A relay subscribes to a track once regardless of subscriber count, and only while at least one subscriber is active.
-New subscribers join at the latest group; slow ones drop old groups to stay live. Flow-control and cache knobs live on
+A relay subscribes to a track once per worker regardless of local subscriber count, and only while at least one
+subscriber (or peer worker) is active. New subscribers join at the latest group; slow ones drop old groups to stay
+live. With `--workers > 1` on Linux, each worker runs an independent `Node` and `Origin` cache and exchanges
+announcements, subscriptions, and groups with the others over an in-process `moq-lite-07` bridge while appearing to
+peers as a single relay hop. See [docs/MULTICORE.md](docs/MULTICORE.md). Flow-control and cache knobs live on
 `NodeConfig` in `pkg/boq/node.blood`.
 
 ## Interoperability
@@ -97,7 +104,8 @@ New subscribers join at the latest group; slow ones drop old groups to stay live
 | 7 | `boq publish` | `boq relay` | upstream | 04 → 07 |
 
 The first run builds upstream with Cargo (from `.repos/moq`, `MOQ_REPO`, or a fresh clone) and caches binaries and
-certificates in `/tmp/boq-interop` (`BOQ_INTEROP_DIR`). Set `KEEP_LOGS=1` to keep logs on pass.
+certificates in `/tmp/boq-interop` (`BOQ_INTEROP_DIR`). Set `BOQ_RELAY_WORKERS=<n>` to test `boq relay --workers <n>`
+and `KEEP_LOGS=1` to keep logs on pass.
 
 ## Benchmarks
 
