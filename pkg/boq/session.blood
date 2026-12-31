@@ -513,9 +513,11 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
 
 /// ACKs arrive only between pumps. Refresh once before expiry or cancellation,
 /// then account for new streams as they finish during this turn.
-priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, mut l: L) {
+/// When retired tracks are draining, records delivered groups that may now be reclaimed.
+priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, o: Origin, mut l: L, mut trimmed: Vec<GroupId>) {
     let total = 0u64
     let delivered = false
+    let track_retired = o.retired_tracks > 0
     for v in mut s.serves {
         for w in mut v.writers {
             let bytes = l.send_buffered(s.conn, w.stream) ?? 0
@@ -538,6 +540,9 @@ priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, mut l: L) {
         } else {
             f.delivered = true
             for v in mut s.serves { if v.bidi == f.bidi { v.priority_changed = true } }
+            if track_retired && o.group(f.item.group) is .Some(g) && g.readers == 0 && origin_track_retired(o, g.track) {
+                trimmed.push(f.item.group)
+            }
             l.forget(s.conn, f.stream)
             delivered = true
         }

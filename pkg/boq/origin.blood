@@ -114,6 +114,7 @@ pub struct Broadcast {
     pub owner_conn: Option<u64>
     pub hops: Vec<u64>
     pub meta: RouteMeta = RouteMeta {}
+    priv retired: bool = false
     priv tracks: std.SecureMap<str, TrackId>
 }
 
@@ -255,6 +256,11 @@ pub struct Track {
     priv app_owned: bool = false
     /// The highest key that was evicted.
     priv evicted_key: Option<u64> = .None
+    /// Cached Lite-07 exclusive end key so draining tracks preserve SUBSCRIBE_END after trimming.
+    priv end_key: Option<u64> = .None
+    /// Detached from its broadcast path to drain already-received groups to existing subscribers.
+    priv retired: bool = false
+    priv drain_until: Option<u64> = .None
     priv charged: u64 = 0
     priv groups: GroupIndex
     priv latest_id: Option<GroupId> = .None
@@ -309,6 +315,7 @@ pub struct Origin {
     priv spare_bytes: std.bytes.Bytes
     priv spare_frames: Vec<FrameSpan>
     priv borrower: Option<GroupId> = .None
+    priv retired_tracks: u64 = 0
     priv received: u64 = 0
     priv charged: u64 = 0
 }
@@ -434,6 +441,7 @@ priv fn origin_prune_track(mut o: Origin, id: TrackId) {
 
 priv fn origin_demand_track(mut o: Origin, broadcast: BroadcastId, name: str) -> TrackId fails { OriginError } {
     let i = o.broadcasts.resolve(broadcast.slot, broadcast.gen)?
+    if o.broadcasts.data[i].retired { fail .Stale }
     if o.find_track(broadcast, name) is .Some(id) { return id }
     if o.broadcasts.data[i].tracks.len() >= o.limits.max_tracks_per_broadcast { fail .TooManyTracks }
     let (slot, gen) = o.tracks.add(Track { broadcast, name: name.clone(), groups: group_index_new() })
@@ -583,30 +591,138 @@ pub struct RemovedBroadcast { pub id: BroadcastId, pub path: Path }
 pub fn Origin.unannounce(mut o: Origin, id: BroadcastId) -> RemovedBroadcast fails { OriginError } {
     let i = o.broadcasts.resolve(id.slot, id.gen)?
     let path = o.broadcasts.data[i].path.clone()
+    let was_retired = o.broadcasts.data[i].retired
     let tracks = o.broadcasts.data[i].tracks.values()
     for track in tracks {
         let t = o.tracks.resolve(track.slot, track.gen)?
+        let track_retired = o.tracks.data[t].retired
         let groups = o.groups_in_range(track, .None, .None)
         for group in groups { o.evict(group)? }
         let _ = o.tracks.erase(t)?
+        if track_retired { o.retired_tracks -= 1 }
     }
-    let _ = o.paths.remove(path.as_str())
+    if !was_retired { let _ = o.paths.remove(path.as_str()) }
     let _ = o.broadcasts.erase(i)?
     o.spare_bytes = std.bytes.Bytes.new()
     o.spare_frames = []
     RemovedBroadcast { id, path: move path }
 }
 
-pub fn Origin.remove_by_owner(mut o: Origin, owner_conn: Option<u64>) -> Vec<RemovedBroadcast> fails { OriginError } {
+priv fn origin_owned_broadcasts(o: Origin, owner_conn: Option<u64>) -> Vec<BroadcastId> {
     let ids: Vec<BroadcastId> = []
     for id in o.paths.values_view() {
         if o.broadcast(id) is .Some(b) {
             if b.owner_conn == owner_conn { ids.push(id) }
         }
     }
+    ids
+}
+
+pub fn Origin.remove_by_owner(mut o: Origin, owner_conn: Option<u64>) -> Vec<RemovedBroadcast> fails { OriginError } {
+    let ids = origin_owned_broadcasts(o, owner_conn)
     let removed: Vec<RemovedBroadcast> = []
     for id in ids { removed.push(o.unannounce(id)?) }
     removed
+}
+
+priv fn origin_track_retired(o: Origin, id: TrackId) -> bool {
+    let .Some(t) = o.track(id) else { return false }
+    t.retired
+}
+
+priv fn origin_set_end_key(mut o: Origin, id: TrackId, end_key: u64) {
+    let .Ok(i) = try o.tracks.resolve(id.slot, id.gen) else { return }
+    o.tracks.data[i].end_key = .Some(std.num.max(o.tracks.data[i].end_key ?? 0, end_key))
+}
+
+priv fn origin_abort_receiving(mut o: Origin, id: TrackId) {
+    for gid in o.groups_in_range(id, .None, .None) {
+        let state = if o.group(gid) is .Some(g) { g.state } else { continue }
+        if state == .Receiving {
+            let _ = try o.abort_group(gid)
+            let _ = try o.evict(gid)
+        } else if state == .Aborted {
+            let _ = try o.evict(gid)
+        }
+    }
+}
+
+priv fn origin_erase_track(mut o: Origin, id: TrackId) {
+    let .Ok(t) = try o.tracks.resolve(id.slot, id.gen) else { return }
+    let b_id = o.tracks.data[t].broadcast
+    let name = o.tracks.data[t].name.clone()
+    let was_retired = o.tracks.data[t].retired
+    for group in o.groups_in_range(id, .None, .None) {
+        let _ = try o.evict(group)
+    }
+    let .Ok(t) = try o.tracks.resolve(id.slot, id.gen) else { return }
+    let _ = try o.tracks.erase(t)
+    if was_retired { o.retired_tracks -= 1 }
+    let .Ok(bi) = try o.broadcasts.resolve(b_id.slot, b_id.gen) else { return }
+    let _ = o.broadcasts.data[bi].tracks.remove(name)
+    if o.broadcasts.data[bi].retired && o.broadcasts.data[bi].tracks.is_empty() {
+        let _ = try o.broadcasts.erase(bi)
+        if o.broadcasts.data.is_empty() {
+            o.spare_bytes = std.bytes.Bytes.new()
+            o.spare_frames = []
+        }
+    }
+}
+
+/// Detaches a broadcast from the routing table immediately while keeping listed
+/// ended tracks alive to drain already-received groups to existing subscribers.
+priv fn origin_retire_broadcast(
+    mut o: Origin,
+    id: BroadcastId,
+    keep: Vec<TrackId>,
+    until: Option<u64>,
+) -> RemovedBroadcast fails { OriginError } {
+    if keep.is_empty() { return o.unannounce(id)? }
+    let i = o.broadcasts.resolve(id.slot, id.gen)?
+    let path = o.broadcasts.data[i].path.clone()
+    let was_retired = o.broadcasts.data[i].retired
+    if !was_retired { let _ = o.paths.remove(path.as_str()) }
+    o.broadcasts.data[i].retired = true
+    let tracks = o.broadcasts.data[i].tracks.values()
+    for track in tracks {
+        if keep.contains(track) {
+            if (try o.tracks.resolve(track.slot, track.gen)) is .Ok(t) {
+                if !o.tracks.data[t].retired {
+                    o.tracks.data[t].retired = true
+                    o.retired_tracks += 1
+                }
+                if until is .Some(at) {
+                    o.tracks.data[t].drain_until = .Some(std.num.min(at, o.tracks.data[t].drain_until ?? std.u64.MAX))
+                }
+            }
+        } else {
+            origin_erase_track(mut o, track)
+        }
+    }
+    RemovedBroadcast { id, path: move path }
+}
+
+priv fn origin_retired_tracks(mut o: Origin, now: u64, grace: u64) -> Vec<(TrackId, u64)> {
+    let out: Vec<(TrackId, u64)> = []
+    if o.retired_tracks == 0 { return move out }
+    for i in 0..o.tracks.data.len() {
+        if !o.tracks.data[i].retired { continue }
+        let until = o.tracks.data[i].drain_until ?? now.saturating_add(grace)
+        o.tracks.data[i].drain_until = .Some(until)
+        let slot = o.tracks.reverse[i]
+        out.push((TrackId { slot, gen: o.tracks.slots[slot].gen }, until))
+    }
+    out
+}
+
+priv fn origin_next_retired_deadline(o: Origin) -> Option<u64> {
+    if o.retired_tracks == 0 { return .None }
+    let best = std.u64.MAX
+    for i in 0..o.tracks.data.len() {
+        if !o.tracks.data[i].retired { continue }
+        best = std.num.min(best, o.tracks.data[i].drain_until ?? 0)
+    }
+    if best == std.u64.MAX { .None } else { .Some(best) }
 }
 
 /// Which group begin_group would evict for a new key, if the track is full.
@@ -687,11 +803,12 @@ priv fn Origin.make_room(mut o: Origin, keep: GroupId, t: u64, local: u64, globa
     let on_track: u64 = 0
     for i in 0..o.tracks.data.len() {
         if global <= local && i != t { continue }
+        let retired = o.tracks.data[i].retired
         for idx in 0..group_index_len(o.tracks.data[i].groups) {
             let entry = group_index_at(o.tracks.data[i].groups, idx)
             if entry.id == keep { continue }
             let .Some(g) = o.group(entry.id) else { fail .Stale }
-            if g.state != .Aborted && o.tracks.data[i].latest_key == .Some(entry.key) { continue }
+            if !retired && g.state != .Aborted && o.tracks.data[i].latest_key == .Some(entry.key) { continue }
             if g.charged == 0 { continue }
             available += g.charged
             if i == t { on_track += g.charged }

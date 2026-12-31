@@ -836,12 +836,16 @@ priv fn l7_find_target(n: Node, target: Target07) -> BroadcastId fails { StreamC
 priv fn l7_sweep_tracks(mut n: Node, si: u64) {
     if n.sessions[si].version != .Lite07 { return }
     let known: Vec<KnownInfo07> = []
-    for k in n.sessions[si].infos { if n.origin.track(k.track).is_some() { known.push(KnownInfo07 { track: k.track, info: k.info }) } }
+    for k in n.sessions[si].infos {
+        if n.origin.track(k.track).is_some() && !origin_track_retired(n.origin, k.track) {
+            known.push(KnownInfo07 { track: k.track, info: k.info })
+        }
+    }
     n.sessions[si].infos = move known
     let keys: Vec<u64> = []
     for b in n.sessions[si].bidis {
         let waits = b.kind == .ServeTrack && b.asked && !b.fin
-        let moot = b.kind == .AskTrack && !b.fin && b.track is .Some(track) && n.origin.track(track).is_none()
+        let moot = b.kind == .AskTrack && !b.fin && b.track is .Some(track) && (n.origin.track(track).is_none() || origin_track_retired(n.origin, track))
         if waits || moot { keys.push(b.key) }
     }
     for key in keys {
@@ -1627,7 +1631,7 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
     let largest = t.largest
     let start: Option<u64> = .None
     let recv: Option<(u64, u64)> = .None
-    if node_owner(n, t.broadcast) is .Some(conn) && n.index.get_cloned(conn) is .Some(from) {
+    if !t.retired && node_owner(n, t.broadcast) is .Some(conn) && n.index.get_cloned(conn) is .Some(from) {
         if sess_shared_recv(n.sessions[from], track) is .Some(ri) {
             let edge = n.sessions[from].recvs[ri].edge
             if edge is .Some(e) && (largest is .None || (largest is .Some(l) && e.group > l.group)) { largest = edge }
@@ -1753,8 +1757,8 @@ priv fn l7_finish_serve(mut n: Node, si: u64, vi: u64) {
     let track = n.sessions[si].serves[vi].track
     let .Some(t) = n.origin.track(track) else { return }
     if t.ended && !n.sessions[si].serves[vi].end_sent {
-        let group: u64 = 0
-        if t.latest_key is .Some(key) { group = key.saturating_add(1) }
+        let group = t.end_key ?? 0
+        if t.latest_key is .Some(key) { group = std.num.max(group, key.saturating_add(1)) }
         if n.origin.latest_group(track) is .Some(id) { group = std.num.max(group, l7_group_end(n, id) ?? 0) }
         n.sessions[si].serves[vi].end_sent = true
         l7_name_gaps(mut n, si, vi, group)

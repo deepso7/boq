@@ -253,19 +253,25 @@ pub fn Node.on_streams_available(mut n: Node, conn: u64, dir: Dir, _now: std.tim
 }
 
 /// The connection ended. Reads what had arrived, then drops the session and all
-/// that its peer announced, with every byte of it. An application that wants the
+/// that its peer announced, with every byte of it, except ended tracks on a relay
+/// that existing subscribers are still draining. An application that wants the
 /// last frames pumps and looks at its events first.
 pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now: std.time.Instant) {
     let _ = n.setups.remove(conn)
     let .Some(si) = n.index.get_cloned(conn) else { return }
-    if !n.sessions[si].refused {
+    let refused = n.sessions[si].refused
+    if !refused {
         for b in mut n.sessions[si].bidis { b.readable = b.stream.is_some() && !b.rx_done }
         for r in mut n.sessions[si].rxs { r.readable = true }
         node_read(mut n, mut l, si, now, std.u64.MAX)
+        refused = n.sessions[si].refused
     }
+    let ended_recvs: Vec<(TrackId, Option<u64>)> = []
     for r in n.sessions[si].recvs {
         if r.app && r.state != .Done {
             n.events.push(.SubCancelled { conn, sub_id: r.id, code: StreamCode.SessionClosed.to_u64() ?? 0 })
+        } else if !r.app && !refused && n.config.role == .Relay && r.state is .Draining(_) {
+            ended_recvs.push((r.track, r.last))
         }
     }
     let tracks: Vec<TrackId> = []
@@ -277,7 +283,17 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
     let _ = n.index.remove(conn)
     if si < n.sessions.len() { n.index.insert(n.sessions[si].conn, si) }
     for track in tracks { node_demand(mut n, track) }
-    let removed = n.origin.remove_by_owner(.Some(conn)) ?? []
+    for (track, last) in ended_recvs { node_end_relayed_track(mut n, track, last) }
+    let removed: Vec<RemovedBroadcast> = []
+    if n.config.role == .Relay && !refused {
+        for id in origin_owned_broadcasts(n.origin, .Some(conn)) {
+            if node_retire_broadcast(mut n, id, .Some(now.ns.saturating_add(RETIRED_DRAIN_NS))) is .Some(r) {
+                removed.push(move r)
+            }
+        }
+    } else {
+        removed = n.origin.remove_by_owner(.Some(conn)) ?? []
+    }
     node_evictions(mut n)
     for r in removed { node_tell_ended(mut n, r) }
     for r in removed { node_promote(mut n, r.path) }
@@ -287,12 +303,14 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
 /// Does all work there is, up to the budget of each connection. True means that
 /// more could be done at once: poll for events without waiting, and pump again.
 pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instant) -> bool {
+    let trimmed: Vec<GroupId> = []
     for si in 0..n.sessions.len() {
         n.sessions[si].ack_retry = std.u64.MAX
-        sess_refresh_finished(mut n.sessions[si], mut l)
+        sess_refresh_finished(mut n.sessions[si], n.origin, mut l, mut trimmed)
         node_act(mut n, mut l, si)
         if !n.sessions[si].lost { node_read(mut n, mut l, si, now, n.config.peer_tick_budget) }
     }
+    for id in trimmed { node_trim_retired_group(mut n, id) }
     node_evictions(mut n)
     node_reclaim_inbox(mut n)
     node_sweep(mut n, now)
@@ -363,6 +381,7 @@ pub fn Node.next_deadline(n: Node, now: std.time.Instant) -> Option<std.time.Ins
             if r.state is .Draining(until) && !node_receiving(s, r.id) { best = std.num.min(best, until) }
         }
     }
+    if origin_next_retired_deadline(n.origin) is .Some(until) { best = std.num.min(best, until) }
     if best == std.u64.MAX { return .None }
     .Some(std.time.Instant { ns: std.num.max(best, now.ns) })
 }
@@ -694,10 +713,102 @@ priv fn node_register(mut n: Node, si: u64, path: Path, hops: [u64]) {
     if added is .Ok(id) { node_tell_active(mut n, id) }
 }
 
+/// How long a retired ended track may drain already-received groups to existing subscribers.
+priv const RETIRED_DRAIN_NS: u64 = 5_000_000_000
+
+priv fn node_record_end_key(mut n: Node, track: TrackId, extra: Option<u64>) {
+    let (end_key, latest_key) = if n.origin.track(track) is .Some(t) { (std.num.max(t.end_key ?? 0, extra ?? 0), t.latest_key) } else { return }
+    if latest_key is .Some(key) { end_key = std.num.max(end_key, key.saturating_add(1)) }
+    if n.origin.latest_group(track) is .Some(id) { end_key = std.num.max(end_key, l7_group_end(n, id) ?? 0) }
+    origin_set_end_key(mut n.origin, track, end_key)
+}
+
+priv fn node_end_relayed_track(mut n: Node, track: TrackId, last: Option<u64>) {
+    let already_ended = if n.origin.track(track) is .Some(t) { t.ended } else { return }
+    node_record_end_key(mut n, track, last)
+    origin_abort_receiving(mut n.origin, track)
+    if !already_ended {
+        let ended = try n.origin.end_track(track)
+        assert ended.is_ok()
+    }
+}
+
+priv fn node_track_has_draining_serves(n: Node, track: TrackId) -> bool {
+    for s in n.sessions {
+        if s.lost { continue }
+        for v in s.serves {
+            if v.track == track && !v.finishing { return true }
+        }
+    }
+    false
+}
+
+priv fn node_group_referenced(n: Node, track: TrackId, id: GroupId) -> bool {
+    let .Some(g) = n.origin.group(id) else { return false }
+    if g.readers != 0 { return true }
+    for s in n.sessions {
+        if s.lost { continue }
+        for v in s.serves {
+            if v.track != track || v.finishing { continue }
+            if !v.ok_sent { return true }
+            if v.lite07 {
+                for r in v.ranges { if !r.placed { return true } }
+            }
+            for item in v.queue { if item.group == id { return true } }
+            for p in v.partial { if p.group == id { return true } }
+        }
+        for f in s.finished { if f.item.group == id { return true } }
+    }
+    false
+}
+
+priv fn node_trim_retired_group(mut n: Node, id: GroupId) {
+    let (readers, track) = if n.origin.group(id) is .Some(g) { (g.readers, g.track) } else { return }
+    if readers != 0 || !origin_track_retired(n.origin, track) { return }
+    if !node_group_referenced(n, track, id) { origin_release_group(mut n.origin, id) }
+}
+
+priv fn node_trim_retired_track(mut n: Node, track: TrackId) {
+    for id in n.origin.groups_in_range(track, .None, .None) {
+        if !node_group_referenced(n, track, id) { origin_release_group(mut n.origin, id) }
+    }
+}
+
+priv fn node_retire_broadcast(mut n: Node, id: BroadcastId, until: Option<u64>) -> Option<RemovedBroadcast> {
+    let tracks = if n.origin.broadcast(id) is .Some(b) { b.tracks.values() } else { return .None }
+    let keep: Vec<TrackId> = []
+    if n.config.role == .Relay {
+        for track in tracks {
+            let ended = n.origin.track(track) is .Some(t) && t.ended
+            if !ended || !node_track_has_draining_serves(n, track) { continue }
+            node_record_end_key(mut n, track, .None)
+            origin_abort_receiving(mut n.origin, track)
+            keep.push(track)
+        }
+    }
+    let .Ok(gone) = try origin_retire_broadcast(mut n.origin, id, keep.clone(), until) else { return .None }
+    for track in keep { node_trim_retired_track(mut n, track) }
+    .Some(move gone)
+}
+
 priv fn node_withdraw(mut n: Node, conn: u64, path: Path) {
     let .Some(id) = n.origin.find_broadcast(path) else { return }
     let ours = n.origin.broadcast(id) is .Some(b) && b.owner_conn == .Some(conn)
-    if ours { node_unannounce(mut n, id) }
+    if !ours { return }
+    if n.config.role == .Relay && n.index.get_cloned(conn) is .Some(si) {
+        let tracks = if n.origin.broadcast(id) is .Some(b) { b.tracks.values() } else { [] }
+        for track in tracks {
+            let .Some(ri) = sess_shared_recv(n.sessions[si], track) else { continue }
+            let draining = n.sessions[si].recvs[ri].state is .Draining(_) && !node_receiving(n.sessions[si], n.sessions[si].recvs[ri].id)
+            let last = n.sessions[si].recvs[ri].last
+            node_cancel(mut n, si, ri)
+            if draining { node_end_relayed_track(mut n, track, last) }
+        }
+    }
+    let .Some(gone) = node_retire_broadcast(mut n, id, .None) else { return }
+    node_evictions(mut n)
+    node_tell_ended(mut n, gone)
+    node_promote(mut n, gone.path)
 }
 
 priv fn node_on_announce(mut n: Node, si: u64, bi: u64, message: Announce) {
@@ -895,6 +1006,13 @@ priv fn node_demand(mut n: Node, track: TrackId) {
 }
 
 priv fn node_prune_track(mut n: Node, track: TrackId) {
+    if origin_track_retired(n.origin, track) {
+        if !node_track_has_draining_serves(n, track) {
+            origin_erase_track(mut n.origin, track)
+            node_evictions(mut n)
+        }
+        return
+    }
     let .Some(t) = n.origin.track(track) else { return }
     if t.subscriber_count != 0 { return }
     for s in n.sessions {
@@ -904,6 +1022,7 @@ priv fn node_prune_track(mut n: Node, track: TrackId) {
 }
 
 priv fn node_sync_upstream(mut n: Node, track: TrackId) {
+    if origin_track_retired(n.origin, track) { return }
     let .Some(t) = n.origin.track(track) else { return }
     let (broadcast, ended) = (t.broadcast, t.ended)
     let owner = node_owner(n, broadcast)
@@ -1134,7 +1253,20 @@ priv fn node_reply(mut n: Node, si: u64, vi: u64, reply: SubscribeReply) {
 
 // Work that time or other sessions cause
 
+priv fn node_sweep_retired(mut n: Node, now: std.time.Instant) {
+    if n.origin.retired_tracks == 0 { return }
+    let changed = false
+    for (track, until) in origin_retired_tracks(mut n.origin, now.ns, RETIRED_DRAIN_NS) {
+        if until <= now.ns || !node_track_has_draining_serves(n, track) {
+            origin_erase_track(mut n.origin, track)
+            changed = true
+        }
+    }
+    if changed { node_evictions(mut n) }
+}
+
 priv fn node_sweep(mut n: Node, now: std.time.Instant) {
+    node_sweep_retired(mut n, now)
     for si in 0..n.sessions.len() {
         if n.sessions[si].lost { continue }
         let ids: Vec<u64> = []
@@ -1158,7 +1290,7 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
     let .Some(ri) = sess_recv(n.sessions[si], id) else { return }
     let (app, track) = (n.sessions[si].recvs[ri].app, n.sessions[si].recvs[ri].track)
     if n.sessions[si].recvs[ri].state == .Done { return }
-    if n.origin.track(track).is_none() {
+    if n.origin.track(track).is_none() || origin_track_retired(n.origin, track) {
         // The peer withdrew the broadcast.
         if app {
             if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .Cancelled) }
@@ -1177,16 +1309,29 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
         n.sessions[si].recvs[ri].state = .Done
         n.events.push(.TrackEnded { conn: n.sessions[si].conn, sub_id: id })
     } else {
+        let last = n.sessions[si].recvs[ri].last
         let removed = try n.sessions[si].recvs.remove(ri)
         assert removed.is_ok()
-        let ended = try n.origin.end_track(track)
-        assert ended.is_ok()
+        node_end_relayed_track(mut n, track, last)
     }
+}
+
+priv fn node_finish_retired_serve(mut n: Node, si: u64, vi: u64, key: u64, now: std.time.Instant) {
+    if sess_bidi(n.sessions[si], key) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
+    for f in mut n.sessions[si].finished {
+        if f.bidi != key || f.retired.is_some() { continue }
+        let until = now.ns.saturating_add(DRAIN_GRACE_NS)
+        f.retired = .Some(until)
+        n.sessions[si].finished_deadline = std.num.min(n.sessions[si].finished_deadline, until)
+    }
+    let track = sess_drop_serve(mut n.sessions[si], mut n.origin, vi, true)
+    node_prune_track(mut n, track)
 }
 
 priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) {
     let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
-    let .Some(t) = n.origin.track(n.sessions[si].serves[vi].track) else {
+    let track = n.sessions[si].serves[vi].track
+    let .Some(t) = n.origin.track(track) else {
         if n.sessions[si].serves[vi].end_sent {
             // All was said and delivered, and nothing can be asked for any more.
             if sess_bidi(n.sessions[si], key) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
@@ -1194,6 +1339,11 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
         } else {
             node_reject(mut n, si, vi, .NotFound)
         }
+        return
+    }
+    let retired = t.retired
+    if retired && n.sessions[si].serves[vi].finishing {
+        node_finish_retired_serve(mut n, si, vi, key, now)
         return
     }
     let demand = t.demand
@@ -1219,10 +1369,14 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
         }
         if lite07 {
             l7_finish_serve(mut n, si, vi)
+            if retired && n.sessions[si].serves[vi].finishing {
+                node_finish_retired_serve(mut n, si, vi, key, now)
+            }
             return
         }
         n.sessions[si].serves[vi].finishing = true
         if sess_bidi(n.sessions[si], key) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
+        if retired { node_finish_retired_serve(mut n, si, vi, key, now) }
     } else if node_is_served(n.sessions[si], n.sessions[si].serves[vi]) {
         for f in mut n.sessions[si].finished {
             if f.bidi != key || f.retired.is_some() { continue }
@@ -2400,6 +2554,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
     let .Some(charge) = l.send_buffered(conn, stream) else {
         n.sessions[si].serves[vi].priority_changed = true
         l.forget(conn, stream)
+        if n.origin.retired_tracks > 0 { node_trim_retired_group(mut n, item.group) }
         return
     }
     let bidi = n.sessions[si].serves[vi].bidi

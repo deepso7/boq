@@ -738,3 +738,168 @@ test "lite-07 relay bounds incomplete frames and reads ascending bursts oldest f
     let got = down07_keys(mut s)?
     assert got == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 }
+
+test "lite-07 relay drains ended track after publisher closes while freeing path for reuse" {
+    let (s, track) = sim_relay07(NodeConfig { max_active_writers: 1, ..RELAY }, .Lite07, [.Lite07, .Lite04, .Lite07])?
+    let _ = s.nodes[4].watch_announcements(3, Path.empty())?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    // Pause both subscribers so groups remain queued in the relay origin.
+    for conn in [1u64, 2] {
+        s.link.conns[conn].paused = true
+        s.link.conns[conn].window = 8
+    }
+    for key in 1..=4u64 {
+        let _ = sim_group(mut s, 1, track, key, ["frame $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[1].end_track(track)?
+    sim_wait(mut s, 300)?
+    s.link.conns[0].closed = true
+    sim_run(mut s)?
+    // Path is free and watchers hear the end immediately while old subscribers still drain.
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
+    assert sim_count(s, 4, { e => e is .Announced { active: false, .. } }) == 1
+    assert s.nodes[0].origin().retired_tracks == 1
+    // Immediate path reuse by a new publisher works while old subscribers are still paused.
+    let reused = sim_publish(mut s, 4, "live/a")?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_some()
+    // Unpause old subscribers: both finish draining every group and receive TrackEnded.
+    for conn in [1u64, 2] { s.link.conns[conn].paused = false }
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    for node in 2..4 {
+        let got = sim_frames(s, node, 0)
+        got.sort()
+        assert got == ["1:frame 1", "2:frame 2", "3:frame 3", "4:frame 4"]
+        assert sim_count(s, node, { e => e is .TrackEnded { .. } }) == 1
+        assert sim_count(s, node, { e => e is .SubCancelled { .. } }) == 0
+    }
+    assert sim_resets(s, 0, 1).is_empty() && sim_resets(s, 0, 2).is_empty()
+    assert s.nodes[0].origin().retired_tracks == 0
+    assert s.nodes[0].origin().total_bytes() == 0
+    // New broadcast on the reused path remains intact.
+    let sub = sim_subscribe(mut s, 2, 1, "live/a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 4, reused, 10, ["fresh"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 2, sub) == ["10:fresh"]
+}
+
+test "lite-07 relay drains ended track on immediate publisher close before drain grace" {
+    let (s, track) = sim_relay07(NodeConfig { max_active_writers: 1, ..RELAY }, .Lite07, [.Lite07])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=3u64 {
+        let _ = sim_group(mut s, 1, track, key, ["fast $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[1].end_track(track)?
+    sim_run(mut s)?
+    // Close immediately without waiting for the 250 ms upstream drain grace.
+    s.link.conns[0].closed = true
+    sim_run(mut s)?
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    let got = sim_frames(s, 2, 0)
+    got.sort()
+    assert got == ["1:fast 1", "2:fast 2", "3:fast 3"]
+    assert sim_count(s, 2, { e => e is .TrackEnded { .. } }) == 1
+    assert sim_resets(s, 0, 1).is_empty()
+    assert s.nodes[0].origin().retired_tracks == 0
+    assert s.nodes[0].origin().total_bytes() == 0
+}
+
+test "lite-07 relay drains ended track on withdrawal and promotes backup publisher immediately" {
+    let (s, track) = sim_relay07(NodeConfig { max_active_writers: 1, ..RELAY }, .Lite07, [.Lite07, .Lite07])?
+    let _ = s.nodes[2].watch_announcements(1, Path.empty())?
+    let backup = sim_publish(mut s, 3, "live/a")?
+    sim_run(mut s)?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=3u64 {
+        let _ = sim_group(mut s, 1, track, key, ["primary $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[1].end_track(track)?
+    sim_wait(mut s, 300)?
+    let .Some(b) = s.nodes[1].origin().find_broadcast(Path.parse("live/a")?) else { fail NotFound {} }
+    s.nodes[1].unpublish_broadcast(b)?
+    sim_run(mut s)?
+    // Backup is promoted immediately while old subscriber still drains primary's ended track.
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_some()
+    assert s.nodes[0].origin().retired_tracks == 1
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    let got = sim_frames(s, 2, 0)
+    got.sort()
+    assert got == ["1:primary 1", "2:primary 2", "3:primary 3"]
+    assert sim_count(s, 2, { e => e is .TrackEnded { .. } }) == 1
+    assert sim_count(s, 2, { e => e is .Announced { active: true, .. } }) == 2
+    assert s.nodes[0].origin().retired_tracks == 0
+    assert s.nodes[0].origin().total_bytes() == 0
+    // New subscription goes to the promoted backup publisher.
+    s.nodes[2].unsubscribe(1, 0)
+    let sub = sim_subscribe(mut s, 2, 1, "live/a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 3, backup, 1, ["backup"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 2, sub) == ["1:backup"]
+}
+
+test "lite-07 relay expires retired track for stalled subscriber and evicts under global pressure" {
+    // 1. Stalled subscriber hits bounded RETIRED_DRAIN_NS deadline.
+    let (s, track) = sim_relay07(NodeConfig { max_active_writers: 1, ..RELAY }, .Lite07, [.Lite07])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    for key in 1..=2u64 {
+        let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])?
+        sim_run(mut s)?
+    }
+    s.nodes[1].end_track(track)?
+    sim_wait(mut s, 300)?
+    s.link.conns[0].closed = true
+    sim_run(mut s)?
+    assert s.nodes[0].origin().retired_tracks == 1
+    assert s.nodes[0].origin().total_bytes() > 0
+    sim_wait(mut s, RETIRED_DRAIN_NS / 1_000_000 - 1)?
+    assert s.nodes[0].origin().retired_tracks == 1
+    sim_wait(mut s, 1)?
+    assert s.nodes[0].origin().retired_tracks == 0
+    assert s.nodes[0].origin().total_bytes() == 0
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_count(s, 2, { e => e is .SubCancelled { .. } }) == 1
+
+    // 2. Global memory pressure reclaims a retired track (including its latest group) for a live broadcast.
+    let limits = OriginLimits { max_total_bytes: 80 }
+    let (s, track) = sim_relay07(NodeConfig { origin_limits: limits, max_active_writers: 1, ..RELAY }, .Lite07, [.Lite07, .Lite07])?
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    s.link.conns[1].window = 8
+    let _ = sim_group(mut s, 1, track, 1, ["0123456789abcdef"])?
+    sim_run(mut s)?
+    s.nodes[1].end_track(track)?
+    sim_wait(mut s, 300)?
+    s.link.conns[0].closed = true
+    sim_run(mut s)?
+    assert s.nodes[0].origin().retired_tracks == 1
+    assert s.nodes[0].origin().total_bytes() == 16
+    // New live broadcast needs the full 80-byte global budget (2 frames x (16+24)).
+    let live = sim_publish(mut s, 3, "live/b")?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 2, 1, "live/b", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 3, live, 1, ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"])?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().total_bytes() == 32
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_frames(s, 2, sub) == ["1:aaaaaaaaaaaaaaaa", "1:bbbbbbbbbbbbbbbb"]
+}

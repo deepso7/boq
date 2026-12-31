@@ -595,3 +595,39 @@ test "burst delayed by one round trip loses nothing without an age limit" {
     sim_run(mut s)?
     assert sim_resets(s, 0, 1).len() == 0
 }
+
+test "relay drains ended lite-04 track after publisher closes and frees groups when done" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 1, ..RELAY }, 3)?
+    let _ = s.nodes[4].watch_announcements(3, Path.empty())?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    // Node 3 is paused so groups stay queued in the relay origin after the publisher leaves.
+    s.link.conns[2].paused = true
+    s.link.conns[2].window = 8
+    for key in 1..=3u64 {
+        let _ = sim_group(mut s, 1, track, key, ["payload $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[1].end_track(track)?
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    sim_wait(mut s, 250)?
+    assert sim_frames(s, 2, 0) == ["1:payload 1", "2:payload 2", "3:payload 3"]
+    assert sim_count(s, 2, { e => e is .TrackEnded { .. } }) == 1
+    // Publisher closes while node 3 still has queued groups.
+    s.link.conns[0].closed = true
+    sim_run(mut s)?
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
+    assert sim_count(s, 4, { e => e is .Announced { active: false, .. } }) == 1
+    assert s.nodes[0].origin().total_bytes() > 0
+    s.link.conns[2].paused = false
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    let got = sim_frames(s, 3, 0)
+    got.sort()
+    assert got == ["1:payload 1", "2:payload 2", "3:payload 3"]
+    assert sim_count(s, 3, { e => e is .TrackEnded { .. } }) == 1
+    assert sim_count(s, 3, { e => e is .SubCancelled { .. } }) == 0
+    assert sim_resets(s, 0, 2).is_empty()
+    assert s.nodes[0].origin().total_bytes() == 0
+    assert s.nodes[0].origin().retired_tracks == 0
+}
