@@ -2065,7 +2065,14 @@ priv fn node_trim_to_target(mut n: Node, id: GroupId, cost: u64) {
             if v.track != track || v.finishing { continue }
             // Which groups it gets isn't settled, so it may need any of them.
             if !v.lite07 && (!v.ok_sent || v.floor_pending) { return }
-            for r in v.ranges { if !r.empty && (!r.placed || !r.told) { return } }
+            for r in v.ranges {
+                if r.empty || r.told { continue }
+                if !r.placed { return }
+                // An unanswered bounded range only needs history inside its bounds.
+                for group in n.origin.groups_in_range(track, .Some(r.from), r.to) {
+                    origin_mark_needed(mut n.origin, group)
+                }
+            }
             for item in v.queue { origin_mark_needed(mut n.origin, item.group) }
             // Even an idle cursor can resume on a range update.
             for p in v.partial { origin_mark_needed(mut n.origin, p.group) }
@@ -2167,7 +2174,15 @@ priv fn node_on_header(mut n: Node, si: u64, ri: u64, header: GroupHeader, now: 
     n.origin.mark_live(track) catch { error => fail node_group_code(error) }
     n.sessions[si].recvs[i].confirmed = true
     node_offer(mut n, track, id, key, now)
-    if !app && n.origin.group(id) is .Some(g) && g.state == .Complete { fail .Old }
+    if !app && n.origin.group(id) is .Some(g) && g.state == .Complete {
+        // A fresh upstream subscription can replay a group from the previous one.
+        // Record its delivery before refusing the redundant stream.
+        if n.sessions[si].version == .Lite07 {
+            let end = std.num.max(n.ends.get_cloned(id) ?? 0, key.saturating_add(1))
+            l7_settle(mut n.sessions[si].recvs[i].settled, key, end)
+        }
+        fail .Old
+    }
     n.sessions[si].rxs[ri].sub = .Some(sub_id)
     n.sessions[si].rxs[ri].group = .Some(id)
     n.sessions[si].rxs[ri].key = key

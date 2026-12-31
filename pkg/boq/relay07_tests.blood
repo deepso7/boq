@@ -1520,11 +1520,14 @@ test "lite-07 relay keeps gaps and frame offsets after settlement overflow" {
     assert said.len() - 1 + got.len() == MAX_SPANS
     for i in 1..said.len() { assert said[i] == .Drop { start: known + (i - 1) * 2, end: known + (i - 1) * 2 + 1 } }
     assert !s.nodes[0].sessions[1].refused && s.nodes[0].sessions[1].serves[1].named.spans.len() <= MAX_SPANS
+    // A bounded request in the forgotten gap must not pin unrelated history.
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(2, "a", [SubRange07 { start: position07(6, 0), end: position07(11, 0) }])?, false)?
     // Group 1 was in flight, even though groups on both sides were forgotten.
     sim_run(mut s)?
     let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 1, ["late"], true)?, true)?
     sim_run(mut s)?
     assert [g.0 for g in hear07_groups(mut s, 1, 8, seen + got.len())?] == [1, 1]
+    assert s.nodes[0].origin().charged <= 120
 }
 
 test "lite-07 relay resumes a waiting frame already supplied by another stream" {
@@ -1547,4 +1550,39 @@ test "lite-07 relay resumes a waiting frame already supplied by another stream" 
     sim_run(mut s)?
     let got = hear07_groups(mut s, 1, 8, 0)?
     assert got[got.len() - 1].1.view_of() == whole.view_of()
+}
+
+test "lite-07 relay accounts for evicted groups replayed after resubscription" {
+    let s = sim_middle07()?
+    s.nodes[0].config.track_history_target = .Some(120)
+    let first = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    let (up, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(0), largest: largest07(2) }])?, false)?
+    for key in 0..3u64 {
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["0123456789abcdef"], true)?, true)?
+        sim_run(mut s)?
+    }
+    let seen = hear07_groups(mut s, 1, 8, 0)?.len()
+    sim_run(mut s)?
+    // The only reader leaves, and another asks for the same.
+    s.link.at = 8
+    s.link.abandon(1, first, .Cancelled)
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    let (up2, _) = upstream07_ask(mut s)?
+    let id = s.nodes[0].sessions[0].recvs[0].id
+    sim_add(mut s, 9, 0, up2, wire07_replies([.Start { range_id: 0, start: .Some(0), largest: largest07(2) }])?, false)?
+    for key in 0..9u64 {
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(id, key, ["0123456789abcdef"], true)?, true)?
+        sim_run(mut s)?
+        seen += hear07_groups(mut s, 1, 8, seen)?.len()
+        sim_run(mut s)?
+    }
+    let late = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(2, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, late)?
+    let got = [g.0 for g in hear07_groups(mut s, 1, 8, seen)?]
+    assert said == [.Start { range_id: 0, start: .Some(0), largest: largest07(8) }, .Drop { start: 0, end: 6 }]
+    got.sort()
+    assert got == [6, 7, 8]
 }
