@@ -108,9 +108,10 @@ slows new writes without cancelling bytes already buffered. The budget is a soft
 `RelayOptions.node.fanout_send_budget` to `.None` to use only per-connection limits.
 
 By default, the relay aims to keep about 32 MiB of history per track. It drops the oldest groups that no subscriber
-still needs. Groups that are queued, being sent, awaiting acknowledgement, or partly delivered with more requested can
-take a track up to the full 64 MiB shared cache, which helps paused readers catch up but leaves less history for other
-tracks. The extra history is dropped as more media arrives after the readers catch up.
+still needs. The relay protects queued groups, active writes, unacknowledged streams, partial groups that a
+range update can resume, and groups referenced by unread application events. These can use the full 64 MiB
+shared cache, which helps paused readers catch up but leaves less history for other tracks. The relay trims
+history as frames finish arriving. The hard limits still apply when it reserves space for a frame.
 
 `RelayOptions.node.track_history_target` changes the 32 MiB target. If you change `origin_limits.max_track_bytes` from
 its 64 MiB default, the track keeps history up to that limit and has no lower target unless you set one.

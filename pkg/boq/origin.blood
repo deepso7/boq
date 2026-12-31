@@ -1087,8 +1087,18 @@ priv fn origin_mark_needed(mut o: Origin, id: GroupId) {
 /// The latest group always stays.
 priv fn origin_trim_track(mut o: Origin, id: TrackId, target: u64) {
     let .Ok(t) = try o.tracks.resolve(id.slot, id.gen) else { return }
+    // Other streams can have outstanding reservations. Only retained bytes count
+    // toward the soft target, even if a concurrent frame is about to reset.
+    let limit = target
+    for i in 0..group_index_len(o.tracks.data[t].groups) {
+        let entry = group_index_at(o.tracks.data[t].groups, i)
+        if o.group(entry.id) is .Some(g) && g.state == .Receiving && g.pending() {
+            let (missing, _) = g.missing_charge()
+            if missing == 0 { limit = limit.saturating_add(g.frames[g.frames.len() - 1].declared_size + FRAME_COST) }
+        }
+    }
     let at = 0u64
-    while o.tracks.data[t].charged > target && at < group_index_len(o.tracks.data[t].groups) {
+    while o.tracks.data[t].charged > limit && at < group_index_len(o.tracks.data[t].groups) {
         let entry = group_index_at(o.tracks.data[t].groups, at)
         let keep = if o.group(entry.id) is .Some(g) {
             g.readers != 0 || g.needed == o.trim_pass || g.charged == 0

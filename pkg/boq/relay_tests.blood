@@ -892,3 +892,15 @@ test "a held relay track is searched once per 1/32 of its target" {
     assert s.nodes[0].origin().charged == 24_000
     assert s.nodes[0].origin().trim_pass == 28
 }
+
+test "relay keeps application events readable through the pump that emits them" {
+    let (s, track) = sim_relay(TARGETED, 0)?
+    let _ = sim_subscribe(mut s, 0, 0, "live/a", VIDEO)?
+    sim_run(mut s)?
+    for key in 1..=5 { let _ = sim_group(mut s, 1, track, key, ["0123456789abcdef"])? }
+    sim_run(mut s)?
+    assert sim_frames(s, 0, 0).contains("1:0123456789abcdef")
+    let _ = sim_group(mut s, 1, track, 6, ["0123456789abcdef"])?
+    sim_run(mut s)?
+    assert relay_keys(s)? == [4, 5, 6]
+}

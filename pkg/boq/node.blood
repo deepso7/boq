@@ -1818,16 +1818,17 @@ priv fn node_evicts_unread(n: Node, track: TrackId, key: u64) -> bool {
     let .Some(victim) = origin_group_victim(n.origin, track, key) else { return false }
     // A known key continues its group.
     if !n.origin.groups_in_range(track, .Some(key), .Some(key)).is_empty() { return false }
-    for e in n.events {
-        let unread = match e {
-            .GroupStarted { group_id, .. } => group_id == victim,
-            .FrameReceived { group_id, .. } => group_id == victim,
-            .GroupEnded { group_id, .. } => group_id == victim,
-            _ => false,
-        }
-        if unread { return true }
-    }
+    for e in n.events { if node_event_group(e) == .Some(victim) { return true } }
     false
+}
+
+priv fn node_event_group(e: NodeEvent) -> Option<GroupId> {
+    match e {
+        .GroupStarted { group_id, .. } => .Some(group_id),
+        .FrameReceived { group_id, .. } => .Some(group_id),
+        .GroupEnded { group_id, .. } => .Some(group_id),
+        _ => .None,
+    }
 }
 
 /// Keeps a group back, leaving the rest of its stream under QUIC flow control.
@@ -2009,7 +2010,6 @@ priv fn node_rx_frame(mut n: Node, si: u64, ri: u64, size: u64, timestamp: Optio
         return true
     }
     let _ = n.origin.begin_frame_timed(id, size, timestamp) catch { error => fail node_group_code(error) }
-    node_trim_to_target(mut n, id, size.saturating_add(FRAME_COST))
     false
 }
 
@@ -2021,6 +2021,9 @@ priv fn node_trim_to_target(mut n: Node, id: GroupId, cost: u64) {
     let track = if n.origin.group(id) is .Some(g) { g.track } else { return }
     if !origin_trim_due(mut n.origin, track, target, cost) { return }
     n.origin.trim_pass += 1
+    for e in n.events {
+        if node_event_group(e) is .Some(group) { origin_mark_needed(mut n.origin, group) }
+    }
     for s in n.sessions {
         // Groups still arriving. A prefix that no stream feeds is only history.
         for r in s.rxs { if r.group is .Some(group) { origin_mark_needed(mut n.origin, group) } }
@@ -2028,10 +2031,11 @@ priv fn node_trim_to_target(mut n: Node, id: GroupId, cost: u64) {
         for v in s.serves {
             if v.track != track || v.finishing { continue }
             // Which groups it gets isn't settled, so it may need any of them.
-            if !v.ok_sent || v.floor_pending { return }
-            for r in v.ranges { if !r.placed && !r.empty { return } }
+            if !v.lite07 && (!v.ok_sent || v.floor_pending) { return }
+            for r in v.ranges { if !r.empty && (!r.placed || !r.told) { return } }
             for item in v.queue { origin_mark_needed(mut n.origin, item.group) }
-            for p in v.partial { if p.waiting.is_some() { origin_mark_needed(mut n.origin, p.group) } }
+            // Even an idle cursor can resume on a range update.
+            for p in v.partial { origin_mark_needed(mut n.origin, p.group) }
         }
         // Without its group, a stream has only a short grace to be acknowledged.
         for f in s.finished { origin_mark_needed(mut n.origin, f.item.group) }
@@ -2054,6 +2058,7 @@ priv fn node_rx_frame_end(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
     let id = n.sessions[si].rxs[ri].group ?? fail .Internal
     let (frame_idx, size) = (n.sessions[si].rxs[ri].frame, n.sessions[si].rxs[ri].offset)
     n.sessions[si].rxs[ri].frame += 1
+    node_trim_to_target(mut n, id, size.saturating_add(FRAME_COST))
     if node_is_app(n, si, ri) {
         let sub_id = n.sessions[si].rxs[ri].sub ?? 0
         n.events.push(.FrameReceived { conn: n.sessions[si].conn, sub_id, group_id: id, frame_idx, size })
