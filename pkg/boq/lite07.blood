@@ -1474,7 +1474,7 @@ priv fn l7_find_range(ranges: Vec<Range07>, id: u64) -> u64 fails { CodecError }
 
 /// Updates active writers' frame bounds and resumes groups that stopped early when
 /// ranges extend past their previous frame stop.
-priv fn l7_sync_partial(n: Node, mut v: Serve, now: std.time.Instant) {
+priv fn l7_sync_partial(origin: Origin, mut v: Serve, now: std.time.Instant) {
     for w in mut v.writers {
         if w.ended || !l7_wants(v.ranges, w.item.key) { continue }
         let stop = l7_stop_frame(v.ranges, w.item.key, w.frame)
@@ -1483,7 +1483,7 @@ priv fn l7_sync_partial(n: Node, mut v: Serve, now: std.time.Instant) {
     }
     let keep: Vec<Partial07> = []
     for p in std.mem.take(mut v.partial) {
-        let .Some(g) = n.origin.group(p.group) else { continue }
+        let .Some(g) = origin.group(p.group) else { continue }
         if g.state == .Aborted { continue }
         let active = false
         for w in v.writers { if w.item.group == p.group { active = true } }
@@ -1569,7 +1569,7 @@ priv fn l7_on_update(mut n: Node, si: u64, key: u64, edit: SubscribeUpdate07, no
     }
     v.queue = move keep
     let previous = v.newest
-    l7_sync_partial(n, mut v, now)
+    l7_sync_partial(n.origin, mut v, now)
     if node_is_fresh(n, track) { l7_offer_cached(n, mut v, now) }
     if previous != v.newest { v.latest_fin = .None }
     sess_update_finished(mut n.sessions[si].finished, mut n.sessions[si].finished_deadline, v, now.ns)
@@ -1715,7 +1715,7 @@ priv fn l7_offer_range(mut n: Node, si: u64, vi: u64, r: Range07, now: std.time.
 priv fn l7_sync_serve_partial(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
     if n.sessions[si].serves[vi].writers.is_empty() && n.sessions[si].serves[vi].partial.is_empty() { return }
     let .Ok(v) = try n.sessions[si].serves.remove(vi) else { return }
-    l7_sync_partial(n, mut v, now)
+    l7_sync_partial(n.origin, mut v, now)
     let inserted = try n.sessions[si].serves.insert(vi, move v)
     assert inserted.is_ok()
 }

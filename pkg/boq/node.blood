@@ -1269,6 +1269,12 @@ priv fn node_offer(mut n: Node, track: TrackId, id: GroupId, key: u64, now: std.
                 node_prune_queue(mut v, n.origin)
             }
             let previous = v.newest
+            // A reopened group is already in sent. Resume the requested range
+            // even if the subscriber never sends another update.
+            if v.lite07 && !v.finishing && !v.partial.is_empty() {
+                let resume = for p in v.partial { if p.group == id { break true } } else { false }
+                if resume { l7_sync_partial(n.origin, mut v, now) }
+            }
             sess_offer(mut v, id, key, now.ns)
             if previous == v.newest { continue }
             let .Some(stream) = std.mem.take(mut v.latest_fin) else { continue }
@@ -2801,7 +2807,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         n.sessions[si].serves[vi].writers[wi].stop,
         n.sessions[si].serves[vi].writers[wi].frame,
     )
-    let requeued = false
+    let continuation = false
     let retired = n.sessions[si].serves[vi].writers[wi].retired
     let written = n.sessions[si].serves[vi].writers[wi].written
     sess_unpin(mut n.origin, item.group)
@@ -2812,10 +2818,11 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         n.sessions[si].serves[vi].partial.retain { p => p.group != item.group }
         if !ended && stop.is_some() {
             // A disjoint range may already be waiting, with no more events to wake it.
-            if l7_next_frame(n.sessions[si].serves[vi].ranges, item.key, frame) is .Some(next)
-                && n.origin.group(item.group) is .Some(g) && (g.state != .Incomplete || next < g.frames.len()) {
+            let requested = l7_next_frame(n.sessions[si].serves[vi].ranges, item.key, frame)
+            continuation = requested.is_some()
+            if requested is .Some(next) && n.origin.group(item.group) is .Some(g)
+                && (g.state != .Incomplete || next < g.frames.len()) {
                 n.sessions[si].serves[vi].queue.push(Item { frame: next, ..item })
-                requeued = true
             } else {
                 n.sessions[si].serves[vi].partial.push(Partial07 { group: item.group, key: item.key, frame })
             }
@@ -2823,7 +2830,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         l7_settle(mut n.sessions[si].serves[vi].named, item.key, l7_group_end(n, item.group) ?? item.key)
     }
     // Disjoint ranges use separate streams but share the same group grant.
-    if !requeued && n.sessions[si].reclaimed_for == .Some((n.sessions[si].serves[vi].bidi, item.group)) {
+    if !continuation && n.sessions[si].reclaimed_for == .Some((n.sessions[si].serves[vi].bidi, item.group)) {
         n.sessions[si].reclaimed_for = .None
     }
     l.finish(conn, stream)

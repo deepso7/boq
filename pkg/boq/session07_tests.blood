@@ -2137,6 +2137,10 @@ test "lite-07 freshly stalled writer gets its own stall grace instead of inherit
 }
 
 test "lite-07 reclaimed room follows a group across disjoint ranges" {
+    for delayed in [false, true] { check_reclaimed_ranges(delayed)? }
+}
+
+priv fn check_reclaimed_ranges(delayed: bool) fails { PathError, OriginError, CodecError, LinkError, NotFound } {
     let s = sim_solo07(NodeConfig { write_chunk_bytes: 256 })?
     let (track, _) = sim_serve07(mut s, [
         SubRange07 { priority: 8, start: position07(5, 0), end: position07(5, 1) },
@@ -2152,10 +2156,28 @@ test "lite-07 reclaimed room follows a group across disjoint ranges" {
     s.link.at = 0
     s.nodes[0].config.media_send_cap = .Some(s.link.conn_send_buffered(0))
     s.nodes[0].config.fanout_send_budget = .Some(256)
-    let _ = sim_group(mut s, 0, track, 5, ["a", "gap", "c"])?
+    let id = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(id, "a")?
+    if delayed {
+        origin_close_group(mut s.nodes[0].origin, id)?
+    } else {
+        let _ = s.nodes[0].publish_frame(id, "gap")?
+        let _ = s.nodes[0].publish_frame(id, "c")?
+        s.nodes[0].finish_group(id)?
+    }
     sim_run(mut s)?
     sim_wait(mut s, 250)?
     assert sim_resets(s, 0, 0).len() == 1
+    if delayed {
+        assert s.nodes[0].sessions[0].serves[0].partial.len() == 1
+        // A second upstream stream reopens and offers the same group.
+        origin_reopen_group(mut s.nodes[0].origin, id)
+        node_offer(mut s.nodes[0], track, id, 5, sim_time(s))
+        let _ = s.nodes[0].publish_frame(id, "gap")?
+        let _ = s.nodes[0].publish_frame(id, "c")?
+        s.nodes[0].finish_group(id)?
+        sim_run(mut s)?
+    }
     let got = hear07_groups(mut s, 0, 9, 2)?
     assert got.len() == 2
     assert got[0].1.view_of() == wire07_group(4, 5, ["a"], false)?.view_of()
