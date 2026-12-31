@@ -2801,9 +2801,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         n.sessions[si].serves[vi].writers[wi].stop,
         n.sessions[si].serves[vi].writers[wi].frame,
     )
-    if n.sessions[si].reclaimed_for == .Some((n.sessions[si].serves[vi].bidi, item.group)) {
-        n.sessions[si].reclaimed_for = .None
-    }
+    let requeued = false
     let retired = n.sessions[si].serves[vi].writers[wi].retired
     let written = n.sessions[si].serves[vi].writers[wi].written
     sess_unpin(mut n.origin, item.group)
@@ -2817,11 +2815,16 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
             if l7_next_frame(n.sessions[si].serves[vi].ranges, item.key, frame) is .Some(next)
                 && n.origin.group(item.group) is .Some(g) && (g.state != .Incomplete || next < g.frames.len()) {
                 n.sessions[si].serves[vi].queue.push(Item { frame: next, ..item })
+                requeued = true
             } else {
                 n.sessions[si].serves[vi].partial.push(Partial07 { group: item.group, key: item.key, frame })
             }
         }
         l7_settle(mut n.sessions[si].serves[vi].named, item.key, l7_group_end(n, item.group) ?? item.key)
+    }
+    // Disjoint ranges use separate streams but share the same group grant.
+    if !requeued && n.sessions[si].reclaimed_for == .Some((n.sessions[si].serves[vi].bidi, item.group)) {
+        n.sessions[si].reclaimed_for = .None
     }
     l.finish(conn, stream)
     let .Some(charge) = l.send_buffered(conn, stream) else {

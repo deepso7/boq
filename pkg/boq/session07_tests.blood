@@ -2135,3 +2135,34 @@ test "lite-07 freshly stalled writer gets its own stall grace instead of inherit
     assert sim_frames(s, 1, q_sub) == ["1:$q_payload"]
     assert s.nodes[0].next_deadline(sim_time(s)).is_none()
 }
+
+test "lite-07 reclaimed room follows a group across disjoint ranges" {
+    let s = sim_solo07(NodeConfig { write_chunk_bytes: 256 })?
+    let (track, _) = sim_serve07(mut s, [
+        SubRange07 { priority: 8, start: position07(5, 0), end: position07(5, 1) },
+        SubRange07 { priority: 8, start: position07(5, 2) },
+    ])?
+    let low = sim_publish(mut s, 0, "low")?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(5, "low", [SubRange07 { priority: 0, start: position07(1, 0) }])?, false)?
+    for key in 1..3u64 {
+        let _ = sim_group(mut s, 0, low, key, ["x".repeat(1024)])?
+        sim_run(mut s)?
+    }
+    // Reclaiming one low-priority stream leaves the other above the soft share.
+    s.link.at = 0
+    s.nodes[0].config.media_send_cap = .Some(s.link.conn_send_buffered(0))
+    s.nodes[0].config.fanout_send_budget = .Some(256)
+    let _ = sim_group(mut s, 0, track, 5, ["a", "gap", "c"])?
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    assert sim_resets(s, 0, 0).len() == 1
+    let got = hear07_groups(mut s, 0, 9, 2)?
+    assert got.len() == 2
+    assert got[0].1.view_of() == wire07_group(4, 5, ["a"], false)?.view_of()
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 2 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("c")
+    encode_group_end07(mut want, 1)
+    assert got[1].1.view_of() == want.view_of()
+    assert s.nodes[0].sessions[0].reclaimed_for.is_none()
+}
