@@ -181,6 +181,8 @@ priv struct Serve {
     /// When it was last scheduled, to take turns among equal priorities.
     turn: u64 = 0
     lite07: bool = false
+    /// Another worker was told that the publisher took the track up: see l7_accept.
+    accepted: bool = false
     /// The live ranges of a lite-07 subscription. opts sums them up.
     ranges: Vec<Range07> = []
     next_range: u64 = 0
@@ -270,6 +272,8 @@ priv struct Rx {
 priv struct Session {
     conn: u64
     version: Version
+    /// The peer is another worker of this same relay, by its index: see on_worker_connected.
+    worker: Option<u64> = .None
     /// The peer asked us to leave: open nothing more.
     going_away: bool = false
     /// Nothing more can be done but wait for on_closed.

@@ -39,6 +39,8 @@ priv struct FlStream {
 
 priv struct FlConn {
     ends: Vec<u64>
+    /// Between two workers, who each call it by the other's index: see fl_conn.
+    workers: bool = false
     streams: Vec<FlStream> = []
     opened: u64 = 0
     /// Open streams that each end allows the other, by Dir.
@@ -82,6 +84,22 @@ priv struct FakeLink {
 
 priv fn fl_new() -> FakeLink { FakeLink { at: 0, conns: [], max_write: std.u64.MAX, resets: [], stops: [] } }
 
+/// The number of a connection here, given what the caller has for it.
+priv fn fl_conn(l: FakeLink, conn: u64) -> u64 {
+    if conn < l.conns.len() { return conn }
+    for i in 0..l.conns.len() {
+        let c = l.conns[i]
+        if c.workers && c.ends.contains(l.at) && c.ends.contains(std.u64.MAX - conn) { return i }
+    }
+    conn
+}
+
+/// The number that an endpoint has for a connection.
+priv fn fl_conn_at(l: FakeLink, conn: u64, at: u64) -> u64 {
+    if !l.conns[conn].workers { return conn }
+    std.u64.MAX - (l.conns[conn].ends[0] + l.conns[conn].ends[1] - at)
+}
+
 /// Which end of a connection is calling.
 priv fn fl_end(l: FakeLink, conn: u64) -> u64 fails { LinkError } {
     if conn >= l.conns.len() { fail .Unknown }
@@ -116,7 +134,8 @@ priv fn fl_open_streams(c: FlConn, end: u64, dir: Dir) -> u64 {
 priv fn fl_max_streams(c: FlConn, dir: Dir) -> u64 { if dir is .Uni { c.max_uni } else { c.max_bidi } }
 
 impl Link for FakeLink {
-    fn open(mut l: Self, conn: u64, dir: Dir) -> u64 fails { LinkError } {
+    fn open(mut l: Self, called: u64, dir: Dir) -> u64 fails { LinkError } {
+        let conn = fl_conn(l, called)
         let end = fl_end(l, conn)?
         if l.conns[conn].closed { fail .Closed }
         if fl_open_streams(l.conns[conn], end, dir) >= fl_max_streams(l.conns[conn], dir) {
@@ -129,12 +148,17 @@ impl Link for FakeLink {
         l.conns[conn].streams.push(FlStream { id, dir, opener: end, halves: move halves, known: [true, true] })
         id
     }
-    fn read(mut l: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError } {
+    fn read(mut l: Self, called: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> Got fails { LinkError } {
+        let conn = fl_conn(l, called)
         let end = fl_end(l, conn)?
         let i = fl_find(l, conn, id)?
         if !fl_writes(l.conns[conn].streams[i], 1 - end) { return Got { len: 0, fin: true } }
         let late = l.conns[conn].streams[i].held || (l.conns[conn].paused && l.conns[conn].streams[i].dir == .Uni)
-        if late { return Got { len: 0, fin: false } }
+        if late {
+            // It was reported before it was held up, and has to be again.
+            l.conns[conn].streams[i].halves[1 - end].news = true
+            return Got { len: 0, fin: false }
+        }
         if l.conns[conn].streams[i].halves[1 - end].reset is .Some(code) {
             l.conns[conn].streams[i].halves[1 - end].ended = true
             fail .StreamReset(code)
@@ -149,7 +173,8 @@ impl Link for FakeLink {
         if len == 0 && !fin && l.conns[conn].closed { fail .Closed }
         Got { len, fin }
     }
-    fn write(mut l: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { LinkError } {
+    fn write(mut l: Self, called: u64, id: u64, data: [u8]) -> u64 fails { LinkError } {
+        let conn = fl_conn(l, called)
         let room = l.writable(conn, id)?
         let end = fl_end(l, conn)?
         let i = fl_find(l, conn, id)?
@@ -159,7 +184,8 @@ impl Link for FakeLink {
         if took < data.len() { l.conns[conn].streams[i].halves[end].starved = true }
         took
     }
-    fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError } {
+    fn writable(mut l: Self, called: u64, id: u64) -> u64 fails { LinkError } {
+        let conn = fl_conn(l, called)
         let end = fl_end(l, conn)?
         let i = fl_find(l, conn, id)?
         if l.conns[conn].closed { fail .Closed }
@@ -173,33 +199,38 @@ impl Link for FakeLink {
         if l.conns[conn].connection_window == std.u64.MAX { return room }
         std.num.min(room, l.conns[conn].connection_window.saturating_sub(l.conn_send_buffered(conn)))
     }
-    fn conn_send_buffered(l: Self, conn: u64) -> u64 {
+    fn conn_send_buffered(l: Self, called: u64) -> u64 {
+        let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return 0 }
         let total = 0u64
         for stream in l.conns[conn].streams { total += stream.halves[end].data.len() }
         total
     }
     // Nothing here is ever in flight.
-    fn conn_unsent(l: Self, conn: u64) -> u64 { l.conn_send_buffered(conn) }
-    fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
+    fn conn_unsent(l: Self, called: u64) -> u64 { l.conn_send_buffered(called) }
+    fn send_buffered(l: Self, called: u64, id: u64) -> Option<u64> {
+        let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return .None }
         let .Ok(i) = try fl_find(l, conn, id) else { return .None }
         if fl_over(l.conns[conn].streams[i].halves[end]) { return .None }
         .Some(l.conns[conn].streams[i].halves[end].data.len())
     }
-    fn set_priority(mut l: Self, conn: u64, id: u64, priority: i64) {
+    fn set_priority(mut l: Self, called: u64, id: u64, priority: i64) {
+        let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return }
         let .Ok(i) = try fl_find(l, conn, id) else { return }
         l.conns[conn].streams[i].halves[end].priority = priority
     }
-    fn finish(mut l: Self, conn: u64, id: u64) {
+    fn finish(mut l: Self, called: u64, id: u64) {
+        let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return }
         let .Ok(i) = try fl_find(l, conn, id) else { return }
         if fl_over(l.conns[conn].streams[i].halves[end]) { return }
         l.conns[conn].streams[i].halves[end].fin = true
         l.conns[conn].streams[i].halves[end].news = true
     }
-    fn reset(mut l: Self, conn: u64, id: u64, code: StreamCode) {
+    fn reset(mut l: Self, called: u64, id: u64, code: StreamCode) {
+        let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return }
         let .Ok(i) = try fl_find(l, conn, id) else { return }
         if !fl_writes(l.conns[conn].streams[i], end) || l.conns[conn].streams[i].halves[end].reset.is_some() { return }
@@ -210,7 +241,8 @@ impl Link for FakeLink {
         l.conns[conn].streams[i].halves[end].news = true
         l.resets.push(FlCut { by: l.at, conn, stream: id, code: raw })
     }
-    fn stop(mut l: Self, conn: u64, id: u64, code: StreamCode) {
+    fn stop(mut l: Self, called: u64, id: u64, code: StreamCode) {
+        let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return }
         let .Ok(i) = try fl_find(l, conn, id) else { return }
         if !fl_writes(l.conns[conn].streams[i], 1 - end) || fl_over(l.conns[conn].streams[i].halves[1 - end]) { return }
@@ -221,16 +253,19 @@ impl Link for FakeLink {
         l.conns[conn].streams[i].halves[1 - end].data.clear()
         l.stops.push(FlCut { by: l.at, conn, stream: id, code: raw })
     }
-    fn abandon(mut l: Self, conn: u64, id: u64, code: StreamCode) {
+    fn abandon(mut l: Self, called: u64, id: u64, code: StreamCode) {
+        let conn = fl_conn(l, called)
         l.reset(conn, id, code)
         l.stop(conn, id, code)
     }
-    fn forget(mut l: Self, conn: u64, id: u64) {
+    fn forget(mut l: Self, called: u64, id: u64) {
+        let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return }
         let .Ok(i) = try fl_find(l, conn, id) else { return }
         l.conns[conn].streams[i].known[end] = false
     }
-    fn disconnect(mut l: Self, conn: u64, code: SessionCode, _reason: str) {
+    fn disconnect(mut l: Self, called: u64, code: SessionCode, _reason: str) {
+        let conn = fl_conn(l, called)
         if conn >= l.conns.len() || l.conns[conn].closed { return }
         l.conns[conn].closed = true
         l.conns[conn].code = .Some(code)
@@ -322,15 +357,16 @@ priv fn sim_connect_as(mut s: Sim, a: u64, b: u64, version: Version) -> u64 {
 
 priv fn sim_deliver(mut s: Sim, conn: u64, to: u64, e: FlEvent) {
     if to >= s.nodes.len() { return }
+    let called = fl_conn_at(s.link, conn, to)
     let now = sim_time(s)
     match e {
-        .Opened { stream, dir } => s.nodes[to].on_opened(conn, stream, dir, now),
-        .Readable(stream) => s.nodes[to].on_readable(conn, stream, now),
-        .Writable(stream) => s.nodes[to].on_writable(conn, stream, now),
-        .Available(dir) => s.nodes[to].on_streams_available(conn, dir, now),
+        .Opened { stream, dir } => s.nodes[to].on_opened(called, stream, dir, now),
+        .Readable(stream) => s.nodes[to].on_readable(called, stream, now),
+        .Writable(stream) => s.nodes[to].on_writable(called, stream, now),
+        .Available(dir) => s.nodes[to].on_streams_available(called, dir, now),
         .Closed => {
             s.link.at = to
-            s.nodes[to].on_closed(mut s.link, conn, now)
+            s.nodes[to].on_closed(mut s.link, called, now)
         },
     }
 }
