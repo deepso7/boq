@@ -179,6 +179,8 @@ impl Link for FakeLink {
         for stream in l.conns[conn].streams { total += stream.halves[end].data.len() }
         total
     }
+    // Nothing here is ever in flight.
+    fn conn_unsent(l: Self, conn: u64) -> u64 { l.conn_send_buffered(conn) }
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
         let .Ok(end) = try fl_end(l, conn) else { return .None }
         let .Ok(i) = try fl_find(l, conn, id) else { return .None }

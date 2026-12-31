@@ -41,6 +41,9 @@ pub trait Link {
     fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError }
     /// Bytes held across all streams, including control.
     fn conn_send_buffered(l: Self, conn: u64) -> u64
+    /// About how many of those the transport has yet to send. Bytes that arrived behind a lost packet can count
+    /// too, so don't wait on this for long.
+    fn conn_unsent(l: Self, conn: u64) -> u64
     /// None for terminal or unknown streams. Some(0) can still await FIN acknowledgement.
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64>
     /// Higher priorities send first.

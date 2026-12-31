@@ -181,6 +181,11 @@ impl boq.Link for ClientLink {
     fn conn_send_buffered(l: Self, conn: u64) -> u64 {
         if conn == 0 { l.client.stats().send_buffered } else { 0 }
     }
+    fn conn_unsent(l: Self, conn: u64) -> u64 {
+        if conn != 0 { return 0 }
+        let stats = l.client.stats()
+        stats.send_buffered.saturating_sub(stats.in_flight)
+    }
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
         let .Ok(s) = try client_stream(l, conn, id) else { return .None }
         l.client.send_buffered(s)

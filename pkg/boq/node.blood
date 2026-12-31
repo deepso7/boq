@@ -25,7 +25,10 @@ pub struct NodeConfig {
     /// Stop admitting media at this connection-wide occupancy. Drivers reserve space for control.
     /// None uses max_finished_bytes on the relay driver and no extra cap elsewhere.
     pub media_send_cap: Option<u64> = .None
-    pub write_chunk_bytes: u64 = 16_384
+    /// Hold media back for a moment while the transport has this much unsent on a connection. Until then it
+    /// stays in the origin, where all subscribers share one copy. None never holds any back.
+    pub unsent_target: Option<u64> = .None
+    pub write_chunk_bytes: u64 = 65_536
     /// What one connection may read, and write of groups, per pump.
     pub peer_tick_budget: u64 = 65_536
     /// Maximum finished media streams per connection awaiting delivery.
@@ -1820,6 +1823,11 @@ priv fn node_known_group(n: Node, track: TrackId, key: u64) -> GroupId fails { S
 /// subscription may take it from a less urgent one.
 priv const MEDIA_STALL_NS: u64 = 250_000_000
 
+/// How long unsent_target may hold media back. A transport that only lacks its turn
+/// sends the backlog sooner. One that waits for the peer gets media as if there were
+/// no target, so that neither urgent groups nor streams with credit wait for others.
+priv const BACKLOG_HOLD_NS: u64 = 10_000_000
+
 priv fn node_act<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
     if n.sessions[si].acts.is_empty() { return }
     let conn = n.sessions[si].conn
@@ -1941,6 +1949,19 @@ priv fn node_media_room<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now:
     let room = cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
     n.sessions[si].media_full_since = if room > 0 { .None } else { .Some(n.sessions[si].media_full_since ?? now.ns) }
     room
+}
+
+/// Whether the transport should first send some of what it has. Copies made any
+/// sooner go cold before they are encrypted, which costs more than the copying.
+priv fn node_holds_media<L: Link + ?Discard>(mut s: Session, mut l: L, target: Option<u64>, now: std.time.Instant) -> bool {
+    let unsent = if target.is_some() { l.conn_unsent(s.conn) } else { 0 }
+    if unsent < (target ?? std.u64.MAX) {
+        s.backlog_since = .None
+        return false
+    }
+    let since = s.backlog_since ?? now.ns
+    s.backlog_since = .Some(since)
+    now.ns < since.saturating_add(BACKLOG_HOLD_NS)
 }
 
 /// Moves writers past the frames they completed, and finishes those at the end
@@ -2110,6 +2131,11 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         } else {
             n.sessions[si].mid_full_since = .None
         }
+    }
+    if room > 0 && node_holds_media(mut n.sessions[si], mut l, n.config.unsent_target, now) {
+        node_settle_writers(mut n, mut l, si)
+        n.sessions[si].media_blocked = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_some()
+        return
     }
     let left = std.num.min(n.config.peer_tick_budget, room)
     while left > 0 && !n.sessions[si].lost {
