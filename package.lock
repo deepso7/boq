@@ -4,9 +4,9 @@ Lock {
       name: "bquic"
       url: "https://github.com/deepso7/bquic"
       version: "0.1.0"
-      ref: "refs/tags/v0.3.0"
-      commit: "c21ece52d68b16ff1de9fddc1dc55bc1a3cdc3e0"
-      hash: "blake3:898b8ef136a3fdd4be0c528512c11398eebc68209322c5a329a949c3193e2347"
+      ref: "refs/tags/v0.4.1"
+      commit: "f4cda26be2167f39a2c97dc558dc78478321ba63"
+      hash: "blake3:2904feb6b01e13716349135c06aa02477ba2c104808360cedb5b9e6e721426b2"
       path: "pkg/bquic"
       deps: ["tls"]
       caps: [.Fs]
@@ -15,9 +15,9 @@ Lock {
       name: "bquic.io"
       url: "https://github.com/deepso7/bquic"
       version: "0.1.0"
-      ref: "refs/tags/v0.3.0"
-      commit: "c21ece52d68b16ff1de9fddc1dc55bc1a3cdc3e0"
-      hash: "blake3:218dceaa135d1589e58f4117510a873a8ba93ad53bbe58defaf149445c59ca53"
+      ref: "refs/tags/v0.4.1"
+      commit: "f4cda26be2167f39a2c97dc558dc78478321ba63"
+      hash: "blake3:519cf50c2b4a8c2ac75c4da38a3ab8b0596e3cf26e12fd90c9498244634f2fe8"
       path: "pkg/bquic/io"
       deps: ["bquic", "tls"]
       caps: [.Clock, .Fs, .Net, .Random]
@@ -27,9 +27,9 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
       path: "pkg/tls"
       caps: [.Fs]
     }

@@ -7,7 +7,7 @@ priv fn check_deadline(until: u64) needs { std.sys.Clock } fails { Failed } {
 }
 
 priv fn step_relay_until(mut relay: boq.io.Relay, stop: std.sync.WaitFlag, until: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } {
     while !stop.is_set() {
         if std.sys.Clock.now() >= until || (try relay.step(std.time.seconds(1))) != .Ok(true) {
             return false

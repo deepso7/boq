@@ -10,8 +10,8 @@ WebTransport and relay authorization are unsupported. Anyone who can reach a `bo
 
 ## Setup
 
-You need Blood 0.0.26, Clang 16 or later, and Git. Blood fetches both QUIC packages directly from
-[deepso7/bquic v0.3.0](https://github.com/deepso7/bquic/releases/tag/v0.3.0) using the commit pinned in `package.lock`.
+You need Blood 0.0.28, Clang 16 or later, and Git. Blood fetches both QUIC packages directly from
+[deepso7/bquic v0.4.1](https://github.com/deepso7/bquic/releases/tag/v0.4.1) using the commit pinned in `package.lock`.
 
 ```sh
 blood pkg fetch

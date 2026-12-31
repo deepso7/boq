@@ -128,7 +128,7 @@ pub fn Relay.take_events(mut r: Relay) -> Vec<boq.NodeEvent> { r.node.take_event
 
 /// Runs one turn. False means that shutdown has left no more events.
 pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     if r.stopped { return false }
     let until = time_limit(max_wait)
     if r.runnable { let _ = r.node.pump(mut r.link, instant()) }
@@ -169,7 +169,7 @@ pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
 /// Set stop with notify_all, then wake the relay. This discards application
 /// events each turn. Use step instead to inspect them.
 pub fn Relay.run_until(mut r: Relay, stop: std.sync.WaitFlag)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     while !stop.is_set() && r.step(std.time.seconds(30))? { let _ = r.take_events() }
 }
 

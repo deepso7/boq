@@ -57,7 +57,7 @@ pub fn ServerLink.local_address(l: ServerLink) -> std.sys.SocketAddr { l.server.
 ///
 /// A client that agreed on a protocol which isn't supported is disconnected, and never heard of.
 pub fn ServerLink.next_within(mut l: ServerLink, limit: std.time.Duration) -> Option<ServerEvent>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native }
     fails { bquic.io.Error } {
     let until = time_limit(limit)
     l.flush()
