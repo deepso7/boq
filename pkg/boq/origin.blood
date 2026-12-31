@@ -1073,7 +1073,7 @@ priv fn origin_trim_due(mut o: Origin, id: TrackId, target: u64, cost: u64) -> b
         o.tracks.data[t].trim_wait -= cost
         return false
     }
-    o.tracks.data[t].trim_wait = std.num.max<u64>(1, target / 32)
+    o.tracks.data[t].trim_wait = target / 32
     true
 }
 
