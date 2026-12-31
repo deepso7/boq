@@ -825,8 +825,12 @@ test "lite-07 relay drains ended track on withdrawal and promotes backup publish
         let _ = sim_group(mut s, 1, track, key, ["primary $key"])?
         sim_run(mut s)?
     }
+    // A group stream is still open when the end and withdrawal arrive.
+    let _ = sim_say(mut s, 1, 0, .Uni, wire07_group(0, 4, [], false)?, false)?
+    sim_run(mut s)?
     s.nodes[1].end_track(track)?
-    sim_wait(mut s, 300)?
+    sim_run(mut s)?
+    assert node_receiving(s.nodes[0].sessions[0], 0)
     let .Some(b) = s.nodes[1].origin().find_broadcast(Path.parse("live/a")?) else { fail NotFound {} }
     s.nodes[1].unpublish_broadcast(b)?
     sim_run(mut s)?

@@ -799,7 +799,7 @@ priv fn node_withdraw(mut n: Node, conn: u64, path: Path) {
         let tracks = if n.origin.broadcast(id) is .Some(b) { b.tracks.values() } else { [] }
         for track in tracks {
             let .Some(ri) = sess_shared_recv(n.sessions[si], track) else { continue }
-            let draining = n.sessions[si].recvs[ri].state is .Draining(_) && !node_receiving(n.sessions[si], n.sessions[si].recvs[ri].id)
+            let draining = n.sessions[si].recvs[ri].state is .Draining(_)
             let last = n.sessions[si].recvs[ri].last
             node_cancel(mut n, si, ri)
             if draining { node_end_relayed_track(mut n, track, last) }
