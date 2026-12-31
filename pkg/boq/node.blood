@@ -270,7 +270,7 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
     if !refused {
         for b in mut n.sessions[si].bidis { b.readable = b.stream.is_some() && !b.rx_done }
         for r in mut n.sessions[si].rxs { r.readable = true }
-        node_read(mut n, mut l, si, now, std.u64.MAX)
+        let _ = node_read(mut n, mut l, si, now, std.u64.MAX, std.u64.MAX)
         refused = n.sessions[si].refused
     }
     let ended_recvs: Vec<(TrackId, Option<u64>)> = []
@@ -328,11 +328,12 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
 /// more could be done at once: poll for events without waiting, and pump again.
 pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instant) -> bool {
     let trimmed: Vec<GroupId> = []
+    let ahead = node_read_ahead(n)
     for si in 0..n.sessions.len() {
         n.sessions[si].ack_retry = std.u64.MAX
         sess_refresh_finished(mut n.sessions[si], n.origin, mut l, mut trimmed)
         node_act(mut n, mut l, si)
-        if !n.sessions[si].lost { node_read(mut n, mut l, si, now, n.config.peer_tick_budget) }
+        if !n.sessions[si].lost { ahead -= node_read_turn(mut n, mut l, si, now, ahead) }
     }
     for id in trimmed { node_trim_retired_group(mut n, id) }
     node_evictions(mut n)
@@ -1529,7 +1530,44 @@ priv fn sess_read_newest_first(s: Session) -> bool {
     false
 }
 
-priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64) {
+/// How many turns' worth of groups a relay may read at once from a peer that sends oldest first, for one subscriber.
+priv const READ_AHEAD_TURNS: u64 = 8
+
+/// What all connections together may read in one pump beyond their budgets. Every subscriber takes a turn to
+/// write what one turn reads, and a long run would go cold before the last did, so more of them shorten it. It
+/// also stays small next to a track's limit, or reading ahead could evict what they still need.
+priv fn node_read_ahead(n: Node) -> u64 {
+    if n.config.role != .Relay { return 0 }
+    let peers = 0u64
+    for s in n.sessions { if !s.lost && !s.serves.is_empty() { peers += 1 } }
+    let turns = READ_AHEAD_TURNS / std.num.max<u64>(1, peers)
+    let limits = n.config.origin_limits
+    let most = std.num.min(n.config.peer_tick_budget.saturating_mul(turns), std.num.min(limits.max_track_bytes, limits.max_total_bytes) / 64)
+    most.saturating_sub(n.config.peer_tick_budget)
+}
+
+/// Reads one turn's worth on average, and returns how much of `ahead` it took.
+///
+/// Oldest first, whole groups wait in the transport, which copies what is left of a large stream when another
+/// is read. Reading a longer run of one stream and then pausing saves most of those copies at the same rate.
+/// Newest first, little waits and the next group may be urgent, so there each turn reads its own share.
+priv fn node_read_turn<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, ahead: u64) -> u64 {
+    let budget = n.config.peer_tick_budget
+    let debt = n.sessions[si].read_debt
+    n.sessions[si].read_debt = debt.saturating_sub(budget)
+    if debt >= budget {
+        let _ = node_read(mut n, mut l, si, now, budget, 0)
+        return 0
+    }
+    let extra = if sess_read_newest_first(n.sessions[si]) { 0 } else { ahead }
+    let took = node_read(mut n, mut l, si, now, budget, budget - debt + extra).saturating_sub(budget - debt)
+    n.sessions[si].read_debt = took
+    took
+}
+
+/// Reads control streams within `budget`, and then groups with what they left of `groups`. Returns how much of
+/// `groups` is used.
+priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64, groups: u64) -> u64 {
     let left = budget
     let keys: Vec<u64> = []
     for b in n.sessions[si].bidis {
@@ -1558,8 +1596,10 @@ priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     let control: Vec<u64> = []
     for r in n.sessions[si].rxs { if l7_is_control(r) && r.readable { control.push(r.stream) } }
     for stream in control { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
+    left = groups.saturating_sub(budget - left)
     for stream in pinned { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
     for stream in streams { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
+    groups - left
 }
 
 /// Reads until nothing is left, or the budget is, and returns how much it was.
@@ -1837,8 +1877,10 @@ priv fn node_read_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, stre
         }
         let buf = std.mem.take(mut n.scratch)
         buf.clear()
-        let max = std.num.min(budget - total, n.config.write_chunk_bytes)
-        let read = try l.read(n.sessions[si].conn, stream, mut buf, max)
+        let chunk = if n.config.role == .Relay && budget != std.u64.MAX {
+            n.config.write_chunk_bytes.saturating_mul(READ_AHEAD_TURNS)
+        } else { n.config.write_chunk_bytes }
+        let read = try l.read(n.sessions[si].conn, stream, mut buf, std.num.min(budget - total, chunk))
         let .Ok(got) = read else {
             n.scratch = move buf
             n.sessions[si].rxs[ri].readable = false

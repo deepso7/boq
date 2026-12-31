@@ -739,6 +739,72 @@ test "lite-07 relay bounds incomplete frames and reads ascending bursts oldest f
     assert got == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 }
 
+/// Peer 9 sends the relay one 1600-byte frame that `readers` others asked for in `order`. Also returns how much of it
+/// the relay has after each of `pumps`, with a budget of 64.
+priv fn read_pace07(order: GroupOrder07, limits: OriginLimits, readers: u64, pumps: u64) -> (Sim, Vec<u64>) fails { CodecError, LinkError, NotFound, PathError } {
+    let s = sim_new([NodeConfig { peer_tick_budget: 64, origin_limits: limits, ..RELAY }, NodeConfig {}])
+    let up = sim_connect_as(mut s, 0, 9, .Lite07)
+    for _ in 0..readers { let _ = sim_connect_as(mut s, 0, 8, .Lite07) }
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    for conn in 1..readers + 1 { let _ = sim_say(mut s, 8, conn, .Uni, wire07_uni(.Setup, Setup07 {})?, true)? }
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
+    sim_run(mut s)?
+    for conn in 1..readers + 1 {
+        let _ = sim_say(mut s, 8, conn, .Bidi, wire07_subscribe(0, "a", [SubRange07 { order, start: position07(0, 0) }])?, false)?
+    }
+    let (up_sub, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, up, up_sub, wire07_replies([.Start { range_id: 0, start: .Some(0), largest: largest07(1) }])?, false)?
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_group(0, 0, ["0123456789".repeat(160)], true)?, true)?
+    // Its events arrive after a pump.
+    let _ = sim_step(mut s)
+    let had: Vec<u64> = []
+    for _ in 0..pumps {
+        let _ = sim_step(mut s)
+        had.push(s.nodes[0].origin().received)
+    }
+    (move s, move had)
+}
+
+test "lite-07 relay reads ahead oldest first and then pauses, at the same average rate" {
+    let (s, had) = read_pace07(.Ascending, OriginLimits {}, 1, 20)?
+    // Up to 8 turns at once, less a few bytes of framing.
+    assert had[0] > 7 * 64 && had[0] <= 8 * 64
+    for i in 1..8 { assert had[i] == had[0] }
+    assert had[8] > had[7]
+    for i in 0..20 { assert had[i] <= (i + 8) * 64 }
+    sim_run(mut s)?
+    assert s.nodes[0].origin().received == 1600
+    assert sim_resets(s, 0, 1).is_empty()
+}
+
+test "lite-07 relay reads one turn at a time newest first, or if a track holds little" {
+    let (_, live) = read_pace07(.Descending, OriginLimits {}, 1, 20)?
+    let (_, small) = read_pace07(.Ascending, OriginLimits { max_track_bytes: 4096 }, 1, 20)?
+    for i in 0..20 {
+        assert live[i] > i * 64 && live[i] <= (i + 1) * 64
+        assert small[i] == live[i]
+    }
+}
+
+test "lite-07 relay reads less far ahead the more connections subscribe" {
+    for (readers, turns) in [(2u64, 4u64), (4, 2), (8, 1), (9, 1)] {
+        let (_, had) = read_pace07(.Ascending, OriginLimits {}, readers, 2)?
+        assert had[0] > (turns - 1) * 64 && had[0] <= turns * 64
+        assert (had[1] == had[0]) == (turns > 1)
+    }
+}
+
+test "lite-07 relay hears control streams while it pauses reading groups" {
+    let (s, had) = read_pace07(.Ascending, OriginLimits {}, 1, 2)?
+    assert s.nodes[0].sessions[0].read_debt >= 64
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_bidi(.Goaway, Goaway07 { uri: "" })?, true)?
+    // One pump for the events to arrive, and one to read.
+    for _ in 0..2 { let _ = sim_step(mut s) }
+    assert s.nodes[0].sessions[0].going_away
+    assert s.nodes[0].origin().received == had[1]
+}
+
 test "lite-07 relay drains ended track after publisher closes while freeing path for reuse" {
     let (s, track) = sim_relay07(NodeConfig { max_active_writers: 1, ..RELAY }, .Lite07, [.Lite07, .Lite04, .Lite07])?
     let _ = s.nodes[4].watch_announcements(3, Path.empty())?
