@@ -330,7 +330,10 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
     for id in trimmed { node_trim_retired_group(mut n, id) }
     node_evictions(mut n)
     node_reclaim_inbox(mut n)
+    // Give caught-up subscribers their end before erasing expired tracks.
+    // Cancel any remaining receives and serves before admitting more media.
     node_sweep(mut n, now)
+    if node_sweep_retired(mut n, now) { node_sweep(mut n, now) }
     for si in 0..n.sessions.len() {
         node_act(mut n, mut l, si)
         node_check(mut n, mut l, si)
@@ -1309,8 +1312,8 @@ priv fn node_reply(mut n: Node, si: u64, vi: u64, reply: SubscribeReply) {
 
 // Work that time or other sessions cause
 
-priv fn node_sweep_retired(mut n: Node, now: std.time.Instant) {
-    if n.origin.retired_tracks == 0 { return }
+priv fn node_sweep_retired(mut n: Node, now: std.time.Instant) -> bool {
+    if n.origin.retired_tracks == 0 { return false }
     let changed = false
     for (track, until) in origin_retired_tracks(mut n.origin, now.ns, RETIRED_DRAIN_NS) {
         if until <= now.ns || !node_track_has_draining_serves(n, track) {
@@ -1319,10 +1322,10 @@ priv fn node_sweep_retired(mut n: Node, now: std.time.Instant) {
         }
     }
     if changed { node_evictions(mut n) }
+    changed
 }
 
 priv fn node_sweep(mut n: Node, now: std.time.Instant) {
-    node_sweep_retired(mut n, now)
     for si in 0..n.sessions.len() {
         if n.sessions[si].lost { continue }
         let ids: Vec<u64> = []
@@ -1346,8 +1349,8 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
     let .Some(ri) = sess_recv(n.sessions[si], id) else { return }
     let (app, track) = (n.sessions[si].recvs[ri].app, n.sessions[si].recvs[ri].track)
     if n.sessions[si].recvs[ri].state == .Done { return }
-    let retired = match n.origin.track(track) {
-        .Some(t) if !(t.retired && t.ended) => t.retired,
+    let (retired, deadline) = match n.origin.track(track) {
+        .Some(t) if !(t.retired && t.ended) => (t.retired, t.drain_until ?? std.u64.MAX),
         _ => {
             // The peer withdrew the broadcast, or the retired drain ended or expired.
             if app {
@@ -1362,9 +1365,10 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
     l7_hasten(mut n.sessions[si].recvs[ri], now)
     let .Draining(until) = n.sessions[si].recvs[ri].state else { return }
     // Withdrawal can overtake the tail on a separate QUIC stream. Keep the
-    // receive grace even when nothing is readable yet. The retirement deadline
-    // still bounds the entire drain.
-    if until > now.ns { return }
+    // receive grace even when nothing is readable yet. At retirement only
+    // a drained stream can finish early. Incomplete streams expire below.
+    if now.ns < std.num.min(until, deadline) { return }
+    if now.ns >= deadline && node_receiving(n.sessions[si], id) { return }
     if retired && !app {
         if node_receiving_ready(n, n.sessions[si], id, track) { return }
         node_stop_groups(mut n, si, id)

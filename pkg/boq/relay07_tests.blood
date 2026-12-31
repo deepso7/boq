@@ -1031,12 +1031,14 @@ test "lite-07 relay chain drains ended track when upstream relay withdraws befor
     let _ = sim_group(mut s, 4, backup_track, 10, ["from-backup"])?
     sim_run(mut s)?
     assert sim_frames(s, 3, sub2) == ["10:from-backup"]
-    // Release the held stream on Relay A -> Relay B so Relay A finishes draining groups 1..4 + SUBSCRIBE_END.
+    // The tail settles just before retirement, too late for a full receive grace.
+    sim_wait(mut s, RETIRED_DRAIN_NS / 1_000_000 - 100)?
     s.link.conns[ab].streams[hi].held = false
     s.link.conns[ab].window = 65_536
     sim_run(mut s)?
-    // The relay and its subscriber each observe a receive grace period.
-    for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
+    sim_wait(mut s, 100)?
+    assert s.nodes[1].origin().retired_tracks == 0
+    sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)?
     let got = sim_frames(s, 3, sub)
     got.sort()
     assert got == ["1:0123456789abcdef0123456789abcdef", "2:tail 2", "3:tail 3", "4:tail 4"]

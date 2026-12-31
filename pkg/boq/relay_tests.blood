@@ -735,11 +735,15 @@ test "lite-04 relay chain drains ended track when upstream relay withdraws befor
     let reused = sim_publish(mut s, 4, "live/a")?
     sim_run(mut s)?
     assert s.nodes[1].origin().find_broadcast(Path.parse("live/a")?).is_some()
-    // Resume media between Relay A and Relay B: final subscriber receives all groups + TrackEnded.
+    // FIN arrives with only 100 ms left, less than the normal receive grace.
+    sim_wait(mut s, RETIRED_DRAIN_NS / 1_000_000 - 100)?
     s.link.conns[ab].paused = false
     sim_run(mut s)?
-    // The relay and its subscriber each observe a receive grace period.
-    for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
+    assert s.nodes[1].origin().retired_tracks == 1
+    sim_wait(mut s, 100)?
+    assert s.nodes[1].origin().retired_tracks == 0
+    assert s.nodes[1].origin().total_bytes() == 0
+    sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)?
     let got = sim_frames(s, 3, sub)
     got.sort()
     assert got == ["1:chain 1", "2:chain 2", "3:chain 3", "4:chain 4"]
