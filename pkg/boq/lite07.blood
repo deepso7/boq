@@ -798,29 +798,36 @@ priv fn l7_info_failed(mut n: Node, si: u64, track: TrackId, code: StreamCode) {
     let raw = code.to_u64() ?? 0
     let subs: Vec<u64> = []
     for r in n.sessions[si].recvs { if r.track == track { subs.push(r.id) } }
-    let (path, name) = l7_track_name(n, track)
+    let active = l7_active_track_name(n, si, track)
     for id in subs {
         if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .Cancelled) }
         node_recv_failed(mut n, si, id, raw)
     }
-    for sj in 0..n.sessions.len() {
-        let bi: u64 = 0
-        while bi < n.sessions[sj].bidis.len() {
-            let asks = n.sessions[sj].bidis[bi].kind == .ServeTrack && n.sessions[sj].bidis[bi].asked && !n.sessions[sj].bidis[bi].fin
-            if asks && n.sessions[sj].bidis[bi].prefix == path && n.sessions[sj].bidis[bi].name == name {
-                sess_drop_bidi(mut n.sessions[sj], bi, code)
-            } else {
-                bi += 1
+    if active is .Some((path, name)) {
+        for sj in 0..n.sessions.len() {
+            let bi: u64 = 0
+            while bi < n.sessions[sj].bidis.len() {
+                let asks = n.sessions[sj].bidis[bi].kind == .ServeTrack && n.sessions[sj].bidis[bi].asked && !n.sessions[sj].bidis[bi].fin
+                if asks && n.sessions[sj].bidis[bi].prefix == path && n.sessions[sj].bidis[bi].name == name {
+                    sess_drop_bidi(mut n.sessions[sj], bi, code)
+                } else {
+                    bi += 1
+                }
             }
         }
     }
     node_prune_track(mut n, track)
 }
 
-priv fn l7_track_name(n: Node, track: TrackId) -> (Path, str) {
-    let .Some(t) = n.origin.track(track) else { return (Path.empty(), "") }
-    let .Some(b) = n.origin.broadcast(t.broadcast) else { return (Path.empty(), "") }
-    (b.path.clone(), t.name.clone())
+/// The path and track name if this track still backs the active route on si.
+priv fn l7_active_track_name(n: Node, si: u64, track: TrackId) -> Option<(Path, str)> {
+    let t = n.origin.track(track)?
+    if t.retired { return .None }
+    let b = n.origin.broadcast(t.broadcast)?
+    if b.retired || b.owner_conn != .Some(n.sessions[si].conn) { return .None }
+    if n.origin.find_broadcast(b.path) != .Some(t.broadcast) { return .None }
+    if n.origin.find_track(t.broadcast, t.name) != .Some(track) { return .None }
+    .Some((b.path.clone(), t.name.clone()))
 }
 
 /// The broadcast that a request names, if we have it as that identity.

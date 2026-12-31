@@ -1116,3 +1116,90 @@ test "lite-07 relay bounds withdrawn active receive and cancels immediately on u
     assert s.nodes[0].origin().total_bytes() == 0
     assert sim_count(s, 1, { e => e is .SubCancelled { .. } }) == 1
 }
+
+test "lite-07 relay scopes late AskTrack failures to active route without cancelling backup ServeTrack" {
+    // 0 = late reset, 1 = late unsupported compression, 2 = late empty FIN.
+    for mode in [0u64, 1, 2] {
+        let s = sim_new([RELAY, NodeConfig {}])
+        let up1 = sim_connect_as(mut s, 0, 9, .Lite07)
+        let up2 = sim_connect_as(mut s, 0, 8, .Lite07)
+        let down1 = sim_connect_as(mut s, 1, 0, .Lite07)
+        let down2 = sim_connect_as(mut s, 0, 7, .Lite07)
+        let _ = sim_say(mut s, 9, up1, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+        let _ = sim_say(mut s, 8, up2, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+        let _ = sim_say(mut s, 7, down2, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+        let ann1 = sim_say(mut s, 9, up1, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "primary", [])?, .Synced { prefix_id: 0 }])?, false)?
+        let _ = sim_say(mut s, 8, up2, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "backup", [])?, .Synced { prefix_id: 0 }])?, false)?
+        sim_run(mut s)?
+
+        // Old subscriber triggers AskTrack on primary (up1); leave primary's AskTrack unanswered.
+        let sub = sim_subscribe(mut s, 1, down1, "a", VIDEO)?
+        sim_run(mut s)?
+        let old_ask: Option<u64> = .None
+        for b in s.nodes[0].sessions[s.nodes[0].index.get_cloned(up1) ?? 0].bidis {
+            if b.kind == .AskTrack { old_ask = b.stream }
+        }
+        let old_ask = old_ask ?? fail NotFound {}
+
+        // Primary withdraws while draining; backup (up2) takes over "a" immediately.
+        sim_add(mut s, 9, up1, ann1, wire07_announce(false, [.End { id: 0, lost: false }])?, false)?
+        sim_run(mut s)?
+        let .Some(active_b) = s.nodes[0].origin().find_broadcast(Path.parse("a")?) else { fail NotFound {} }
+        assert node_owner(s.nodes[0], active_b) == .Some(up2)
+        assert s.nodes[0].origin().retired_tracks == 1
+
+        // Downstream peer asks for "a"/"video" metadata; relay asks backup (up2).
+        let ask_req = wire07_bidi(.Track, Track07 { target: Target07.any(Path.parse("a")?), track: "video" })?
+        let serve_track = sim_say(mut s, 7, down2, .Bidi, ask_req, false)?
+        sim_run(mut s)?
+        let new_ask: Option<u64> = .None
+        for b in s.nodes[0].sessions[s.nodes[0].index.get_cloned(up2) ?? 0].bidis {
+            if b.kind == .AskTrack { new_ask = b.stream }
+        }
+        let new_ask = new_ask ?? fail NotFound {}
+
+        // Late failure on retired primary's AskTrack before backup replies.
+        let expected_code: u64 = if mode == 1 { 0x30 } else { 0x33 }
+        if mode == 0 {
+            s.link.at = 9
+            s.link.abandon(up1, old_ask, .NotFound)
+        } else if mode == 1 {
+            let bad = std.bytes.Bytes.new()
+            encode_msg07(mut bad, TrackInfo07 { priority: 0, compression: .Deflate })?
+            sim_add(mut s, 9, up1, old_ask, bad, true)?
+        } else {
+            sim_add(mut s, 9, up1, old_ask, [], true)?
+        }
+        sim_run(mut s)?
+
+        // Old receive and subscriber must still fail and clean up the retired track.
+        assert sim_count(s, 1, { e => e is .SubCancelled { sub_id, code, .. } && sub_id == sub && code == expected_code }) == 1
+        assert s.nodes[0].sessions[s.nodes[0].index.get_cloned(up1) ?? 0].recvs.is_empty()
+        assert s.nodes[0].origin().retired_tracks == 0
+
+        // Backup's pending ServeTrack must survive and receive backup's TrackInfo07.
+        assert sim_resets(s, 0, down2).is_empty()
+        let good = std.bytes.Bytes.new()
+        encode_msg07(mut good, TrackInfo07 { priority: 7, timescale: .Some(1000) })?
+        sim_add(mut s, 8, up2, new_ask, good, true)?
+        sim_run(mut s)?
+        let (data, fin) = sim_hear(mut s, 7, down2, serve_track)?
+        let c = Cursor.new(data.view_of())
+        let info = decode_msg07<TrackInfo07>(mut c)?
+        assert fin && info.priority == 7 && info.timescale == .Some(1000)
+
+        // A failure on the active backup route itself still cancels its pending ServeTrack.
+        let audio_req = wire07_bidi(.Track, Track07 { target: Target07.any(Path.parse("a")?), track: "audio" })?
+        let serve_audio = sim_say(mut s, 7, down2, .Bidi, audio_req, false)?
+        sim_run(mut s)?
+        let audio_ask: Option<u64> = .None
+        for b in s.nodes[0].sessions[s.nodes[0].index.get_cloned(up2) ?? 0].bidis {
+            if b.kind == .AskTrack && b.stream != .Some(new_ask) { audio_ask = b.stream }
+        }
+        let audio_ask = audio_ask ?? fail NotFound {}
+        s.link.at = 8
+        s.link.abandon(up2, audio_ask, .NotFound)
+        sim_run(mut s)?
+        assert (try sim_hear(mut s, 7, down2, serve_audio)).err() == .Some(.StreamReset(0x33))
+    }
+}
