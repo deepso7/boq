@@ -1492,7 +1492,7 @@ test "lite-07 relay tells a later reader which settled groups it no longer has" 
     assert again.is_empty() && s.nodes[0].sessions[0].recvs.len() == 1
 }
 
-test "lite-07 relay starts a later reader past the settled groups it forgot" {
+test "lite-07 relay keeps gaps and frame offsets after settlement overflow" {
     let s = sim_middle07()?
     s.nodes[0].config.track_history_target = .Some(120)
     let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
@@ -1509,19 +1509,20 @@ test "lite-07 relay starts a later reader past the settled groups it forgot" {
     assert s.nodes[0].sessions[0].recvs[0].settled.overflowed
     let known = s.nodes[0].sessions[0].recvs[0].settled.spans[0].start
     assert known == 20
-    let track = s.nodes[0].sessions[1].serves[0].track
-    let settled = s.nodes[0].sessions[0].recvs[0].settled
-    assert l7_known_start(s.nodes[0].origin(), track, settled, .Some(last), 0, .Some(10)).is_none()
-    let late = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    let late = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: position07(0, 5) }])?, false)?
     sim_run(mut s)?
     let (said, _) = hear07_replies07(mut s, late)?
-    assert said[0] == .Start { range_id: 0, start: .Some(known), largest: largest07(last) }
+    let ranges = s.nodes[0].sessions[1].serves[1].ranges
+    assert l7_first_frame(ranges, known) == 0
+    assert l7_first_frame(ranges, 0) == 5
+    assert said[0] == .Start { range_id: 0, start: .Some(0), largest: largest07(last) }
     let got = [g.0 for g in hear07_groups(mut s, 1, 8, seen)?]
     assert said.len() - 1 + got.len() == MAX_SPANS
     for i in 1..said.len() { assert said[i] == .Drop { start: known + (i - 1) * 2, end: known + (i - 1) * 2 + 1 } }
     assert !s.nodes[0].sessions[1].refused && s.nodes[0].sessions[1].serves[1].named.spans.len() <= MAX_SPANS
-    // With an older group retained, never announce a floor above the cached group.
-    let first = got[0]
-    let spans = Spans07 { overflowed: true, spans: [W07Span { start: last + 1, end: last + 2 }] }
-    assert l7_known_start(s.nodes[0].origin(), track, spans, .Some(last), first, .Some(first)) == .Some(first)
+    // Group 1 was in flight, even though groups on both sides were forgotten.
+    sim_run(mut s)?
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 1, ["late"], true)?, true)?
+    sim_run(mut s)?
+    assert [g.0 for g in hear07_groups(mut s, 1, 8, seen + got.len())?] == [1, 1]
 }

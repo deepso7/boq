@@ -1701,20 +1701,16 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
             l7_sync_serve_partial(mut n, si, vi, now)
         }
         let .Some(at) = l7_range_start(n, n.sessions[si].serves[vi], r, largest, first, fed, over) else { continue }
-        // Older groups may still come, but past what we forgot every group is accounted for.
-        let told = at
-        if recv is .Some((from, ri)) && at is .Some(key) {
-            told = l7_known_start(n.origin, track, n.sessions[from].recvs[ri].settled, t.evicted_key, key, r.to)
-            if told is .Some(floor) && floor > key { r.from = std.num.max(r.from, floor) }
-        }
+        // Forgotten spans may contain live gaps. Keep the requested frame tied
+        // to its original group and name only gaps we can prove settled.
         r.told = true
-        r.start = told ?? 0
-        if told.is_none() { r.empty = true }
+        r.start = at ?? 0
+        if at.is_none() { r.empty = true }
         // Beside history, older groups may come that are not for this range.
-        if r.live && told is .Some(key) && n.sessions[si].serves[vi].opts.start.is_some() { r.from = key }
+        if r.live && at is .Some(key) && n.sessions[si].serves[vi].opts.start.is_some() { r.from = key }
         n.sessions[si].serves[vi].ranges[i] = r.clone()
         n.sessions[si].serves[vi].ok_sent = true
-        l7_reply(mut n, si, vi, .Start { range_id: r.id, start: told, largest: edge })
+        l7_reply(mut n, si, vi, .Start { range_id: r.id, start: at, largest: edge })
         if recv.is_some() && !r.empty { answered.push(r.clone()) }
     }
     if !n.sessions[si].serves[vi].early.is_empty() {
@@ -1723,20 +1719,6 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
     if recv is .Some((from, ri)) {
         for r in answered { l7_name_evicted(mut n, si, vi, r, from, ri) }
     }
-}
-
-/// Where a range that starts at key can be told to start. Once a publisher's settled
-/// spans overflowed, evicted groups below them look like groups still on their way.
-priv fn l7_known_start(o: Origin, track: TrackId, settled: Spans07, evicted: Option<u64>, key: u64, to: Option<u64>) -> Option<u64> {
-    if !settled.overflowed || settled.spans.is_empty() { return .Some(key) }
-    let .Some(gone) = evicted else { return .Some(key) }
-    let start = std.num.min(settled.spans[0].start, gone.saturating_add(1))
-    if start <= key { return .Some(key) }
-    // A paused reader can have kept a group below the remembered spans.
-    for id in o.groups_in_range(track, .Some(key), .Some(std.num.min(start - 1, to ?? std.u64.MAX))) {
-        if o.group(id) is .Some(g) && g.state != .Aborted { return .Some(g.key) }
-    }
-    if start <= (to ?? std.u64.MAX) { .Some(start) } else { .None }
 }
 
 /// Names the groups of a new range that its publisher is done with and we no longer
