@@ -769,27 +769,70 @@ priv fn sess_pick(s: Session, o: Origin, cap: u64, mid_cap: u64) -> Option<Pick>
     sess_pick_priority(s, o, sess_writer_count(s) < cap, mid_cap)
 }
 
+/// Highest effective priority of a subscription with no writers that can open a group now.
+priv fn sess_waiting_peer_priority(s: Session, o: Origin, mid_bytes: u64, mid_cap: u64) -> Option<i8> {
+    let best: Option<i8> = .None
+    for v in s.serves {
+        if !v.ok_sent || !v.writers.is_empty() || v.queue.is_empty() { continue }
+        if best is .Some(b) && v.opts.priority <= b { continue }
+        for item in v.queue {
+            let p = sess_rank(v, item.key).priority
+            if best is .Some(b) && p <= b { continue }
+            if sess_can_open_group(v, item, o, mid_bytes, mid_cap) {
+                best = .Some(p)
+                if p == v.opts.priority { break }
+            }
+        }
+    }
+    best
+}
+
+/// Highest-ranked ready work of `vi` that is blocked only by `mid_cap`.
+priv fn sess_blocked_rank(s: Session, vi: u64, o: Origin, available: bool, mid_bytes: u64, mid_cap: u64) -> Option<Rank> {
+    let best: Option<Rank> = .None
+    for w in s.serves[vi].writers {
+        if !sess_writer_runnable(w, o, mid_bytes, std.u64.MAX) || sess_writer_runnable(w, o, mid_bytes, mid_cap) { continue }
+        let rank = sess_rank(s.serves[vi], w.item.key)
+        if best is .Some(b) && !sess_outranks(rank, b) { continue }
+        best = .Some(rank)
+    }
+    if s.serves[vi].ok_sent && !s.uni_blocked && !s.going_away && available {
+        for item in s.serves[vi].queue {
+            if !sess_can_open_group(s.serves[vi], item, o, mid_bytes, std.u64.MAX)
+                || sess_can_open_group(s.serves[vi], item, o, mid_bytes, mid_cap) { continue }
+            let rank = sess_rank(s.serves[vi], item.key)
+            if best is .Some(b) && !sess_outranks(rank, b) { continue }
+            best = .Some(rank)
+        }
+    }
+    best
+}
+
 priv fn sess_pick_priority(s: Session, o: Origin, available: bool, mid_cap: u64) -> Option<Pick> {
     let mid_bytes = sess_incomplete_bytes(s, o)
+    let waiting_peer: Option<i8> = if available && !s.uni_blocked && !s.going_away && s.serves.len() > 1 {
+        sess_waiting_peer_priority(s, o, mid_bytes, mid_cap)
+    } else { .None }
     let best: Option<Pick> = .None
+    let best_priority: i8 = -128
     let best_mid = false
     for vi in 0..s.serves.len() {
-        let .Some((p, is_mid)) = sess_pick_group(s, vi, o, available, mid_bytes, mid_cap) else { continue }
+        let .Some((p, priority, is_mid)) = sess_pick_group(s, vi, o, available, mid_bytes, mid_cap, waiting_peer) else { continue }
         if best is .Some(b) {
-            let (pv, pb) = (s.serves[vi].opts.priority, s.serves[b.serve].opts.priority)
-            if pv < pb { continue }
-            if pv == pb {
+            if priority < best_priority { continue }
+            if priority == best_priority {
                 if best_mid && !is_mid { continue }
                 if best_mid == is_mid && s.serves[vi].turn >= s.serves[b.serve].turn { continue }
             }
         }
         best = .Some(p)
+        best_priority = priority
         best_mid = is_mid
     }
     best
 }
 
-priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool, mid_bytes: u64, mid_cap: u64) -> Option<(Pick, bool)> {
+priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool, mid_bytes: u64, mid_cap: u64, waiting_peer: Option<i8>) -> Option<(Pick, i8, bool)> {
     let best: Option<Pick> = .None
     let top = Rank { priority: 0, key: 0 }
     let best_mid: Option<Pick> = .None
@@ -809,19 +852,12 @@ priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool, mid_byt
         top = rank
     }
     if s.serves[vi].ok_sent && !s.uni_blocked && !s.going_away && available {
-        let blocked_for_peer = false
-        if !s.serves[vi].writers.is_empty() {
-            for v in s.serves {
-                if v.ok_sent && v.writers.is_empty() && !v.queue.is_empty() && v.opts.priority >= s.serves[vi].opts.priority {
-                    blocked_for_peer = true
-                    break
-                }
-            }
-        }
-        if !blocked_for_peer {
+        let yield_prio: Option<i8> = if !s.serves[vi].writers.is_empty() { waiting_peer } else { .None }
+        if yield_prio is .None || (yield_prio is .Some(wp) && s.serves[vi].opts.priority > wp) {
             for i in 0..s.serves[vi].queue.len() {
                 let item = s.serves[vi].queue[i]
                 let rank = sess_rank(s.serves[vi], item.key)
+                if yield_prio is .Some(wp) && wp >= rank.priority { continue }
                 if best.is_some() && !sess_outranks(rank, top) { continue }
                 if !sess_can_open_group(s.serves[vi], item, o, mid_bytes, mid_cap) { continue }
                 best = .Some(Pick { serve: vi, queued: true, index: i })
@@ -830,8 +866,8 @@ priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool, mid_byt
         }
     }
     if best_mid is .Some(mp) {
-        if best is .Some(bp) && top.priority > mid_top.priority { return .Some((bp, false)) }
-        return .Some((mp, true))
+        if best is .Some(bp) && top.priority > mid_top.priority { return .Some((bp, top.priority, false)) }
+        return .Some((mp, mid_top.priority, true))
     }
-    if best is .Some(bp) { .Some((bp, false)) } else { .None }
+    if best is .Some(bp) { .Some((bp, top.priority, false)) } else { .None }
 }

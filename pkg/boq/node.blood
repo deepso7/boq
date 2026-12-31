@@ -2218,35 +2218,70 @@ priv fn node_reset_media(mut n: Node, si: u64, stream: u64) {
     }
 }
 
-/// Finds one stalled mid-frame writer of a subscription less urgent than
-/// ready work blocked by max_incomplete_frame_bytes.
+/// Finds one stalled mid-frame writer holding incomplete-frame credit needed
+/// by ready work of higher or equal priority, or a more urgent group on the
+/// same subscription.
 priv fn node_mid_victim(s: Session, o: Origin, config: NodeConfig) -> Option<(u64, u64)> {
-    if s.serves.len() < 2 { return .None }
-    let pick = sess_pick(s, o, config.max_active_writers, std.u64.MAX)?
-    // Smaller frames may fit without letting the most urgent subscription progress.
-    if sess_pick(s, o, config.max_active_writers, config.max_incomplete_frame_bytes) is .Some(ready)
-        && s.serves[ready.serve].opts.priority >= s.serves[pick.serve].opts.priority { return .None }
-    let lowest = s.serves[pick.serve].opts.priority
-    let oldest = std.u64.MAX
+    let mid_bytes = 0u64
+    let has_stalled = false
+    for v in s.serves {
+        for w in v.writers {
+            let cost = sess_mid_frame_cost(w, o)
+            if cost == 0 { continue }
+            mid_bytes = mid_bytes.saturating_add(cost)
+            if !has_stalled && !sess_writer_runnable(w, o, 0, std.u64.MAX) { has_stalled = true }
+        }
+    }
+    if !has_stalled { return .None }
+    let available = sess_writer_count(s) < config.max_active_writers
+    let top1: Option<(u64, i8)> = .None
+    let top2: Option<i8> = .None
+    for bi in 0..s.serves.len() {
+        let .Some(rank) = sess_blocked_rank(s, bi, o, available, mid_bytes, config.max_incomplete_frame_bytes) else { continue }
+        if top1 is .Some((_, p1)) {
+            if rank.priority > p1 {
+                top2 = .Some(p1)
+                top1 = .Some((bi, rank.priority))
+            } else if top2.is_none() || rank.priority > (top2 ?? -128) {
+                top2 = .Some(rank.priority)
+            }
+        } else {
+            top1 = .Some((bi, rank.priority))
+        }
+    }
+    if top1.is_none() { return .None }
     let victim: Option<(u64, u64)> = .None
+    let victim_rank = Rank { priority: 0, key: 0 }
     for vi in 0..s.serves.len() {
-        let priority = s.serves[vi].opts.priority
-        if priority > lowest || priority == s.serves[pick.serve].opts.priority { continue }
+        let other_prio: Option<i8> = if top1 is .Some((s1, p1)) {
+            if s1 != vi { .Some(p1) } else { top2 }
+        } else { .None }
+        let same_checked = false
+        let same_rank: Option<Rank> = .None
         for wi in 0..s.serves[vi].writers.len() {
             let w = s.serves[vi].writers[wi]
             if sess_mid_frame_cost(w, o) == 0 || sess_writer_runnable(w, o, 0, std.u64.MAX) { continue }
-            if priority < lowest || w.item.key < oldest {
-                lowest = priority
-                oldest = w.item.key
+            let wr = sess_rank(s.serves[vi], w.item.key)
+            let yields = other_prio is .Some(op) && op >= wr.priority
+            if !yields {
+                if !same_checked {
+                    same_checked = true
+                    same_rank = sess_blocked_rank(s, vi, o, available, mid_bytes, config.max_incomplete_frame_bytes)
+                }
+                yields = same_rank is .Some(sr) && sess_outranks(sr, wr)
+            }
+            if !yields { continue }
+            if victim.is_none() || sess_outranks(victim_rank, wr) {
                 victim = .Some((vi, wi))
+                victim_rank = wr
             }
         }
     }
     victim
 }
 
-/// Resets one stalled mid-frame writer of a subscription less urgent than
-/// ready work blocked by max_incomplete_frame_bytes.
+/// Resets one stalled mid-frame writer holding incomplete-frame credit needed
+/// by ready work blocked by max_incomplete_frame_bytes.
 priv fn node_reclaim_mid<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -> bool {
     let .Some((vi, wi)) = node_mid_victim(n.sessions[si], n.origin, n.config) else { return false }
     sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
@@ -2324,6 +2359,27 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
 /// acknowledged by the peer finish before new streams of the same priority start.
 priv const STARTED_BOOST: i64 = 1i64 << 54
 
+/// Assigns per-band QUIC priorities using each stream's effective range priority.
+priv fn node_assign_priorities<L: Link + ?Discard>(mut l: L, conn: u64, mut entries: Vec<(Rank, u64)>, boost: i64) {
+    if entries.is_empty() { return }
+    entries.sort_by { a, b =>
+        if sess_outranks(b.0, a.0) { .Less } else if sess_outranks(a.0, b.0) { .Greater } else { .Equal }
+    }
+    let i = entries.len()
+    let offset = 0i64
+    let band = entries[i - 1].0.priority
+    while i > 0 {
+        i -= 1
+        let prio = entries[i].0.priority
+        if prio != band {
+            band = prio
+            offset = 0
+        }
+        l.set_priority(conn, entries[i].1, prio.to_i64() * (1i64 << 55) + boost - offset)
+        offset += 1
+    }
+}
+
 /// Rank only the streams still in flight. This preserves the full 62-bit
 /// key order without packing a key and an eight-bit priority into an i64.
 priv fn node_priorities<L: Link + ?Discard>(mut s: Session, mut l: L) {
@@ -2341,24 +2397,9 @@ priv fn node_priorities<L: Link + ?Discard>(mut s: Session, mut l: L) {
             let entry = (sess_rank(s.serves[vi], f.item.key), f.stream)
             if f.started { started.push(entry) } else { fresh.push(entry) }
         }
-        let base = s.serves[vi].opts.priority.to_i64() * (1i64 << 55)
-        // Equal-priority subscriptions share the same top rank regardless of backlog.
-        if !fresh.is_empty() {
-            fresh.sort_by { a, b =>
-                if sess_outranks(b.0, a.0) { .Less } else if sess_outranks(a.0, b.0) { .Greater } else { .Equal }
-            }
-            for i in 0..fresh.len() {
-                l.set_priority(s.conn, fresh[i].1, base - (fresh.len() - 1 - i).to_i64())
-            }
-        }
-        if !started.is_empty() {
-            started.sort_by { a, b =>
-                if sess_outranks(b.0, a.0) { .Less } else if sess_outranks(a.0, b.0) { .Greater } else { .Equal }
-            }
-            for i in 0..started.len() {
-                l.set_priority(s.conn, started[i].1, base + STARTED_BOOST - (started.len() - 1 - i).to_i64())
-            }
-        }
+        // Equal-priority subscriptions and ranges share the same top rank regardless of backlog.
+        node_assign_priorities(mut l, s.conn, mut fresh, 0)
+        node_assign_priorities(mut l, s.conn, mut started, STARTED_BOOST)
     }
 }
 
