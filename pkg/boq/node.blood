@@ -2281,6 +2281,12 @@ priv fn node_settle_writers<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) 
     }
 }
 
+priv fn node_pick_id(s: Session, pick: Pick) -> (u64, GroupId) {
+    let v = s.serves[pick.serve]
+    let group = if pick.queued { v.queue[pick.index].group } else { v.writers[pick.index].item.group }
+    (v.bidi, group)
+}
+
 /// Resets one stream of a subscription less urgent than the next group to write:
 /// of the least urgent, the oldest group that holds transport bytes.
 priv fn node_reclaim_media<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -> bool {
@@ -2310,6 +2316,9 @@ priv fn node_reclaim_media<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -
         }
     }
     let .Some(stream) = victim else { return false }
+    if n.config.fanout_send_budget.is_some() {
+        n.sessions[si].reclaimed_for = .Some(node_pick_id(n.sessions[si], pick))
+    }
     node_reset_media(mut n, si, stream)
     // The transport lets go of the bytes with the reset.
     node_act(mut n, mut l, si)
@@ -2528,6 +2537,19 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
             room = node_media_room(mut n, mut l, si, now, cap)
         }
     }
+    // A small reset may leave occupancy above the share. Let only the group
+    // that justified it use the hard-cap room, including on later ACKs.
+    let borrowing = false
+    if room > 0 {
+        n.sessions[si].reclaimed_for = .None
+    } else if n.sessions[si].reclaimed_for.is_some() && n.sessions[si].media_full_since.is_none() {
+        if sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes) is .Some(pick)
+            && n.sessions[si].reclaimed_for == .Some(node_pick_id(n.sessions[si], pick)) {
+            let hard = n.config.media_send_cap
+            room = node_media_room(mut n, mut l, si, now, hard)
+            borrowing = true
+        }
+    }
     if room > 0 { node_maintain_mid_stall(mut n, mut l, si, now.ns) }
     if room > 0 && node_holds_media(mut n.sessions[si], mut l, n.config.unsent_target, now) {
         node_settle_writers(mut n, mut l, si)
@@ -2537,6 +2559,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     let left = std.num.min(n.config.peer_tick_budget, room)
     while left > 0 && !n.sessions[si].lost {
         let .Some(pick) = sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes) else { break }
+        if borrowing && n.sessions[si].reclaimed_for != .Some(node_pick_id(n.sessions[si], pick)) { break }
         n.turn += 1
         n.sessions[si].serves[pick.serve].turn = n.turn
         let wi = pick.index
@@ -2778,6 +2801,9 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
         n.sessions[si].serves[vi].writers[wi].stop,
         n.sessions[si].serves[vi].writers[wi].frame,
     )
+    if n.sessions[si].reclaimed_for == .Some((n.sessions[si].serves[vi].bidi, item.group)) {
+        n.sessions[si].reclaimed_for = .None
+    }
     let retired = n.sessions[si].serves[vi].writers[wi].retired
     let written = n.sessions[si].serves[vi].writers[wi].written
     sess_unpin(mut n.origin, item.group)
