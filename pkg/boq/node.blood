@@ -2055,7 +2055,7 @@ priv fn node_mid_victim(s: Session, o: Origin, max_writers: u64) -> Option<(u64,
         if priority > lowest || priority == s.serves[pick.serve].opts.priority { continue }
         for wi in 0..s.serves[vi].writers.len() {
             let w = s.serves[vi].writers[wi]
-            if sess_mid_frame_cost(w, o) == 0 || sess_can_write(w, o) { continue }
+            if sess_mid_frame_cost(w, o) == 0 || sess_writer_runnable(w, o, 0, std.u64.MAX) { continue }
             if priority < lowest || w.item.key < oldest {
                 lowest = priority
                 oldest = w.item.key

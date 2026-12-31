@@ -672,17 +672,6 @@ priv fn sess_closed(w: Writer, g: Group) -> bool {
     g.state is .Complete | .Incomplete || (w.stop is .Some(stop) && g.frames.len() >= stop)
 }
 
-/// Whether writing would get anywhere.
-priv fn sess_can_write(w: Writer, o: Origin) -> bool {
-    if w.blocked { return false }
-    if w.head_at < w.head.len() { return true }
-    let .Some(g) = o.group(w.item.group) else { return false }
-    if g.state == .Aborted { return true }
-    if w.frame >= sess_frames(w, g) { return sess_closed(w, g) }
-    let f = g.frames[w.frame]
-    !w.sized || w.offset < f.received || w.offset == f.declared_size
-}
-
 /// Whether a writer has written every frame there is, so that moving on takes
 /// no room in the transport.
 priv fn sess_wrote_all(w: Writer, g: Group) -> bool {
@@ -806,17 +795,16 @@ priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool, mid_byt
     for i in 0..s.serves[vi].writers.len() {
         let w = s.serves[vi].writers[i]
         let rank = sess_rank(s.serves[vi], w.item.key)
-        if sess_mid_frame_cost(w, o) > 0 && sess_can_write(w, o) {
+        if !sess_writer_runnable(w, o, mid_bytes, mid_cap) { continue }
+        if sess_mid_frame_cost(w, o) > 0 {
             if best_mid.is_none() || sess_outranks(rank, mid_top) {
                 best_mid = .Some(Pick { serve: vi, queued: false, index: i })
                 mid_top = rank
             }
         }
         if best.is_some() && !sess_outranks(rank, top) { continue }
-        if sess_writer_runnable(w, o, mid_bytes, mid_cap) {
-            best = .Some(Pick { serve: vi, queued: false, index: i })
-            top = rank
-        }
+        best = .Some(Pick { serve: vi, queued: false, index: i })
+        top = rank
     }
     if s.serves[vi].ok_sent && !s.uni_blocked && !s.going_away && available {
         let blocked_for_peer = false
