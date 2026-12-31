@@ -2226,6 +2226,7 @@ priv fn node_settle_writers<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) 
                 n.sessions[si].serves[vi].writers[wi].frame = std.num.max(frame, count)
                 n.sessions[si].serves[vi].writers[wi].offset = 0
                 n.sessions[si].serves[vi].writers[wi].sized = false
+                n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .None
             }
             if !wrote_all || !closed {
                 wi += 1
@@ -2303,29 +2304,55 @@ priv fn node_reset_media(mut n: Node, si: u64, stream: u64) {
     }
 }
 
-/// Finds one stalled mid-frame writer holding incomplete-frame credit needed
-/// by ready work of higher or equal priority, or a more urgent group on the
-/// same subscription.
-priv fn node_mid_victim(s: Session, o: Origin, config: NodeConfig) -> Option<(u64, u64)> {
+/// Highest-priority waiting work blocked by max_incomplete_frame_bytes that
+/// reclaiming eligible stalled writers can unblock.
+priv fn node_mid_blocked(
+    s: Session,
+    o: Origin,
+    config: NodeConfig,
+    include_runnable: bool,
+    mature_at: Option<u64>,
+) -> Option<(u64, Rank, bool)> {
     let mid_bytes = 0u64
-    let has_stalled = false
+    let stalled_mid = 0u64
+    let has_eligible = false
     for v in s.serves {
         for w in v.writers {
             let cost = sess_mid_frame_cost(w, o)
             if cost == 0 { continue }
             mid_bytes = mid_bytes.saturating_add(cost)
-            if !has_stalled && !sess_writer_runnable(w, o, 0, std.u64.MAX) { has_stalled = true }
+            if !sess_writer_runnable(w, o, 0, std.u64.MAX) {
+                stalled_mid = stalled_mid.saturating_add(cost)
+                if !has_eligible && sess_writer_stalled_cost(w, o, mature_at) > 0 { has_eligible = true }
+            }
         }
     }
-    if !has_stalled { return .None }
+    if !has_eligible { return .None }
+    let stalled_le: [u64; 256] = [0; 256]
+    for v in s.serves {
+        for w in v.writers {
+            let cost = sess_writer_stalled_cost(w, o, mature_at)
+            if cost == 0 { continue }
+            let slot = sess_prio_slot(sess_rank(v, w.item.key).priority)
+            stalled_le[slot] = stalled_le[slot].saturating_add(cost)
+        }
+    }
+    let running = 0u64
+    for i in 0..256u64 {
+        running = running.saturating_add(stalled_le[i])
+        stalled_le[i] = running
+    }
     let available = sess_writer_count(s) < config.max_active_writers
+    let base_mid = if include_runnable { mid_bytes } else { stalled_mid }
     // For ties across subscriptions, every stalled writer at that priority
     // has a waiting peer. Otherwise the winning subscription must respect
     // its own group order before displacing one of its writers.
     let highest: Option<(u64, Rank)> = .None
     let tied = false
     for bi in 0..s.serves.len() {
-        let .Some(rank) = sess_blocked_rank(s, bi, o, available, mid_bytes, config.max_incomplete_frame_bytes) else { continue }
+        let .Some(rank) = sess_blocked_rank(
+            s, bi, o, available, mid_bytes, base_mid, config.max_incomplete_frame_bytes, stalled_le, mature_at,
+        ) else { continue }
         if highest is .Some((_, best)) {
             if rank.priority < best.priority { continue }
             if rank.priority == best.priority {
@@ -2337,15 +2364,34 @@ priv fn node_mid_victim(s: Session, o: Origin, config: NodeConfig) -> Option<(u6
         tied = false
     }
     let .Some((waiting, top)) = highest else { return .None }
+    .Some((waiting, top, tied))
+}
+
+priv fn node_mid_eligible(vi: u64, wr: Rank, waiting: u64, top: Rank, tied: bool) -> bool {
+    if wr.priority > top.priority { return false }
+    vi != waiting || tied || sess_outranks(top, wr)
+}
+
+priv fn node_clear_mid_stall(mut s: Session) {
+    s.mid_full_since = .None
+    for v in mut s.serves {
+        for w in mut v.writers { w.mid_stalled_since = .None }
+    }
+}
+
+/// Finds one stalled mid-frame writer holding incomplete-frame credit whose
+/// reclamation helps unblock ready work of higher or equal priority, or a
+/// more urgent group on the same subscription.
+priv fn node_mid_victim(s: Session, o: Origin, config: NodeConfig, mature_at: Option<u64>) -> Option<(u64, u64)> {
+    let .Some((waiting, top, tied)) = node_mid_blocked(s, o, config, true, mature_at) else { return .None }
     let victim: Option<(u64, u64)> = .None
     let victim_rank = Rank { priority: 0, key: 0 }
     for vi in 0..s.serves.len() {
         for wi in 0..s.serves[vi].writers.len() {
             let w = s.serves[vi].writers[wi]
-            if sess_mid_frame_cost(w, o) == 0 || sess_writer_runnable(w, o, 0, std.u64.MAX) { continue }
+            if sess_writer_stalled_cost(w, o, mature_at) == 0 { continue }
             let wr = sess_rank(s.serves[vi], w.item.key)
-            if wr.priority > top.priority { continue }
-            if vi == waiting && !tied && !sess_outranks(top, wr) { continue }
+            if !node_mid_eligible(vi, wr, waiting, top, tied) { continue }
             if victim.is_none() || sess_outranks(victim_rank, wr) {
                 victim = .Some((vi, wi))
                 victim_rank = wr
@@ -2355,13 +2401,80 @@ priv fn node_mid_victim(s: Session, o: Origin, config: NodeConfig) -> Option<(u6
     victim
 }
 
+/// Updates per-writer incomplete-frame stall timestamps and the session's next
+/// wakeup. Returns whether any eligible stalled writer has reached its grace
+/// while work is unblockable right now.
+priv fn node_sync_mid_stall(mut n: Node, si: u64, now_ns: u64) -> bool {
+    let has_runnable_mid = false
+    let has_stalled = false
+    let has_armed = n.sessions[si].mid_full_since.is_some()
+    for v in n.sessions[si].serves {
+        for w in v.writers {
+            if !has_armed && w.mid_stalled_since.is_some() { has_armed = true }
+            if sess_mid_frame_cost(w, n.origin) == 0 { continue }
+            if sess_writer_runnable(w, n.origin, 0, std.u64.MAX) {
+                has_runnable_mid = true
+            } else {
+                has_stalled = true
+            }
+        }
+    }
+    if !has_stalled {
+        if has_armed { node_clear_mid_stall(mut n.sessions[si]) }
+        return false
+    }
+    let unblockable = node_mid_blocked(n.sessions[si], n.origin, n.config, true, .None)
+    let preserve = if has_runnable_mid && has_armed {
+        node_mid_blocked(n.sessions[si], n.origin, n.config, false, .None)
+    } else {
+        unblockable
+    }
+    if unblockable.is_none() && preserve.is_none() {
+        if has_armed { node_clear_mid_stall(mut n.sessions[si]) }
+        return false
+    }
+    let next_since: Option<u64> = .None
+    let has_mature = false
+    for vi in 0..n.sessions[si].serves.len() {
+        for wi in 0..n.sessions[si].serves[vi].writers.len() {
+            if sess_writer_stalled_cost(n.sessions[si].serves[vi].writers[wi], n.origin, .None) == 0 {
+                n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .None
+                continue
+            }
+            let wr = sess_rank(n.sessions[si].serves[vi], n.sessions[si].serves[vi].writers[wi].item.key)
+            let can_arm = unblockable is .Some((w_u, top_u, tied_u)) && node_mid_eligible(vi, wr, w_u, top_u, tied_u)
+            let can_keep = can_arm || (preserve is .Some((w_p, top_p, tied_p)) && node_mid_eligible(vi, wr, w_p, top_p, tied_p))
+            if can_arm {
+                let at = n.sessions[si].serves[vi].writers[wi].mid_stalled_since ?? now_ns
+                n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .Some(at)
+                if now_ns >= at.saturating_add(MEDIA_STALL_NS) {
+                    has_mature = true
+                } else if next_since is .None || at < (next_since ?? std.u64.MAX) {
+                    next_since = .Some(at)
+                }
+            } else if !can_keep {
+                n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .None
+            }
+        }
+    }
+    n.sessions[si].mid_full_since = next_since
+    has_mature
+}
+
 /// Resets one stalled mid-frame writer holding incomplete-frame credit needed
 /// by ready work blocked by max_incomplete_frame_bytes.
-priv fn node_reclaim_mid<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -> bool {
-    let .Some((vi, wi)) = node_mid_victim(n.sessions[si], n.origin, n.config) else { return false }
+priv fn node_reclaim_mid<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now_ns: u64) -> bool {
+    let .Some((vi, wi)) = node_mid_victim(n.sessions[si], n.origin, n.config, .Some(now_ns)) else { return false }
     sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
     node_act(mut n, mut l, si)
     true
+}
+
+priv fn node_maintain_mid_stall<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now_ns: u64) {
+    if !node_sync_mid_stall(mut n, si, now_ns) { return }
+    let reclaimed = false
+    while node_reclaim_mid(mut n, mut l, si, now_ns) { reclaimed = true }
+    if reclaimed { let _ = node_sync_mid_stall(mut n, si, now_ns) }
 }
 
 /// Writes groups, a chunk at a time, always of the most urgent one.
@@ -2370,7 +2483,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     if n.sessions[si].lost { return }
     let room = node_media_room(mut n, mut l, si, now)
     if room == 0 {
-        n.sessions[si].mid_full_since = .None
+        node_clear_mid_stall(mut n.sessions[si])
         node_settle_writers(mut n, mut l, si)
         // Congestion alone lets some bytes go in this time, and the most urgent
         // group is next in line for them. Otherwise the peer reads too little.
@@ -2386,19 +2499,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
             room = node_media_room(mut n, mut l, si, now)
         }
     }
-    if room > 0 {
-        let reclaimable = node_mid_victim(n.sessions[si], n.origin, n.config).is_some()
-        if reclaimable {
-            let at = n.sessions[si].mid_full_since ?? now.ns
-            n.sessions[si].mid_full_since = .Some(at)
-            if now.ns >= at.saturating_add(MEDIA_STALL_NS) {
-                while node_reclaim_mid(mut n, mut l, si) {}
-                n.sessions[si].mid_full_since = .None
-            }
-        } else {
-            n.sessions[si].mid_full_since = .None
-        }
-    }
+    if room > 0 { node_maintain_mid_stall(mut n, mut l, si, now.ns) }
     if room > 0 && node_holds_media(mut n.sessions[si], mut l, n.config.unsent_target, now) {
         node_settle_writers(mut n, mut l, si)
         n.sessions[si].media_blocked = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_some()
@@ -2419,11 +2520,10 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     }
     if n.sessions[si].lost { return }
     if node_media_room(mut n, mut l, si, now) > 0 {
-        let reclaimable = node_mid_victim(n.sessions[si], n.origin, n.config).is_some()
-        n.sessions[si].mid_full_since = if reclaimable { .Some(n.sessions[si].mid_full_since ?? now.ns) } else { .None }
+        node_maintain_mid_stall(mut n, mut l, si, now.ns)
         return
     }
-    n.sessions[si].mid_full_since = .None
+    node_clear_mid_stall(mut n.sessions[si])
     node_settle_writers(mut n, mut l, si)
     // Retry for any pending work, including a frame also blocked by the
     // incomplete-frame limit. Transport reclamation can release both limits.
@@ -2611,6 +2711,7 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             n.sessions[si].serves[vi].writers[wi].frame += 1
             n.sessions[si].serves[vi].writers[wi].offset = 0
             n.sessions[si].serves[vi].writers[wi].sized = false
+            n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .None
             continue
         }
         let .Some(data) = n.origin.frame_slice(group, frame, offset, max - total) else { return total }
@@ -2629,6 +2730,7 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             n.sessions[si].serves[vi].writers[wi].frame += 1
             n.sessions[si].serves[vi].writers[wi].offset = 0
             n.sessions[si].serves[vi].writers[wi].sized = false
+            n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .None
         }
         if took < size {
             n.sessions[si].serves[vi].writers[wi].blocked = true

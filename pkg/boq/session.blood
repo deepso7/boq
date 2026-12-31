@@ -136,6 +136,8 @@ priv struct Writer {
     written: u64 = 0
     /// Some of those bytes have been acknowledged, and some remain buffered.
     started: bool = false
+    /// Since when this stalled mid-frame writer has blocked ready work, in clock nanoseconds.
+    mid_stalled_since: Option<u64> = .None
 }
 
 priv struct Finished {
@@ -284,7 +286,7 @@ priv struct Session {
     media_blocked: bool = false
     /// Since when media_send_cap has left no room, in clock nanoseconds.
     media_full_since: Option<u64> = .None
-    /// Since when max_incomplete_frame_bytes has held back ready media, in clock nanoseconds.
+    /// Earliest stall timestamp among immature writers whose grace expiry can unblock ready media.
     mid_full_since: Option<u64> = .None
     /// Since when the transport has had more unsent media than unsent_target, in clock nanoseconds.
     backlog_since: Option<u64> = .None
@@ -787,13 +789,72 @@ priv fn sess_waiting_peer_priority(s: Session, o: Origin, mid_bytes: u64, mid_ca
     best
 }
 
-/// Highest-ranked ready work of `vi` that is blocked only by `mid_cap`.
-priv fn sess_blocked_rank(s: Session, vi: u64, o: Origin, available: bool, mid_bytes: u64, mid_cap: u64) -> Option<Rank> {
+priv fn sess_prio_slot(priority: i8) -> u64 { (priority.to_i64() + 128).to_u64() }
+
+/// Incomplete-frame credit held by a stalled writer, optionally restricted
+/// to writers whose stall grace has elapsed by `mature_at`.
+priv fn sess_writer_stalled_cost(w: Writer, o: Origin, mature_at: Option<u64>) -> u64 {
+    let cost = sess_mid_frame_cost(w, o)
+    if cost == 0 || sess_writer_runnable(w, o, 0, std.u64.MAX) { return 0 }
+    if mature_at is .Some(now_ns) {
+        let .Some(at) = w.mid_stalled_since else { return 0 }
+        if now_ns < at.saturating_add(MEDIA_STALL_NS) { return 0 }
+    }
+    cost
+}
+
+/// Incomplete-frame credit left in `base_mid` after reclaiming all stalled
+/// writers eligible to yield to a blocked item on `v` with `rank`.
+priv fn sess_mid_after_reclaim(
+    v: Serve,
+    o: Origin,
+    rank: Rank,
+    base_mid: u64,
+    stalled_le: view [u64; 256],
+    serve_stalled: bool,
+    mature_at: Option<u64>,
+) -> Option<u64> {
+    let credit = stalled_le[sess_prio_slot(rank.priority)]
+    if credit == 0 { return .None }
+    let ineligible = 0u64
+    if serve_stalled {
+        for w in v.writers {
+            let cost = sess_writer_stalled_cost(w, o, mature_at)
+            if cost == 0 { continue }
+            let wr = sess_rank(v, w.item.key)
+            if wr.priority <= rank.priority && !sess_outranks(rank, wr) {
+                ineligible = ineligible.saturating_add(cost)
+            }
+        }
+    }
+    let reclaimable = credit.saturating_sub(ineligible)
+    if reclaimable == 0 { return .None }
+    .Some(base_mid.saturating_sub(reclaimable))
+}
+
+/// Highest-ranked ready work of `vi` that is blocked by `mid_cap` and can start
+/// once stalled writers eligible to yield to it are reclaimed from `base_mid`.
+priv fn sess_blocked_rank(
+    s: Session,
+    vi: u64,
+    o: Origin,
+    available: bool,
+    mid_bytes: u64,
+    base_mid: u64,
+    mid_cap: u64,
+    stalled_le: view [u64; 256],
+    mature_at: Option<u64>,
+) -> Option<Rank> {
+    let serve_stalled = for w in s.serves[vi].writers {
+        if sess_writer_stalled_cost(w, o, mature_at) > 0 { break true }
+    } else { false }
     let best: Option<Rank> = .None
     for w in s.serves[vi].writers {
         if !sess_writer_runnable(w, o, mid_bytes, std.u64.MAX) || sess_writer_runnable(w, o, mid_bytes, mid_cap) { continue }
         let rank = sess_rank(s.serves[vi], w.item.key)
         if best is .Some(b) && !sess_outranks(rank, b) { continue }
+        let .Some(after_mid) = sess_mid_after_reclaim(s.serves[vi], o, rank, base_mid, stalled_le, serve_stalled, mature_at) else { continue }
+        if !sess_writer_runnable(w, o, after_mid, mid_cap) { continue }
         best = .Some(rank)
     }
     if s.serves[vi].ok_sent && !s.uni_blocked && !s.going_away && available {
@@ -802,6 +863,8 @@ priv fn sess_blocked_rank(s: Session, vi: u64, o: Origin, available: bool, mid_b
                 || sess_can_open_group(s.serves[vi], item, o, mid_bytes, mid_cap) { continue }
             let rank = sess_rank(s.serves[vi], item.key)
             if best is .Some(b) && !sess_outranks(rank, b) { continue }
+            let .Some(after_mid) = sess_mid_after_reclaim(s.serves[vi], o, rank, base_mid, stalled_le, serve_stalled, mature_at) else { continue }
+            if !sess_can_open_group(s.serves[vi], item, o, after_mid, mid_cap) { continue }
             best = .Some(rank)
         }
     }
