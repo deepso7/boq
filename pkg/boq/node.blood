@@ -25,6 +25,9 @@ pub struct NodeConfig {
     /// Stop admitting media at this connection-wide occupancy. Drivers reserve space for control.
     /// None uses max_finished_bytes on the relay driver and no extra cap elsewhere.
     pub media_send_cap: Option<u64> = .None
+    /// Divide this soft budget among active media connections, with at least one
+    /// write chunk per peer, still subject to media_send_cap. None disables sharing.
+    pub fanout_send_budget: Option<u64> = .None
     /// Hold media back for a moment while the transport has this much unsent on a connection. Until then it
     /// stays in the origin, where all subscribers share one copy. None never holds any back.
     pub unsent_target: Option<u64> = .None
@@ -334,6 +337,7 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
     // Cancel any remaining receives and serves before admitting more media.
     node_sweep(mut n, now)
     if node_sweep_retired(mut n, now) { node_sweep(mut n, now) }
+    let cap = node_send_cap(n)
     for si in 0..n.sessions.len() {
         // Expired work must not displace a live writer.
         if !n.sessions[si].lost { sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false) }
@@ -341,7 +345,7 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         node_check(mut n, mut l, si)
         node_open(mut n, mut l, si)
         node_flush(mut n, mut l, si)
-        node_send(mut n, mut l, si, now)
+        node_send(mut n, mut l, si, now, cap)
         if n.sessions[si].media_blocked { n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000) }
         node_priorities(mut n.sessions[si], mut l)
         node_act(mut n, mut l, si)
@@ -2182,9 +2186,31 @@ priv fn node_flush<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
     }
 }
 
+/// Share the transport budget only among peers with outstanding media.
+/// A lower share limits new admissions without resetting existing streams.
+priv fn node_send_cap(n: Node) -> Option<u64> {
+    let .Some(budget) = n.config.fanout_send_budget else { return n.config.media_send_cap }
+    let peers = 0u64
+    for s in n.sessions {
+        if s.lost { continue }
+        if !s.finished.is_empty() {
+            peers += 1
+            continue
+        }
+        for v in s.serves {
+            if !v.queue.is_empty() || !v.writers.is_empty() {
+                peers += 1
+                break
+            }
+        }
+    }
+    let share = std.num.max(n.config.write_chunk_bytes, budget / std.num.max<u64>(1, peers))
+    .Some(std.num.min(share, n.config.media_send_cap ?? std.u64.MAX))
+}
+
 /// How much more media the transport may hold, and since when that is nothing.
-priv fn node_media_room<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant) -> u64 {
-    let .Some(cap) = n.config.media_send_cap else { return std.u64.MAX }
+priv fn node_media_room<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, limit: Option<u64>) -> u64 {
+    let .Some(cap) = limit else { return std.u64.MAX }
     let room = cap.saturating_sub(l.conn_send_buffered(n.sessions[si].conn))
     n.sessions[si].media_full_since = if room > 0 { .None } else { .Some(n.sessions[si].media_full_since ?? now.ns) }
     room
@@ -2478,10 +2504,10 @@ priv fn node_maintain_mid_stall<L: Link + ?Discard>(mut n: Node, mut l: L, si: u
 }
 
 /// Writes groups, a chunk at a time, always of the most urgent one.
-priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant) {
+priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, cap: Option<u64>) {
     n.sessions[si].media_blocked = false
     if n.sessions[si].lost { return }
-    let room = node_media_room(mut n, mut l, si, now)
+    let room = node_media_room(mut n, mut l, si, now, cap)
     if room == 0 {
         node_clear_mid_stall(mut n.sessions[si])
         node_settle_writers(mut n, mut l, si)
@@ -2493,10 +2519,10 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
             // it too may yield to a higher-priority subscription.
             sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, true)
             node_act(mut n, mut l, si)
-            room = node_media_room(mut n, mut l, si, now)
+            room = node_media_room(mut n, mut l, si, now, cap)
         }
         while stalled && room == 0 && node_reclaim_media(mut n, mut l, si) {
-            room = node_media_room(mut n, mut l, si, now)
+            room = node_media_room(mut n, mut l, si, now, cap)
         }
     }
     if room > 0 { node_maintain_mid_stall(mut n, mut l, si, now.ns) }
@@ -2519,7 +2545,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         left -= node_write_group(mut n, mut l, si, pick.serve, wi, max)
     }
     if n.sessions[si].lost { return }
-    if node_media_room(mut n, mut l, si, now) > 0 {
+    if node_media_room(mut n, mut l, si, now, cap) > 0 {
         node_maintain_mid_stall(mut n, mut l, si, now.ns)
         return
     }

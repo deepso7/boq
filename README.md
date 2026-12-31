@@ -102,6 +102,15 @@ The relay keeps media in the shared origin while a subscriber has at least 64 Ki
 This pause lasts at most 10 ms per backlog. Set `RelayOptions.node.unsent_target` to `.None` to disable it.
 Custom `Link` implementations must implement `conn_unsent`, an estimate of bytes still waiting to go on the wire.
 
+The relay divides a 16 MiB send budget among connections with queued or outstanding media. Each
+connection gets room for at least one write chunk, subject to its own send cap. A smaller share
+slows new writes without cancelling bytes already buffered. The budget is a soft target. Set
+`RelayOptions.node.fanout_send_budget` to `.None` to use only per-connection limits.
+
+By default, a single track can use the relay’s full 64 MiB shared cache to help paused readers catch up.
+This leaves less history for other tracks when one is busy. Set `RelayOptions.node.origin_limits.max_track_bytes`
+to 33,554,432 to restore the previous 32 MiB per-track limit.
+
 To keep partial frames from filling a subscriber’s receive window, the scheduler prefers finishing a frame
 before starting another at the same priority. `NodeConfig.max_incomplete_frame_bytes` defaults to 1.5 MiB
 per connection. Each open frame counts up to 1 MiB, and a single larger frame can always start on its own.

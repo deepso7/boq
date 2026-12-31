@@ -111,6 +111,12 @@ test "relay can buffer a large keyframe and finish all admitted media before an 
     assert room <= node.max_finished_bytes
 }
 
+test "a relay track can use the shared origin budget without increasing it" {
+    let limits = RelayOptions {}.node.origin_limits
+    assert limits.max_track_bytes == limits.max_total_bytes
+    assert limits.max_total_bytes == boq.OriginLimits {}.max_total_bytes
+}
+
 test "small connections reserve control space" {
     let limits = bquic.Limits { connection_send_buffer: 65_536, ..DEFAULT_LIMITS }
     assert media_cap(boq.NodeConfig {}, limits, .Client) == 49_152
