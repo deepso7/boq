@@ -92,6 +92,18 @@ tail -f app.log | ./boq publish relay.example.com:4443 logs/app lines
 A relay subscribes to a track once, however many subscribers it has, and only while it has any. New subscribers start
 at the latest group. When one falls behind, the oldest groups are dropped, so that it stays live.
 
+### Relay flow control
+
+The relay keeps media in the shared origin while a subscriber has at least 64 KiB waiting to be sent.
+This pause lasts at most 10 ms per backlog. Set `RelayOptions.node.unsent_target` to `.None` to disable it.
+Custom `Link` implementations must implement `conn_unsent`, an estimate of bytes still waiting to go on the wire.
+
+To keep partial frames from filling a subscriber’s receive window, the scheduler prefers finishing a frame
+before starting another at the same priority. `NodeConfig.max_incomplete_frame_bytes` defaults to 1.5 MiB
+per connection. Each open frame counts up to 1 MiB, and a single larger frame can always start on its own.
+
+With bquic v0.4.1, callers of `Relay.step`, `Relay.run_until` and `ServerLink.next_within` need `std.sys.Random`.
+
 ## Interoperability
 
 `./scripts/interop.sh` runs upstream's `moq-relay` and `clock` example against `boq` over QUIC on localhost. It passes
