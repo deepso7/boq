@@ -839,7 +839,8 @@ test "lite-07 relay drains ended track on withdrawal and promotes backup publish
     assert s.nodes[0].origin().retired_tracks == 1
     s.link.conns[1].paused = false
     sim_run(mut s)?
-    sim_wait(mut s, 250)?
+    // The relay and its subscriber each observe a receive grace period.
+    for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
     let got = sim_frames(s, 2, 0)
     got.sort()
     assert got == ["1:primary 1", "2:primary 2", "3:primary 3"]
@@ -908,8 +909,8 @@ test "lite-07 relay expires retired track for stalled subscriber and evicts unde
     assert sim_frames(s, 2, sub) == ["1:aaaaaaaaaaaaaaaa", "1:bbbbbbbbbbbbbbbb"]
 }
 
-test "lite-07 relay delivers buffered group completed in same pump as SUBSCRIBE_END and withdrawal" {
-    for budget in [65_536u64, 32] {
+test "lite-07 relay drains buffered and delayed group tails after SUBSCRIBE_END and withdrawal" {
+    for (budget, delay) in [(65_536u64, 0u64), (32, 0), (32, 300)] {
         let s = sim_new([NodeConfig { max_active_writers: 1, peer_tick_budget: budget, ..RELAY }, NodeConfig {}, NodeConfig {}])
         let up = sim_connect_as(mut s, 0, 9, .Lite07)
         let down = sim_connect_as(mut s, 1, 0, .Lite07)
@@ -938,17 +939,24 @@ test "lite-07 relay delivers buffered group completed in same pump as SUBSCRIBE_
         let g2_stream = sim_say(mut s, 9, up, .Uni, head, false)?
         sim_run(mut s)?
         assert node_receiving(s.nodes[0].sessions[0], 0)
-        // Make remaining group 2 payload + GROUP_END + FIN, SUBSCRIBE_END, and withdrawal readable in one pump.
-        sim_add(mut s, 9, up, g2_stream, tail, true)?
+        // Control streams can overtake group 2 by more than the short FIN grace.
+        if delay == 0 { sim_add(mut s, 9, up, g2_stream, tail, true)? }
         sim_add(mut s, 9, up, up_sub, wire07_replies([.End { group: 3 }])?, false)?
         sim_add(mut s, 9, up, ann_stream, wire07_announce(false, [.End { id: 0, lost: false }])?, false)?
         sim_run(mut s)?
         assert s.nodes[0].origin().find_broadcast(Path.parse("a")?).is_none()
         assert sim_count(s, 2, { e => e is .Announced { active: false, .. } }) == 1
         assert s.nodes[0].origin().retired_tracks == 1
+        if delay > 0 {
+            sim_wait(mut s, delay)?
+            assert node_receiving(s.nodes[0].sessions[0], 0)
+            sim_add(mut s, 9, up, g2_stream, tail, true)?
+            sim_run(mut s)?
+        }
         s.link.conns[down].paused = false
         sim_run(mut s)?
-        sim_wait(mut s, 250)?
+        // The relay and its subscriber each observe a receive grace period.
+        for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
         let got = sim_frames(s, 1, sub)
         got.sort()
         assert got == ["1:first", "2:$body"]
@@ -1027,7 +1035,8 @@ test "lite-07 relay chain drains ended track when upstream relay withdraws befor
     s.link.conns[ab].streams[hi].held = false
     s.link.conns[ab].window = 65_536
     sim_run(mut s)?
-    sim_wait(mut s, 250)?
+    // The relay and its subscriber each observe a receive grace period.
+    for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
     let got = sim_frames(s, 3, sub)
     got.sort()
     assert got == ["1:0123456789abcdef0123456789abcdef", "2:tail 2", "3:tail 3", "4:tail 4"]

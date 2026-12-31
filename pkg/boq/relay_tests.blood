@@ -658,7 +658,7 @@ test "relay drains ended lite-04 track when subscription FIN and withdrawal arri
         let _ = sim_say(mut s, 9, up, .Uni, wire_group(0, key, ["msg $key"])?, true)?
         sim_run(mut s)?
     }
-    // Start group 3 partially so its tail also completes in the same pump as FIN + withdrawal.
+    // Start group 3 before the control streams overtake its payload.
     let g3_full = wire_group(0, 3, ["msg 3"])?
     let g3_split = g3_full.len() / 2
     let g3_head = std.bytes.Bytes.new()
@@ -667,20 +667,24 @@ test "relay drains ended lite-04 track when subscription FIN and withdrawal arri
     g3_tail.push_bytes(g3_full.view_of()[g3_split..])
     let g3_stream = sim_say(mut s, 9, up, .Uni, g3_head, false)?
     sim_run(mut s)?
-    // Deliver remaining group 3 bytes + FIN, subscription FIN, and inactive announcement in one pump.
+    // Deliver subscription FIN and the inactive announcement in one pump.
     let end_ann = std.bytes.Bytes.new()
     encode_message(mut end_ann, Announce { active: false, suffix: Path.parse("live/a")?, hops: [] }, .Lite04)?
-    sim_add(mut s, 9, up, g3_stream, g3_tail, true)?
     sim_add(mut s, 9, up, ann_stream, end_ann, false)?
     sim_add(mut s, 9, up, sub_stream, [], true)?
     sim_run(mut s)?
     assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
     assert sim_count(s, 2, { e => e is .Announced { active: false, .. } }) == 1
     assert s.nodes[0].origin().retired_tracks == 1
+    sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000 - 1)?
+    assert node_receiving(s.nodes[0].sessions[0], 0)
+    sim_add(mut s, 9, up, g3_stream, g3_tail, true)?
+    sim_run(mut s)?
     // Unpause subscriber: receives all completed groups and TrackEnded instead of SubCancelled.
     s.link.conns[down].paused = false
     sim_run(mut s)?
-    sim_wait(mut s, 250)?
+    // The relay and its subscriber each observe a receive grace period.
+    for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
     let got = sim_frames(s, 1, sub)
     got.sort()
     assert got == ["1:msg 1", "2:msg 2", "3:msg 3"]
@@ -734,7 +738,8 @@ test "lite-04 relay chain drains ended track when upstream relay withdraws befor
     // Resume media between Relay A and Relay B: final subscriber receives all groups + TrackEnded.
     s.link.conns[ab].paused = false
     sim_run(mut s)?
-    sim_wait(mut s, 250)?
+    // The relay and its subscriber each observe a receive grace period.
+    for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
     let got = sim_frames(s, 3, sub)
     got.sort()
     assert got == ["1:chain 1", "2:chain 2", "3:chain 3", "4:chain 4"]

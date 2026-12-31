@@ -395,7 +395,9 @@ pub fn Node.next_deadline(n: Node, now: std.time.Instant) -> Option<std.time.Ins
         best = std.num.min(best, s.finished_deadline)
         if s.mid_full_since is .Some(at) { best = std.num.min(best, at.saturating_add(MEDIA_STALL_NS)) }
         for r in s.recvs {
-            if r.state is .Draining(until) && !node_receiving(s, r.id) { best = std.num.min(best, until) }
+            if r.state is .Draining(until) && (!node_receiving(s, r.id) || origin_track_retired(n.origin, r.track)) {
+                best = std.num.min(best, until)
+            }
         }
     }
     if origin_next_retired_deadline(n.origin) is .Some(until) { best = std.num.min(best, until) }
@@ -1359,6 +1361,10 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
     }
     l7_hasten(mut n.sessions[si].recvs[ri], now)
     let .Draining(until) = n.sessions[si].recvs[ri].state else { return }
+    // Withdrawal can overtake the tail on a separate QUIC stream. Keep the
+    // receive grace even when nothing is readable yet. The retirement deadline
+    // still bounds the entire drain.
+    if until > now.ns { return }
     if retired && !app {
         if node_receiving_ready(n, n.sessions[si], id, track) { return }
         node_stop_groups(mut n, si, id)
@@ -1371,7 +1377,7 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
         node_evictions(mut n)
         return
     }
-    if until > now.ns || node_receiving(n.sessions[si], id) { return }
+    if node_receiving(n.sessions[si], id) { return }
     // On lite-07 it is for the subscriber to close the stream.
     if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
     if app {
