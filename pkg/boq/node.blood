@@ -2234,43 +2234,33 @@ priv fn node_mid_victim(s: Session, o: Origin, config: NodeConfig) -> Option<(u6
     }
     if !has_stalled { return .None }
     let available = sess_writer_count(s) < config.max_active_writers
-    let top1: Option<(u64, i8)> = .None
-    let top2: Option<i8> = .None
+    // For ties across subscriptions, every stalled writer at that priority
+    // has a waiting peer. Otherwise the winning subscription must respect
+    // its own group order before displacing one of its writers.
+    let highest: Option<(u64, Rank)> = .None
+    let tied = false
     for bi in 0..s.serves.len() {
         let .Some(rank) = sess_blocked_rank(s, bi, o, available, mid_bytes, config.max_incomplete_frame_bytes) else { continue }
-        if top1 is .Some((_, p1)) {
-            if rank.priority > p1 {
-                top2 = .Some(p1)
-                top1 = .Some((bi, rank.priority))
-            } else if top2.is_none() || rank.priority > (top2 ?? -128) {
-                top2 = .Some(rank.priority)
+        if highest is .Some((_, best)) {
+            if rank.priority < best.priority { continue }
+            if rank.priority == best.priority {
+                tied = true
+                continue
             }
-        } else {
-            top1 = .Some((bi, rank.priority))
         }
+        highest = .Some((bi, rank))
+        tied = false
     }
-    if top1.is_none() { return .None }
+    let .Some((waiting, top)) = highest else { return .None }
     let victim: Option<(u64, u64)> = .None
     let victim_rank = Rank { priority: 0, key: 0 }
     for vi in 0..s.serves.len() {
-        let other_prio: Option<i8> = if top1 is .Some((s1, p1)) {
-            if s1 != vi { .Some(p1) } else { top2 }
-        } else { .None }
-        let same_checked = false
-        let same_rank: Option<Rank> = .None
         for wi in 0..s.serves[vi].writers.len() {
             let w = s.serves[vi].writers[wi]
             if sess_mid_frame_cost(w, o) == 0 || sess_writer_runnable(w, o, 0, std.u64.MAX) { continue }
             let wr = sess_rank(s.serves[vi], w.item.key)
-            let yields = other_prio is .Some(op) && op >= wr.priority
-            if !yields {
-                if !same_checked {
-                    same_checked = true
-                    same_rank = sess_blocked_rank(s, vi, o, available, mid_bytes, config.max_incomplete_frame_bytes)
-                }
-                yields = same_rank is .Some(sr) && sess_outranks(sr, wr)
-            }
-            if !yields { continue }
+            if wr.priority > top.priority { continue }
+            if vi == waiting && !tied && !sess_outranks(top, wr) { continue }
             if victim.is_none() || sess_outranks(victim_rank, wr) {
                 victim = .Some((vi, wi))
                 victim_rank = wr
