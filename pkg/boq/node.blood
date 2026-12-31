@@ -1438,7 +1438,8 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
     if lite07 {
         // A replay header alone does not guarantee that the stream reaches
         // the requested frame. Check after reads, before expiring queued work.
-        if !n.sessions[si].serves[vi].finishing && l7_partial_ready(n.origin, n.sessions[si].serves[vi]) {
+        if !n.sessions[si].going_away && !n.sessions[si].serves[vi].finishing
+            && l7_partial_ready(n.origin, n.sessions[si].serves[vi]) {
             l7_sync_partial(n.origin, mut n.sessions[si].serves[vi], now)
         }
         l7_tell_stale(mut n, si, vi, now.ns)
@@ -1690,7 +1691,11 @@ priv fn node_on_reply(mut n: Node, si: u64, id: u64, reply: SubscribeReply) {
 /// Gives up all that still needs a stream.
 priv fn node_go_away(mut n: Node, si: u64) {
     n.sessions[si].going_away = true
-    for v in mut n.sessions[si].serves { v.queue.clear() }
+    // Existing writers can drain, but every continuation needs a new stream.
+    for v in mut n.sessions[si].serves {
+        v.queue.clear()
+        v.partial.clear()
+    }
     let waiting: Vec<u64> = []
     for b in n.sessions[si].bidis {
         // Every lite-07 connection has our control streams, however short it is.
@@ -2817,7 +2822,7 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
     let conn = n.sessions[si].conn
     if n.sessions[si].serves[vi].lite07 {
         n.sessions[si].serves[vi].partial.retain { p => p.group != item.group }
-        if !ended && stop.is_some() {
+        if !n.sessions[si].going_away && !ended && stop.is_some() {
             // A disjoint range may already be waiting, with no more events to wake it.
             let requested = l7_next_frame(n.sessions[si].serves[vi].ranges, item.key, frame)
             continuation = requested.is_some()

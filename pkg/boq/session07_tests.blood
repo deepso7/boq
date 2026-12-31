@@ -2201,3 +2201,37 @@ priv fn check_reclaimed_ranges(delayed: bool) fails { PathError, OriginError, Co
     assert got[1].1.view_of() == want.view_of()
     assert s.nodes[0].sessions[0].reclaimed_for.is_none()
 }
+
+test "lite-07 goaway drains existing writers without starting a pending range" {
+    for partial in [true, false] {
+        let s = sim_solo07(NodeConfig {})?
+        let (track, _) = sim_serve07(mut s, [
+            SubRange07 { start: position07(5, 0), end: position07(5, 2) },
+            SubRange07 { start: position07(5, 3) },
+        ])?
+        let id = s.nodes[0].begin_group(track, 5, sim_time(s))?
+        let _ = s.nodes[0].publish_frame(id, "a")?
+        if partial {
+            let _ = s.nodes[0].publish_frame(id, "b")?
+            origin_close_group(mut s.nodes[0].origin, id)?
+        }
+        sim_run(mut s)?
+        let away = wire07_bidi(.Goaway, Goaway07 { uri: "https://b.example" })?
+        let _ = sim_say(mut s, 9, 0, .Bidi, away, true)?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].going_away
+        if partial {
+            origin_reopen_group(mut s.nodes[0].origin, id)
+        } else {
+            let _ = s.nodes[0].publish_frame(id, "b")?
+        }
+        let _ = s.nodes[0].publish_frame(id, "gap")?
+        let _ = s.nodes[0].publish_frame(id, "late")?
+        s.nodes[0].finish_group(id)?
+        sim_run(mut s)?
+        let got = hear07_groups(mut s, 0, 9, 0)?
+        assert got.len() == 1
+        assert got[0].1.view_of() == wire07_group(4, 5, ["a", "b"], false)?.view_of()
+        assert s.nodes[0].is_drained()
+    }
+}
