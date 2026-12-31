@@ -1985,22 +1985,23 @@ priv fn l7_set_floor(mut n: Node, track: TrackId, floor: u64, now: std.time.Inst
     }
 }
 
-/// Waits no longer than needed for the groups before the end of a track: not at all
-/// once each is accounted for that the publisher started with.
-priv fn l7_hasten(mut r: Recv, now: std.time.Instant) {
-    let .Some(last) = r.last else { return }
-    let .Draining(until) = r.state else { return }
+/// Shortens the tail grace and returns true once every requested group
+/// through the explicit track end has been accounted for.
+priv fn l7_hasten(mut r: Recv, now: std.time.Instant) -> bool {
+    let .Some(last) = r.last else { return false }
+    let .Draining(until) = r.state else { return false }
     if last > 0 {
-        if r.settled.overflowed { return }
+        if r.settled.overflowed { return false }
         for a in r.asks {
-            if !a.started { return }
+            if !a.started { return false }
             let .Some(first) = a.first else { continue }
             let end = last
             if a.range.end is .Some(.Position { group, .. }) { end = std.num.min(end, group) }
-            if !l7_all_settled(r.settled, first, end) { return }
+            if !l7_all_settled(r.settled, first, end) { return false }
         }
     }
     r.state = .Draining(std.num.min(until, now.ns.saturating_add(DRAIN_GRACE_NS)))
+    true
 }
 
 // Groups

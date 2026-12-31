@@ -1036,7 +1036,14 @@ test "lite-07 relay chain drains ended track when upstream relay withdraws befor
     s.link.conns[ab].streams[hi].held = false
     s.link.conns[ab].window = 65_536
     sim_run(mut s)?
-    sim_wait(mut s, 100)?
+    // The read budget runs out before a different stream's header is decoded.
+    let _ = sim_say(mut s, 0, ab, .Uni, wire07_group(99, 1, ["other"], true)?, true)?
+    let _ = sim_step(mut s)
+    s.nodes[1].config.peer_tick_budget = 1
+    s.now += 100_000_000
+    let _ = sim_step(mut s)
+    s.nodes[1].config.peer_tick_budget = 65_536
+    sim_run(mut s)?
     assert s.nodes[1].origin().retired_tracks == 0
     sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)?
     let got = sim_frames(s, 3, sub)
@@ -1051,13 +1058,13 @@ test "lite-07 relay chain drains ended track when upstream relay withdraws befor
 
 test "lite-07 relay bounds withdrawn active receive and cancels immediately on upstream disconnect" {
     // 1. Peer withdraws announcement and leaves subscription open forever: bounded by RETIRED_DRAIN_NS.
-    let s = sim_new([RELAY, NodeConfig {}])
+    let s = sim_new([NodeConfig { max_active_writers: 1, ..RELAY }, NodeConfig {}])
     let up = sim_connect_as(mut s, 0, 9, .Lite07)
     let down = sim_connect_as(mut s, 1, 0, .Lite07)
     let _ = sim_say(mut s, 9, up, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
     let ann_stream = sim_say(mut s, 9, up, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
     sim_run(mut s)?
-    let _ = sim_subscribe(mut s, 1, down, "a", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, down, "a", SubscribeUpdate { priority: 8, ..VIDEO })?
     let (up_sub, _) = upstream07_ask(mut s)?
     sim_add(mut s, 9, up, up_sub, wire07_replies([.Start { range_id: 0, start: .Some(1), largest: largest07(1) }])?, false)?
     let _ = sim_say(mut s, 9, up, .Uni, wire07_group(0, 1, ["x"], true)?, true)?
@@ -1066,11 +1073,25 @@ test "lite-07 relay bounds withdrawn active receive and cancels immediately on u
     sim_run(mut s)?
     assert s.nodes[0].origin().find_broadcast(Path.parse("a")?).is_none()
     assert s.nodes[0].origin().retired_tracks == 1
+    // A live track holds the only writer. A late group for the withdrawn
+    // high-priority track must not displace it in the expiry pump.
+    let live = sim_publish(mut s, 0, "live")?
+    let sub = sim_subscribe(mut s, 1, down, "live", VIDEO)?
+    sim_run(mut s)?
+    let group = s.nodes[0].begin_group(live, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(group, "first")?
+    sim_run(mut s)?
     sim_wait(mut s, RETIRED_DRAIN_NS / 1_000_000 - 1)?
     assert s.nodes[0].origin().retired_tracks == 1
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_group(0, 2, ["late"], true)?, true)?
+    let _ = sim_step(mut s)
     sim_wait(mut s, 1)?
     assert s.nodes[0].origin().retired_tracks == 0
-    assert s.nodes[0].origin().total_bytes() == 0
+    assert s.nodes[0].origin().total_bytes() == "first".len()
+    let _ = s.nodes[0].publish_frame(group, "last")?
+    s.nodes[0].finish_group(group)?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["1:first", "1:last"]
     assert s.nodes[0].sessions[0].recvs.is_empty()
     assert sim_count(s, 1, { e => e is .SubCancelled { .. } }) == 1
 

@@ -335,6 +335,8 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
     node_sweep(mut n, now)
     if node_sweep_retired(mut n, now) { node_sweep(mut n, now) }
     for si in 0..n.sessions.len() {
+        // Expired work must not displace a live writer.
+        if !n.sessions[si].lost { sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false) }
         node_act(mut n, mut l, si)
         node_check(mut n, mut l, si)
         node_open(mut n, mut l, si)
@@ -1052,13 +1054,13 @@ priv fn node_demand(mut n: Node, track: TrackId) {
     node_prune_track(mut n, track)
 }
 
-priv fn node_receiving_ready(n: Node, s: Session, id: u64, track: TrackId) -> bool {
+priv fn node_receiving_ready(n: Node, s: Session, id: u64, track: TrackId, include_unidentified: bool) -> bool {
     if sess_bidi_of_recv(s, id) is .Some(bi) && s.bidis[bi].readable { return true }
     for b in s.bidis {
         if b.kind == .AskTrack && b.track == .Some(track) && b.readable { return true }
     }
     for r in s.rxs {
-        if (r.sub == .Some(id) || (r.sub.is_none() && !l7_is_control(r))) && node_rx_ready(n, r) { return true }
+        if (r.sub == .Some(id) || (include_unidentified && r.sub.is_none() && !l7_is_control(r))) && node_rx_ready(n, r) { return true }
     }
     false
 }
@@ -1341,7 +1343,6 @@ priv fn node_sweep(mut n: Node, now: std.time.Instant) {
         for v in n.sessions[si].serves { keys.push(v.bidi) }
         for key in keys { node_sweep_serve(mut n, si, key, now) }
         sess_expire_finished(mut n.sessions[si], now.ns)
-        sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false)
     }
 }
 
@@ -1362,7 +1363,7 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
             return
         },
     }
-    l7_hasten(mut n.sessions[si].recvs[ri], now)
+    let settled = l7_hasten(mut n.sessions[si].recvs[ri], now)
     let .Draining(until) = n.sessions[si].recvs[ri].state else { return }
     // Withdrawal can overtake the tail on a separate QUIC stream. Keep the
     // receive grace even when nothing is readable yet. At retirement only
@@ -1370,7 +1371,9 @@ priv fn node_sweep_recv(mut n: Node, si: u64, id: u64, now: std.time.Instant) {
     if now.ns < std.num.min(until, deadline) { return }
     if now.ns >= deadline && node_receiving(n.sessions[si], id) { return }
     if retired && !app {
-        if node_receiving_ready(n, n.sessions[si], id, track) { return }
+        // At expiry an unidentified stream cannot add a missing group if
+        // every requested span through SUBSCRIBE_END is already accounted for.
+        if node_receiving_ready(n, n.sessions[si], id, track, now.ns < deadline || !settled) { return }
         node_stop_groups(mut n, si, id)
         if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { n.sessions[si].bidis[bi].fin = true }
         let last = n.sessions[si].recvs[ri].last
