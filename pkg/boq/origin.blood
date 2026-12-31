@@ -1030,6 +1030,12 @@ priv fn origin_release_frame(mut o: Origin, id: GroupId) {
     }
 }
 
+/// What resuming a group's last frame would have to reserve again.
+priv fn origin_missing_charge(o: Origin, id: GroupId) -> u64 {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return 0 }
+    o.groups.data[i].missing_charge().0
+}
+
 // Reacquire the missing tail once, even when several streams replay it.
 priv fn origin_resume_frame(mut o: Origin, id: GroupId) fails { OriginError } {
     let i = o.groups.resolve(id.slot, id.gen)?

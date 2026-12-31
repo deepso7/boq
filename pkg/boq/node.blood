@@ -105,6 +105,8 @@ pub struct Node {
     priv mint: u64
     /// Read buffer, kept for its capacity.
     priv scratch: std.bytes.Bytes
+    /// Whether node_read_turn reads beyond the budget, where a frame waits rather than evict anything.
+    priv ahead: bool = false
 }
 
 /// The seed keys the hash tables that peers fill, so it should be random.
@@ -270,7 +272,8 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
     if !refused {
         for b in mut n.sessions[si].bidis { b.readable = b.stream.is_some() && !b.rx_done }
         for r in mut n.sessions[si].rxs { r.readable = true }
-        let _ = node_read(mut n, mut l, si, now, std.u64.MAX, std.u64.MAX)
+        let _ = node_read_control(mut n, mut l, si, now, std.u64.MAX)
+        let _ = node_read_groups(mut n, mut l, si, now, std.u64.MAX)
         refused = n.sessions[si].refused
     }
     let ended_recvs: Vec<(TrackId, Option<u64>)> = []
@@ -1530,12 +1533,12 @@ priv fn sess_read_newest_first(s: Session) -> bool {
     false
 }
 
-/// How many turns' worth of groups a relay may read at once from a peer that sends oldest first, for one subscriber.
+/// How many turns' worth of one group a relay may read at once from a peer that sends oldest first, for one subscriber.
 priv const READ_AHEAD_TURNS: u64 = 8
 
 /// What all connections together may read in one pump beyond their budgets. Every subscriber takes a turn to
 /// write what one turn reads, and a long run would go cold before the last did, so more of them shorten it. It
-/// also stays small next to a track's limit, or reading ahead could evict what they still need.
+/// also stays small next to a track's limit.
 priv fn node_read_ahead(n: Node) -> u64 {
     if n.config.role != .Relay { return 0 }
     let peers = 0u64
@@ -1550,24 +1553,41 @@ priv fn node_read_ahead(n: Node) -> u64 {
 ///
 /// Oldest first, whole groups wait in the transport, which copies what is left of a large stream when another
 /// is read. Reading a longer run of one stream and then pausing saves most of those copies at the same rate.
+/// The run never starts another group, which could evict or supersede one that subscribers had no turn to send.
 /// Newest first, little waits and the next group may be urgent, so there each turn reads its own share.
 priv fn node_read_turn<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, ahead: u64) -> u64 {
-    let budget = n.config.peer_tick_budget
-    let debt = n.sessions[si].read_debt
-    n.sessions[si].read_debt = debt.saturating_sub(budget)
-    if debt >= budget {
-        let _ = node_read(mut n, mut l, si, now, budget, 0)
+    let left = node_read_control(mut n, mut l, si, now, n.config.peer_tick_budget)
+    // Control may have changed the order. Only what it left of the budget pays for groups read before.
+    let oldest_first = !sess_read_newest_first(n.sessions[si])
+    if oldest_first { left = sess_repay_read(mut n.sessions[si], left) }
+    if left == 0 { return 0 }
+    let (rest, last) = node_read_groups(mut n, mut l, si, now, left)
+    if !oldest_first {
+        let _ = sess_repay_read(mut n.sessions[si], rest)
         return 0
     }
-    let extra = if sess_read_newest_first(n.sessions[si]) { 0 } else { ahead }
-    let took = node_read(mut n, mut l, si, now, budget, budget - debt + extra).saturating_sub(budget - debt)
+    if rest > 0 || ahead == 0 { return 0 }
+    let .Some(stream) = last else { return 0 }
+    let .Some(ri) = sess_rx(n.sessions[si], stream) else { return 0 }
+    let .Some(id) = n.sessions[si].rxs[ri].group else { return 0 }
+    // Taking up a frame that lost its reservation could evict others.
+    if origin_missing_charge(n.origin, id) > 0 { return 0 }
+    n.ahead = true
+    let took = node_read_group(mut n, mut l, si, stream, now, ahead)
+    n.ahead = false
     n.sessions[si].read_debt = took
     took
 }
 
-/// Reads control streams within `budget`, and then groups with what they left of `groups`. Returns how much of
-/// `groups` is used.
-priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64, groups: u64) -> u64 {
+/// Pays back what was read ahead, and returns what is left of `budget`.
+priv fn sess_repay_read(mut s: Session, budget: u64) -> u64 {
+    let paid = std.num.min(s.read_debt, budget)
+    s.read_debt -= paid
+    budget - paid
+}
+
+/// Reads what isn't a group, and returns what is left of the budget.
+priv fn node_read_control<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64) -> u64 {
     let left = budget
     let keys: Vec<u64> = []
     for b in n.sessions[si].bidis {
@@ -1577,10 +1597,21 @@ priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         if b.readable && b.stream.is_some() && b.kind != .RecvSub { keys.push(b.key) }
     }
     for key in keys { left = left.saturating_sub(node_read_bidi(mut n, mut l, si, key, now, left)) }
+    // Groups may be of what the peer announces just now.
+    let control: Vec<u64> = []
+    for r in n.sessions[si].rxs { if l7_is_control(r) && r.readable { control.push(r.stream) } }
+    for stream in control { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
+    left
+}
+
+/// Reads groups, and returns what is left of the budget and the last stream that it read.
+priv fn node_read_groups<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, budget: u64) -> (u64, Option<u64>) {
+    let left = budget
+    let last: Option<u64> = .None
     let pinned: Vec<u64> = []
     let streams: Vec<u64> = []
     for r in n.sessions[si].rxs {
-        if !node_rx_ready(n, r) { continue }
+        if l7_is_control(r) || !node_rx_ready(n, r) { continue }
         if n.config.role == .Relay && r.group is .Some(id) && n.origin.group(id) is .Some(g) && g.readers > 0 && !g.frames.is_empty() && g.frames[g.frames.len() - 1].received < g.frames[g.frames.len() - 1].declared_size {
             pinned.push(r.stream)
         } else {
@@ -1592,14 +1623,13 @@ priv fn node_read<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         pinned.reverse()
         streams.reverse()
     }
-    // Groups may be of what the peer announces just now.
-    let control: Vec<u64> = []
-    for r in n.sessions[si].rxs { if l7_is_control(r) && r.readable { control.push(r.stream) } }
-    for stream in control { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
-    left = groups.saturating_sub(budget - left)
-    for stream in pinned { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
-    for stream in streams { left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left)) }
-    groups - left
+    pinned.append_move(streams)
+    for stream in pinned {
+        if left == 0 { break }
+        left = left.saturating_sub(node_read_group(mut n, mut l, si, stream, now, left))
+        last = .Some(stream)
+    }
+    (left, last)
 }
 
 /// Reads until nothing is left, or the budget is, and returns how much it was.
@@ -1849,7 +1879,7 @@ priv fn node_hold_group(mut n: Node, si: u64, ri: u64, header: GroupHeader, rest
 
 priv fn node_rx_ready(n: Node, r: Rx) -> bool {
     if r.held is .Some(h) { return !h.needs_info && !node_evicts_unread(n, h.track, h.header.group_key) }
-    if r.pending is .Some(p) && r.group is .Some(id) { return !origin_wait_frame(n.origin, id, p.size) }
+    if r.pending is .Some(p) && r.group is .Some(id) { return (n.config.role == .Relay && !n.ahead) || !origin_wait_frame(n.origin, id, p.size) }
     r.readable
 }
 
@@ -2001,7 +2031,7 @@ priv fn node_rx_frame(mut n: Node, si: u64, ri: u64, size: u64, timestamp: Optio
         }
         return false
     }
-    if n.config.role == .Client && origin_wait_frame(n.origin, id, size) {
+    if (n.config.role == .Client || n.ahead) && origin_wait_frame(n.origin, id, size) {
         // The decoder consumed the length. Keep only the unread suffix
         // of this chunk and leave subsequent bytes under QUIC flow control.
         let tail = std.bytes.Bytes.new()
