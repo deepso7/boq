@@ -1526,3 +1526,25 @@ test "lite-07 relay keeps gaps and frame offsets after settlement overflow" {
     sim_run(mut s)?
     assert [g.0 for g in hear07_groups(mut s, 1, 8, seen + got.len())?] == [1, 1]
 }
+
+test "lite-07 relay resumes a waiting frame already supplied by another stream" {
+    let limits = OriginLimits { max_track_bytes: 65_536 }
+    let s = sim_pace07(NodeConfig { origin_limits: limits, ..RELAY }, SubRange07 { order: .Ascending, start: position07(0, 0) }, 1)?
+    s.nodes[0].config.peer_tick_budget = 256
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 0, ["x".repeat(40_000)], true)?, true)?
+    sim_run(mut s)?
+    let part = wire07_group(0, 1, ["y".repeat(400), "z".repeat(30_000)], false)?
+    let whole = wire07_group(0, 1, ["y".repeat(400), "z".repeat(30_000), "tail"], true)?
+    let head = wire07_group(0, 1, [], false)?.len()
+    let b = sim_say(mut s, 9, 0, .Uni, whole.view_of()[..head], false)?
+    sim_run(mut s)?
+    // The second stream pauses at the large frame until the first supplies it.
+    let _ = sim_say(mut s, 9, 0, .Uni, part, false)?
+    for _ in 0..2 { let _ = sim_step(mut s) }
+    sim_add(mut s, 9, 0, b, whole.view_of()[head..part.len()], false)?
+    sim_run(mut s)?
+    sim_add(mut s, 9, 0, b, whole.view_of()[part.len()..], true)?
+    sim_run(mut s)?
+    let got = hear07_groups(mut s, 1, 8, 0)?
+    assert got[got.len() - 1].1.view_of() == whole.view_of()
+}

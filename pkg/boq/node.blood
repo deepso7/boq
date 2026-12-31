@@ -1898,10 +1898,13 @@ priv fn node_read_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, stre
             continue
         }
         if std.mem.take(mut n.sessions[si].rxs[ri].pending) is .Some(p) {
-            let .Some(id) = n.sessions[si].rxs[ri].group else { break }
-            if (try n.origin.begin_frame_timed(id, p.size, p.timestamp)) is .Err(error) {
-                node_refuse_group(mut n, si, stream, node_group_code(error))
-                break
+            // Another stream of the group may have brought the frame meanwhile.
+            match try node_rx_frame(mut n, si, ri, p.size, p.timestamp, p.tail.view_of(), p.fin) {
+                .Err(code) => {
+                    node_refuse_group(mut n, si, stream, code)
+                    break
+                },
+                .Ok(waits) => if waits { break },
             }
             node_feed_group(mut n, si, ri, p.tail.view_of(), p.fin, now) catch { code => node_refuse_group(mut n, si, stream, code) }
             continue
