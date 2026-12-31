@@ -132,11 +132,9 @@ priv struct Writer {
     /// Whether GROUP_END is written, or in head.
     ended: bool = false
     retired: Option<u64> = .None
-    /// Total bytes written to the transport on this stream.
+    /// Bytes written since the transport last drained this stream.
     written: u64 = 0
-    /// Bytes written before the current frame began.
-    frame_start_written: u64 = 0
-    /// Whether bytes of the current frame have already been acknowledged by the peer.
+    /// Some of those bytes have been acknowledged, and some remain buffered.
     started: bool = false
 }
 
@@ -515,19 +513,16 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
 
 /// ACKs arrive only between pumps. Refresh once before expiry or cancellation,
 /// then account for new streams as they finish during this turn.
-priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, o: Origin, mut l: L) {
+priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, mut l: L) {
     let total = 0u64
     let delivered = false
     for v in mut s.serves {
         for w in mut v.writers {
-            if sess_mid_frame_cost(w, o) > 0 || w.ended {
-                let base_written = if w.ended { 0u64 } else { w.frame_start_written }
-                if !w.started && l.send_buffered(s.conn, w.stream) is .Some(bytes) && w.written.saturating_sub(bytes) > base_written {
-                    w.started = true
-                    v.priority_changed = true
-                }
-            } else if w.started {
-                w.started = false
+            let bytes = l.send_buffered(s.conn, w.stream) ?? 0
+            if bytes == 0 { w.written = 0 }
+            let started = bytes < w.written
+            if started != w.started {
+                w.started = started
                 v.priority_changed = true
             }
         }

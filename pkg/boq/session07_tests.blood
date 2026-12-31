@@ -1564,12 +1564,14 @@ test "lite-07 boosts a partially acknowledged stream above newer unstarted ones 
 }
 
 test "lite-07 reclaims a stalled lower-priority mid-frame writer after stall grace" {
-    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 108 }, NodeConfig {}])
     let _ = sim_connect_as(mut s, 0, 1, .Lite07)
     let low = sim_publish(mut s, 0, "low")?
+    let small = sim_publish(mut s, 0, "small")?
     let high = sim_publish(mut s, 0, "high")?
     sim_run(mut s)?
     let _ = sim_subscribe(mut s, 1, 0, "low", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, 0, "small", VIDEO)?
     let h = sim_subscribe(mut s, 1, 0, "high", SubscribeUpdate { priority: 8, ..VIDEO })?
     sim_run(mut s)?
     // Start a 100-byte frame on low, deliver only 10 bytes, and stall the publisher.
@@ -1586,6 +1588,8 @@ test "lite-07 reclaims a stalled lower-priority mid-frame writer after stall gra
     assert s.nodes[0].next_deadline(sim_time(s)).is_some()
     sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
     assert sim_resets(s, 0, 0).is_empty()
+    // A smaller low-priority frame fits, but must not restart the grace period.
+    let _ = sim_group(mut s, 0, small, 1, ["tiny"])?
     sim_wait(mut s, 1)?
     assert sim_resets(s, 0, 0) == [0x34]
     assert sim_frames(s, 1, h) == ["1:urgent payload"]
@@ -1604,4 +1608,49 @@ test "lite-07 streams a single frame larger than max_incomplete_frame_bytes" {
     sim_run(mut s)?
     assert sim_resets(s, 0, 0).is_empty()
     assert sim_frames(s, 1, sub) == ["1:$payload"]
+}
+
+test "lite-07 retries urgent media when both transport and incomplete frame budgets fill" {
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let low = sim_publish(mut s, 0, "low")?
+    let high = sim_publish(mut s, 0, "high")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "low", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, 0, "high", SubscribeUpdate { priority: 8, ..VIDEO })?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let g = s.nodes[0].begin_group(low, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g, 100)?
+    s.nodes[0].origin.append_frame_bytes(g, "0123456789")?
+    sim_run(mut s)?
+    s.link.at = 0
+    assert s.link.conn_send_buffered(0) > 0
+    s.nodes[0].config.media_send_cap = .Some(s.link.conn_send_buffered(0))
+    let _ = sim_group(mut s, 0, high, 1, ["urgent"])?
+    sim_run(mut s)?
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000)?
+    assert sim_resets(s, 0, 0) == [0x34]
+}
+
+test "lite-07 an open group retains priority across buffered frame boundaries" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { order: .Descending, start: position07(1, 0) }])?, false)?
+    sim_run(mut s)?
+    let g = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "x".repeat(128))?
+    sim_run(mut s)?
+    let stream = s.nodes[0].sessions[0].serves[0].writers[0].stream
+    let buf = std.bytes.Bytes.new()
+    s.link.at = 9
+    let _ = s.link.read(0, stream, mut buf, 64)?
+    let _ = s.nodes[0].publish_frame(g, "delta")?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].started
+    s.link.at = 9
+    let _ = s.link.read(0, stream, mut buf, 256)?
+    sim_run(mut s)?
+    assert !s.nodes[0].sessions[0].serves[0].writers[0].started
 }

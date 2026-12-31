@@ -289,7 +289,7 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
 pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instant) -> bool {
     for si in 0..n.sessions.len() {
         n.sessions[si].ack_retry = std.u64.MAX
-        sess_refresh_finished(mut n.sessions[si], n.origin, mut l)
+        sess_refresh_finished(mut n.sessions[si], mut l)
         node_act(mut n, mut l, si)
         if !n.sessions[si].lost { node_read(mut n, mut l, si, now, n.config.peer_tick_budget) }
     }
@@ -2066,8 +2066,12 @@ priv fn node_reset_media(mut n: Node, si: u64, stream: u64) {
 
 /// Finds one stalled mid-frame writer of a subscription less urgent than
 /// ready work blocked by max_incomplete_frame_bytes.
-priv fn node_mid_victim(s: Session, o: Origin, max_writers: u64) -> Option<(u64, u64)> {
-    let pick = sess_pick(s, o, max_writers, std.u64.MAX)?
+priv fn node_mid_victim(s: Session, o: Origin, config: NodeConfig) -> Option<(u64, u64)> {
+    if s.serves.len() < 2 { return .None }
+    let pick = sess_pick(s, o, config.max_active_writers, std.u64.MAX)?
+    // Smaller frames may fit without letting the most urgent subscription progress.
+    if sess_pick(s, o, config.max_active_writers, config.max_incomplete_frame_bytes) is .Some(ready)
+        && s.serves[ready.serve].opts.priority >= s.serves[pick.serve].opts.priority { return .None }
     let lowest = s.serves[pick.serve].opts.priority
     let oldest = std.u64.MAX
     let victim: Option<(u64, u64)> = .None
@@ -2090,7 +2094,7 @@ priv fn node_mid_victim(s: Session, o: Origin, max_writers: u64) -> Option<(u64,
 /// Resets one stalled mid-frame writer of a subscription less urgent than
 /// ready work blocked by max_incomplete_frame_bytes.
 priv fn node_reclaim_mid<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -> bool {
-    let .Some((vi, wi)) = node_mid_victim(n.sessions[si], n.origin, n.config.max_active_writers) else { return false }
+    let .Some((vi, wi)) = node_mid_victim(n.sessions[si], n.origin, n.config) else { return false }
     sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
     node_act(mut n, mut l, si)
     true
@@ -2119,14 +2123,13 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         }
     }
     if room > 0 {
-        let reclaimable = sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_none()
-            && node_mid_victim(n.sessions[si], n.origin, n.config.max_active_writers).is_some()
+        let reclaimable = node_mid_victim(n.sessions[si], n.origin, n.config).is_some()
         if reclaimable {
             let at = n.sessions[si].mid_full_since ?? now.ns
             n.sessions[si].mid_full_since = .Some(at)
             if now.ns >= at.saturating_add(MEDIA_STALL_NS) {
-                while sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_none()
-                    && node_reclaim_mid(mut n, mut l, si) {}
+                while node_reclaim_mid(mut n, mut l, si) {}
+                n.sessions[si].mid_full_since = .None
             }
         } else {
             n.sessions[si].mid_full_since = .None
@@ -2152,14 +2155,15 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     }
     if n.sessions[si].lost { return }
     if node_media_room(mut n, mut l, si, now) > 0 {
-        let reclaimable = sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_none()
-            && node_mid_victim(n.sessions[si], n.origin, n.config.max_active_writers).is_some()
+        let reclaimable = node_mid_victim(n.sessions[si], n.origin, n.config).is_some()
         n.sessions[si].mid_full_since = if reclaimable { .Some(n.sessions[si].mid_full_since ?? now.ns) } else { .None }
         return
     }
     n.sessions[si].mid_full_since = .None
     node_settle_writers(mut n, mut l, si)
-    n.sessions[si].media_blocked = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_some()
+    // Retry for any pending work, including a frame also blocked by the
+    // incomplete-frame limit. Transport reclamation can release both limits.
+    n.sessions[si].media_blocked = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers, std.u64.MAX).is_some()
 }
 
 /// Priority offset within a subscription's band so streams already partially
@@ -2325,7 +2329,6 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             if !sess_can_start_frame(mid, span.declared_size, n.config.max_incomplete_frame_bytes) { return total }
             let timestamp = l7_frame_time(g, n.sessions[si].serves[vi].writers[wi])
             n.sessions[si].serves[vi].writers[wi].sized = true
-            n.sessions[si].serves[vi].writers[wi].frame_start_written = n.sessions[si].serves[vi].writers[wi].written
             n.sessions[si].serves[vi].writers[wi].head.clear()
             n.sessions[si].serves[vi].writers[wi].head_at = 0
             if (try node_frame_head(mut n.sessions[si].serves[vi].writers[wi], span, timestamp)).is_err() {
@@ -2338,10 +2341,6 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             n.sessions[si].serves[vi].writers[wi].frame += 1
             n.sessions[si].serves[vi].writers[wi].offset = 0
             n.sessions[si].serves[vi].writers[wi].sized = false
-            if n.sessions[si].serves[vi].writers[wi].started {
-                n.sessions[si].serves[vi].writers[wi].started = false
-                n.sessions[si].serves[vi].priority_changed = true
-            }
             continue
         }
         let .Some(data) = n.origin.frame_slice(group, frame, offset, max - total) else { return total }
@@ -2360,10 +2359,6 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             n.sessions[si].serves[vi].writers[wi].frame += 1
             n.sessions[si].serves[vi].writers[wi].offset = 0
             n.sessions[si].serves[vi].writers[wi].sized = false
-            if n.sessions[si].serves[vi].writers[wi].started {
-                n.sessions[si].serves[vi].writers[wi].started = false
-                n.sessions[si].serves[vi].priority_changed = true
-            }
         }
         if took < size {
             n.sessions[si].serves[vi].writers[wi].blocked = true
