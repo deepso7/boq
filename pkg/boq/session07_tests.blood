@@ -1511,3 +1511,627 @@ test "lite-07 stalled media reclamation follows priority even with a runnable tr
     sim_run(mut s)?
     assert sim_frames(s, 1, h) == ["1:first", "1:urgent"]
 }
+
+test "lite-07 finishes a runnable mid-frame write before starting a newer descending group" {
+    let s = sim_solo07(NodeConfig { peer_tick_budget: 64, write_chunk_bytes: 32, max_incomplete_frame_bytes: 200 })?
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { order: .Descending, start: position07(1, 0) }])?, false)?
+    sim_run(mut s)?
+    let big = "a".repeat(128)
+    let _ = sim_group(mut s, 0, track, 1, [big.clone()])?
+    // First pump writes only part of group 1's 128-byte frame.
+    let _ = sim_step(mut s)
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 128
+    // Group 2 outranks group 1 in descending order, yet group 1 finishes its frame first.
+    let _ = sim_group(mut s, 0, track, 2, [big.clone()])?
+    let _ = sim_step(mut s)
+    assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+    sim_run(mut s)?
+    let got = [g.0 for g in hear07_groups(mut s, 0, 9, 0)?]
+    assert got == [1, 2]
+}
+
+test "lite-07 boosts a partially acknowledged stream above newer unstarted ones of equal priority" {
+    let s = sim_solo07(NodeConfig {})?
+    let low = sim_publish(mut s, 0, "low")?
+    let high = sim_publish(mut s, 0, "high")?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "low", [SubRange07 { order: .Descending, priority: 0, start: position07(1, 0) }])?, false)?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(1, "high", [SubRange07 { order: .Descending, priority: 1, start: position07(1, 0) }])?, false)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 0, low, 1, ["0123456789abcdef"])?
+    sim_run(mut s)?
+    let s1 = sim_streams(s, 0, 0, .Uni)[2]
+    // Peer reads 4 bytes (ACKing part of stream 1 without finishing it).
+    s.link.at = 9
+    let buf = std.bytes.Bytes.new()
+    let got = s.link.read(0, s1, mut buf, 4)?
+    assert got.len == 4 && !got.fin
+    // Group 2 on the same subscription and group 1 on the higher-priority subscription arrive.
+    let _ = sim_group(mut s, 0, low, 2, ["0123456789abcdef"])?
+    let _ = sim_group(mut s, 0, high, 1, ["urgent"])?
+    sim_run(mut s)?
+    let uni = sim_streams(s, 0, 0, .Uni)
+    // High-priority subscription opens before the lower-priority group 2.
+    let (sh, s2) = (uni[3], uni[4])
+    let (p1, p2, ph) = (0i64, 0i64, 0i64)
+    for x in s.link.conns[0].streams {
+        if x.id == s1 { p1 = x.halves[0].priority }
+        if x.id == s2 { p2 = x.halves[0].priority }
+        if x.id == sh { ph = x.halves[0].priority }
+    }
+    assert p1 > p2 && ph > p1
+}
+
+test "lite-07 reclaims a stalled lower-priority mid-frame writer after stall grace" {
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 108 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let low = sim_publish(mut s, 0, "low")?
+    let small = sim_publish(mut s, 0, "small")?
+    let high = sim_publish(mut s, 0, "high")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "low", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, 0, "small", VIDEO)?
+    let h = sim_subscribe(mut s, 1, 0, "high", SubscribeUpdate { priority: 8, ..VIDEO })?
+    sim_run(mut s)?
+    // Start a 100-byte frame on low, deliver only 10 bytes, and stall the publisher.
+    let g = s.nodes[0].begin_group(low, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g, 100)?
+    s.nodes[0].origin.append_frame_bytes(g, "0123456789")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 100
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+    // Higher-priority work arrives; wait for MEDIA_STALL_NS before reclaiming low.
+    let _ = sim_group(mut s, 0, high, 1, ["urgent payload"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, h).is_empty()
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+    assert sim_resets(s, 0, 0).is_empty()
+    // A smaller low-priority frame fits, but must not restart the grace period.
+    let _ = sim_group(mut s, 0, small, 1, ["tiny"])?
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, h) == ["1:urgent payload"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+}
+
+test "lite-07 streams a single frame larger than max_incomplete_frame_bytes" {
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 64 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let track = sim_publish(mut s, 0, "big")?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 1, 0, "big", VIDEO)?
+    sim_run(mut s)?
+    let payload = "x".repeat(200)
+    let _ = sim_group(mut s, 0, track, 1, [payload.clone()])?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0).is_empty()
+    assert sim_frames(s, 1, sub) == ["1:$payload"]
+}
+
+test "lite-07 retries urgent media when both transport and incomplete frame budgets fill" {
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let low = sim_publish(mut s, 0, "low")?
+    let high = sim_publish(mut s, 0, "high")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "low", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, 0, "high", SubscribeUpdate { priority: 8, ..VIDEO })?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let g = s.nodes[0].begin_group(low, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g, 100)?
+    s.nodes[0].origin.append_frame_bytes(g, "0123456789")?
+    sim_run(mut s)?
+    s.link.at = 0
+    assert s.link.conn_send_buffered(0) > 0
+    s.nodes[0].config.media_send_cap = .Some(s.link.conn_send_buffered(0))
+    let _ = sim_group(mut s, 0, high, 1, ["urgent"])?
+    sim_run(mut s)?
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000)?
+    assert sim_resets(s, 0, 0) == [0x34]
+}
+
+test "lite-07 an open group retains priority across buffered frame boundaries" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", [SubRange07 { order: .Descending, start: position07(1, 0) }])?, false)?
+    sim_run(mut s)?
+    let g = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(g, "x".repeat(128))?
+    sim_run(mut s)?
+    let stream = s.nodes[0].sessions[0].serves[0].writers[0].stream
+    let buf = std.bytes.Bytes.new()
+    s.link.at = 9
+    let _ = s.link.read(0, stream, mut buf, 64)?
+    let _ = s.nodes[0].publish_frame(g, "delta")?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[0].writers[0].started
+    s.link.at = 9
+    let _ = s.link.read(0, stream, mut buf, 256)?
+    sim_run(mut s)?
+    assert !s.nodes[0].sessions[0].serves[0].writers[0].started
+}
+
+test "lite-07 transport priority keeps higher-priority range ahead of started lower-priority range" {
+    let s = sim_solo07(NodeConfig {})?
+    let track = sim_publish(mut s, 0, "a")?
+    let ranges: Vec<SubRange07> = [
+        SubRange07 { priority: 0, order: .Descending, start: position07(1, 0), end: position07(5, 0) },
+        SubRange07 { priority: 8, order: .Descending, start: position07(10, 0) },
+    ]
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
+    sim_run(mut s)?
+    // Start and partially ACK a low-priority history group.
+    let _ = sim_group(mut s, 0, track, 1, ["0123456789abcdef"])?
+    sim_run(mut s)?
+    let s_hist_started = sim_streams(s, 0, 0, .Uni)[2]
+    s.link.at = 9
+    let buf = std.bytes.Bytes.new()
+    let got = s.link.read(0, s_hist_started, mut buf, 4)?
+    assert got.len == 4 && !got.fin
+    // Add another unstarted history group and an unstarted high-priority live group.
+    let _ = sim_group(mut s, 0, track, 2, ["0123456789abcdef"])?
+    let _ = sim_group(mut s, 0, track, 10, ["live"])?
+    sim_run(mut s)?
+    let uni = sim_streams(s, 0, 0, .Uni)
+    // Live group (priority 8) opens before history group 2 (priority 0).
+    let (s_live, s_hist_fresh) = (uni[3], uni[4])
+    let (p_hist_started, p_hist_fresh, p_live) = (0i64, 0i64, 0i64)
+    for x in s.link.conns[0].streams {
+        if x.id == s_hist_started { p_hist_started = x.halves[0].priority }
+        if x.id == s_hist_fresh { p_hist_fresh = x.halves[0].priority }
+        if x.id == s_live { p_live = x.halves[0].priority }
+    }
+    assert p_live > p_hist_started && p_hist_started > p_hist_fresh
+}
+
+test "lite-07 schedules across subscriptions by effective range priority" {
+    let s = sim_solo07(NodeConfig { peer_tick_budget: 24, write_chunk_bytes: 24 })?
+    let mixed = sim_publish(mut s, 0, "mixed")?
+    let mid = sim_publish(mut s, 0, "mid")?
+    // Mixed subscription has low-priority history (0) and high-priority live (8).
+    let ranges: Vec<SubRange07> = [
+        SubRange07 { priority: 0, order: .Descending, start: position07(1, 0), end: position07(5, 0) },
+        SubRange07 { priority: 8, order: .Descending, start: position07(10, 0) },
+    ]
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "mixed", ranges)?, false)?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(1, "mid", [SubRange07 { priority: 4, start: position07(1, 0) }])?, false)?
+    sim_run(mut s)?
+    // Only a history group (effective priority 0) is queued on mixed, while mid has priority 4.
+    let _ = sim_group(mut s, 0, mixed, 1, ["history-payload-0123456789"])?
+    let _ = sim_group(mut s, 0, mid, 1, ["mid-payload-0123456789"])?
+    let _ = sim_step(mut s)
+    // Mid (priority 4) must open before mixed's history group (effective priority 0).
+    let uni = sim_streams(s, 0, 0, .Uni)
+    assert uni.len() == 3
+    let (data, _) = sim_hear(mut s, 9, 0, uni[2])?
+    let c = Cursor.new(data.view_of()[1..])
+    let header = decode_msg07<GroupHeader07>(mut c)?
+    assert header.subscribe_id == 1
+    sim_run(mut s)?
+    // Even when mid already has an active writer, it must not yield its queue to mixed's
+    // zero-writer history group (effective priority 0) despite mixed's aggregate priority 8.
+    let open = s.nodes[0].begin_group(mid, 2, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(open, "keep")?
+    sim_run(mut s)?
+    assert s.nodes[0].sessions[0].serves[1].writers.len() == 1
+    assert s.nodes[0].sessions[0].serves[0].writers.is_empty()
+    let before = sim_streams(s, 0, 0, .Uni).len()
+    let _ = sim_group(mut s, 0, mixed, 2, ["history-payload-0123456789"])?
+    let _ = sim_group(mut s, 0, mid, 3, ["mid-payload-0123456789"])?
+    let _ = sim_step(mut s)
+    let uni = sim_streams(s, 0, 0, .Uni)
+    assert uni.len() == before + 1
+    let (data, _) = sim_hear(mut s, 9, 0, uni[before])?
+    let c = Cursor.new(data.view_of()[1..])
+    let header = decode_msg07<GroupHeader07>(mut c)?
+    assert header.subscribe_id == 1 && header.group_key == 3
+    s.nodes[0].finish_group(open)?
+    sim_run(mut s)?
+}
+
+test "lite-07 reclaims stalled lower-priority range writer for higher-priority live range" {
+    for with_peer in [false, true] {
+        let s = sim_solo07(NodeConfig { max_incomplete_frame_bytes: 100 })?
+        let track = sim_publish(mut s, 0, "a")?
+        let ranges: Vec<SubRange07> = [
+            SubRange07 { priority: 0, order: .Descending, start: position07(1, 0), end: position07(5, 0) },
+            SubRange07 { priority: 8, order: .Descending, start: position07(10, 0) },
+        ]
+        let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
+        let peer_track = sim_publish(mut s, 0, "peer")?
+        if with_peer {
+            let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(1, "peer", [SubRange07 { priority: 4, start: position07(1, 0) }])?, false)?
+        }
+        sim_run(mut s)?
+        // Stall a 100-byte history frame (range priority 0).
+        let hist = s.nodes[0].begin_group(track, 1, sim_time(s))?
+        let _ = s.nodes[0].origin.begin_frame(hist, 100)?
+        s.nodes[0].origin.append_frame_bytes(hist, "0123456789")?
+        sim_run(mut s)?
+        assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 100
+        // Queue a high-priority live frame (or peer priority-4 frame) blocked by the cap.
+        if with_peer {
+            let _ = sim_group(mut s, 0, peer_track, 1, ["p".repeat(60)])?
+        } else {
+            let _ = sim_group(mut s, 0, track, 10, ["l".repeat(60)])?
+        }
+        sim_run(mut s)?
+        assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+        sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+        assert sim_resets(s, 0, 0).is_empty()
+        sim_wait(mut s, 1)?
+        assert sim_resets(s, 0, 0) == [0x34]
+        let got = hear07_groups(mut s, 0, 9, 1)?
+        assert got.len() == 1 && got[0].0 == (if with_peer { 1u64 } else { 10u64 })
+    }
+}
+
+test "lite-07 reclaims stalled equal-priority writer despite competing small frames and keeps runnable continuations" {
+    // Part 1: stalled equal-priority writer is reclaimed after stall grace even while small frames run.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100, peer_tick_budget: 16, write_chunk_bytes: 16 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let stalled = sim_publish(mut s, 0, "stalled")?
+    let blocked = sim_publish(mut s, 0, "blocked")?
+    let small = sim_publish(mut s, 0, "small")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "stalled", VIDEO)?
+    let b = sim_subscribe(mut s, 1, 0, "blocked", VIDEO)?
+    let sm = sim_subscribe(mut s, 1, 0, "small", VIDEO)?
+    sim_run(mut s)?
+    // Start a 60-byte frame on stalled and pause the publisher mid-frame.
+    let g = s.nodes[0].begin_group(stalled, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g, 60)?
+    s.nodes[0].origin.append_frame_bytes(g, "0123456789")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 60
+    // Blocked equal-priority subscription has a 60-byte frame (60 + 60 > 100).
+    let payload = "b".repeat(60)
+    let _ = sim_group(mut s, 0, blocked, 1, [payload.clone()])?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, b).is_empty()
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    // Competing multi-pump small frames on another equal-priority subscription fit,
+    // make progress, and must not restart the stall grace timer.
+    for k in 1..=3u64 {
+        sim_wait(mut s, 60)?
+        let _ = sim_group(mut s, 0, small, k, ["s".repeat(20)])?
+        let _ = sim_step(mut s)
+        sim_run(mut s)?
+    }
+    assert sim_frames(s, 1, sm).len() == 3
+    assert sim_resets(s, 0, 0).is_empty()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 180)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, b) == ["1:$payload"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+
+    // Part 2: a runnable equal-priority mid-frame continuation is never reclaimed.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100, peer_tick_budget: 24, write_chunk_bytes: 24 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let first = sim_publish(mut s, 0, "first")?
+    let second = sim_publish(mut s, 0, "second")?
+    sim_run(mut s)?
+    let f_sub = sim_subscribe(mut s, 1, 0, "first", VIDEO)?
+    let s_sub = sim_subscribe(mut s, 1, 0, "second", VIDEO)?
+    sim_run(mut s)?
+    let p1 = "f".repeat(60)
+    let p2 = "g".repeat(60)
+    let _ = sim_group(mut s, 0, first, 1, [p1.clone()])?
+    let _ = sim_step(mut s)
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 60
+    let _ = sim_group(mut s, 0, second, 1, [p2.clone()])?
+    let _ = sim_step(mut s)
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0).is_empty()
+    assert sim_frames(s, 1, f_sub) == ["1:$p1"]
+    assert sim_frames(s, 1, s_sub) == ["1:$p2"]
+}
+
+test "lite-07 reclaims stalled same-subscription writer for a more urgent group" {
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let track = sim_publish(mut s, 0, "a")?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { max_age_ms: NO_AGE_LIMIT_MS, ..VIDEO })?
+    sim_run(mut s)?
+    // Start group 1 with a 60-byte frame, send 10 bytes, and stall upstream.
+    let g1 = s.nodes[0].begin_group(track, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g1, 60)?
+    s.nodes[0].origin.append_frame_bytes(g1, "0123456789")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 60
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+    // A newer 60-byte group arrives on the same descending subscription.
+    let newer = "n".repeat(60)
+    let _ = sim_group(mut s, 0, track, 2, [newer.clone()])?
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub).is_empty()
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+    assert sim_resets(s, 0, 0).is_empty()
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, sub) == ["2:$newer"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+
+    // An older blocked group on the same descending subscription must not reclaim a stalled newer writer.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let track = sim_publish(mut s, 0, "a")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "a", SubscribeUpdate { max_age_ms: NO_AGE_LIMIT_MS, ..VIDEO })?
+    sim_run(mut s)?
+    // Queue group 1 and start group 2 in the same turn so descending order opens group 2 first.
+    let _ = sim_group(mut s, 0, track, 1, ["o".repeat(60)])?
+    let g2 = s.nodes[0].begin_group(track, 2, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g2, 60)?
+    s.nodes[0].origin.append_frame_bytes(g2, "0123456789")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 60
+    assert s.nodes[0].sessions[0].serves[0].queue.len() == 1
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 + 50)?
+    assert sim_resets(s, 0, 0).is_empty()
+}
+
+test "lite-07 does not yield to a waiting peer whose queued frame cannot fit" {
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let a_track = sim_publish(mut s, 0, "a")?
+    let b_track = sim_publish(mut s, 0, "b")?
+    sim_run(mut s)?
+    let a = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let b = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    sim_run(mut s)?
+    // Subscription A has a stalled 60-byte frame.
+    let g1 = s.nodes[0].begin_group(a_track, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g1, 60)?
+    s.nodes[0].origin.append_frame_bytes(g1, "0123456789")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 60
+    // Subscription B has no writers and a queued 60-byte frame (60 + 60 > 100, cannot fit).
+    // Subscription A also queues a 20-byte frame (60 + 20 <= 100, fits).
+    let b_payload = "b".repeat(60)
+    let a_small = "a".repeat(20)
+    let _ = sim_group(mut s, 0, b_track, 1, [b_payload.clone()])?
+    let _ = sim_group(mut s, 0, a_track, 2, [a_small.clone()])?
+    sim_run(mut s)?
+    // A's 20-byte frame runs immediately without being blocked by B's oversized queued frame.
+    assert sim_frames(s, 1, a) == ["2:$a_small"]
+    assert sim_frames(s, 1, b).is_empty()
+    assert sim_resets(s, 0, 0).is_empty()
+    // B's blocked frame still arms the stall deadline and reclaims A's stalled writer after grace.
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, b) == ["1:$b_payload"]
+}
+
+test "lite-07 does not reclaim a stalled writer when eligible credit cannot unblock waiting work" {
+    // Part 1: equal-priority stalled 20B + runnable continuation 80B + queued 90B (cap 100).
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100, peer_tick_budget: 16, write_chunk_bytes: 16 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let stalled = sim_publish(mut s, 0, "stalled")?
+    let cont = sim_publish(mut s, 0, "cont")?
+    let queued = sim_publish(mut s, 0, "queued")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "stalled", VIDEO)?
+    let c_sub = sim_subscribe(mut s, 1, 0, "cont", VIDEO)?
+    let q_sub = sim_subscribe(mut s, 1, 0, "queued", VIDEO)?
+    sim_run(mut s)?
+    // Start a 20-byte frame on stalled and pause mid-frame.
+    let g_stalled = s.nodes[0].begin_group(stalled, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(g_stalled, 20)?
+    s.nodes[0].origin.append_frame_bytes(g_stalled, "12345")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 20
+    // Start a runnable 80-byte continuation and step once so it opens mid-frame (20 + 80 = 100).
+    let c_payload = "c".repeat(80)
+    let _ = sim_group(mut s, 0, cont, 1, [c_payload.clone()])?
+    let _ = sim_step(mut s)
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 100
+    // Queue a 90-byte frame; even reclaiming stalled (20B) leaves 80B (80 + 90 > 100).
+    let q_payload = "q".repeat(90)
+    let _ = sim_group(mut s, 0, queued, 1, [q_payload.clone()])?
+    let _ = sim_step(mut s)
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+    // Even if the clock reaches the stall deadline while the continuation is still runnable,
+    // stalled must not be dropped before the continuation finishes.
+    s.now += MEDIA_STALL_NS
+    let _ = sim_step(mut s)
+    assert sim_resets(s, 0, 0).is_empty()
+    // Finish the runnable continuation without dropping stalled.
+    sim_run(mut s)?
+    assert sim_frames(s, 1, c_sub) == ["1:$c_payload"]
+    assert sim_resets(s, 0, 0).is_empty()
+    assert sim_frames(s, 1, q_sub).is_empty()
+    // Now only stalled (20B) blocks queued (90B), so stalled gets its full grace and is reclaimed.
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+    assert sim_resets(s, 0, 0).is_empty()
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, q_sub) == ["1:$q_payload"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+
+    // Part 2: an ineligible higher-priority stalled writer holding 80B prevents reclaiming
+    // a lower-priority 20B stalled writer for a lower-priority 90B queued frame.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let high = sim_publish(mut s, 0, "high")?
+    let low = sim_publish(mut s, 0, "low")?
+    let waiting = sim_publish(mut s, 0, "waiting")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "high", SubscribeUpdate { priority: 8, ..VIDEO })?
+    let _ = sim_subscribe(mut s, 1, 0, "low", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, 0, "waiting", VIDEO)?
+    sim_run(mut s)?
+    let gh = s.nodes[0].begin_group(high, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(gh, 80)?
+    s.nodes[0].origin.append_frame_bytes(gh, "0123456789")?
+    let gl = s.nodes[0].begin_group(low, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(gl, 20)?
+    s.nodes[0].origin.append_frame_bytes(gl, "12345")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 100
+    let _ = sim_group(mut s, 0, waiting, 1, ["w".repeat(90)])?
+    sim_run(mut s)?
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 + 50)?
+    assert sim_resets(s, 0, 0).is_empty()
+}
+
+test "lite-07 freshly stalled writer gets its own stall grace instead of inheriting another writer's" {
+    // Part 1: A stalls holding 60B blocking a 70B frame; just before 250 ms, B starts a 40B frame
+    // and pauses mid-frame; A is cancelled before the deadline pump. B must get its own full grace.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let queued = sim_publish(mut s, 0, "queued")?
+    sim_run(mut s)?
+    let a_sub = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    let q_sub = sim_subscribe(mut s, 1, 0, "queued", VIDEO)?
+    sim_run(mut s)?
+    let ga = s.nodes[0].begin_group(a, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(ga, 60)?
+    s.nodes[0].origin.append_frame_bytes(ga, "0123456789")?
+    sim_run(mut s)?
+    let q_payload = "q".repeat(70)
+    let _ = sim_group(mut s, 0, queued, 1, [q_payload.clone()])?
+    sim_run(mut s)?
+    assert s.nodes[0].next_deadline(sim_time(s)).is_some()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+    assert sim_resets(s, 0, 0).is_empty()
+    // B starts a 40-byte frame (60 + 40 <= 100) and pauses mid-frame 1 ms before A's deadline.
+    let gb = s.nodes[0].begin_group(b, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(gb, 40)?
+    s.nodes[0].origin.append_frame_bytes(gb, "0123456789")?
+    sim_run(mut s)?
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 100
+    // Cancel A before the deadline pump.
+    s.nodes[1].unsubscribe(0, a_sub)
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [1, 1]
+    assert sess_incomplete_bytes(s.nodes[0].sessions[0], s.nodes[0].origin()) == 40
+    // At A's old deadline (1 ms after B stalled), B must NOT be reclaimed.
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [1, 1]
+    assert sim_frames(s, 1, q_sub).is_empty()
+    // Wait until 1 ms before B's own deadline: still not reclaimed.
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 2)?
+    assert sim_resets(s, 0, 0) == [1, 1]
+    // At B's own deadline, B is reclaimed and queued delivers.
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [1, 1, 0x34]
+    assert sim_frames(s, 1, q_sub) == ["1:$q_payload"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+
+    // Part 2: when A is NOT cancelled and both A (60B) and B (40B) are needed to unblock 70B,
+    // A is not dropped at A's deadline while B is still within its own grace; both reclaim at B's deadline.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let queued = sim_publish(mut s, 0, "queued")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let _ = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    let q_sub = sim_subscribe(mut s, 1, 0, "queued", VIDEO)?
+    sim_run(mut s)?
+    let ga = s.nodes[0].begin_group(a, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(ga, 60)?
+    s.nodes[0].origin.append_frame_bytes(ga, "0123456789")?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 0, queued, 1, [q_payload.clone()])?
+    sim_run(mut s)?
+    sim_wait(mut s, 100)?
+    let gb = s.nodes[0].begin_group(b, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(gb, 40)?
+    s.nodes[0].origin.append_frame_bytes(gb, "0123456789")?
+    sim_run(mut s)?
+    // At A's deadline (250 ms), B still has 100 ms of grace left; dropping A alone cannot unblock 70B.
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 100)?
+    assert sim_resets(s, 0, 0).is_empty()
+    let .Some(next) = s.nodes[0].next_deadline(sim_time(s)) else { assert false; return }
+    assert next.ns > sim_time(s).ns
+    sim_wait(mut s, 99)?
+    assert sim_resets(s, 0, 0).is_empty()
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0) == [0x34, 0x34]
+    assert sim_frames(s, 1, q_sub) == ["1:$q_payload"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+
+    // Part 3: multi-pump competing 40B frames on B must not reset A's 60B grace timer blocking 70B.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100, peer_tick_budget: 24, write_chunk_bytes: 24 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let queued = sim_publish(mut s, 0, "queued")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let b_sub = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    let q_sub = sim_subscribe(mut s, 1, 0, "queued", VIDEO)?
+    sim_run(mut s)?
+    let ga = s.nodes[0].begin_group(a, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(ga, 60)?
+    s.nodes[0].origin.append_frame_bytes(ga, "0123456789")?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 0, queued, 1, [q_payload.clone()])?
+    sim_run(mut s)?
+    for k in 1..=3u64 {
+        sim_wait(mut s, 60)?
+        let _ = sim_group(mut s, 0, b, k, ["b".repeat(40)])?
+        let _ = sim_step(mut s)
+        sim_run(mut s)?
+    }
+    assert sim_frames(s, 1, b_sub).len() == 3
+    assert sim_resets(s, 0, 0).is_empty()
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 180)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, q_sub) == ["1:$q_payload"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+
+    // Part 4: if B resumes and finishes after A's grace has already elapsed, A is reclaimed
+    // immediately once B finishes instead of hanging without a wakeup.
+    let s = sim_new([NodeConfig { max_incomplete_frame_bytes: 100 }, NodeConfig {}])
+    let _ = sim_connect_as(mut s, 0, 1, .Lite07)
+    let a = sim_publish(mut s, 0, "a")?
+    let b = sim_publish(mut s, 0, "b")?
+    let queued = sim_publish(mut s, 0, "queued")?
+    sim_run(mut s)?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    let b_sub = sim_subscribe(mut s, 1, 0, "b", VIDEO)?
+    let q_sub = sim_subscribe(mut s, 1, 0, "queued", VIDEO)?
+    sim_run(mut s)?
+    let ga = s.nodes[0].begin_group(a, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(ga, 60)?
+    s.nodes[0].origin.append_frame_bytes(ga, "0123456789")?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 0, queued, 1, [q_payload.clone()])?
+    sim_run(mut s)?
+    sim_wait(mut s, MEDIA_STALL_NS / 1_000_000 - 1)?
+    let gb = s.nodes[0].begin_group(b, 1, sim_time(s))?
+    let _ = s.nodes[0].origin.begin_frame(gb, 40)?
+    s.nodes[0].origin.append_frame_bytes(gb, "0123456789")?
+    sim_run(mut s)?
+    // At A's deadline, B is still within its grace, so neither is reset.
+    sim_wait(mut s, 1)?
+    assert sim_resets(s, 0, 0).is_empty()
+    // 1 ms later, B finishes its frame; A is already past grace, so A is reclaimed and queued runs.
+    let b_tail = "x".repeat(30)
+    s.now += 1_000_000
+    s.nodes[0].origin.append_frame_bytes(gb, b_tail)?
+    s.nodes[0].finish_group(gb)?
+    sim_run(mut s)?
+    assert sim_resets(s, 0, 0) == [0x34]
+    assert sim_frames(s, 1, b_sub) == ["1:0123456789$b_tail"]
+    assert sim_frames(s, 1, q_sub) == ["1:$q_payload"]
+    assert s.nodes[0].next_deadline(sim_time(s)).is_none()
+}

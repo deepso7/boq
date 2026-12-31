@@ -595,3 +595,167 @@ test "burst delayed by one round trip loses nothing without an age limit" {
     sim_run(mut s)?
     assert sim_resets(s, 0, 1).len() == 0
 }
+
+test "relay drains ended lite-04 track after publisher closes and frees groups when done" {
+    let (s, track) = sim_relay(NodeConfig { max_active_writers: 1, ..RELAY }, 3)?
+    let _ = s.nodes[4].watch_announcements(3, Path.empty())?
+    for node in 2..4 { let _ = sim_join(mut s, node, VIDEO)? }
+    // Node 3 is paused so groups stay queued in the relay origin after the publisher leaves.
+    s.link.conns[2].paused = true
+    s.link.conns[2].window = 8
+    for key in 1..=3u64 {
+        let _ = sim_group(mut s, 1, track, key, ["payload $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[1].end_track(track)?
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    sim_wait(mut s, 250)?
+    assert sim_frames(s, 2, 0) == ["1:payload 1", "2:payload 2", "3:payload 3"]
+    assert sim_count(s, 2, { e => e is .TrackEnded { .. } }) == 1
+    // Publisher closes while node 3 still has queued groups.
+    s.link.conns[0].closed = true
+    sim_run(mut s)?
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
+    assert sim_count(s, 4, { e => e is .Announced { active: false, .. } }) == 1
+    assert s.nodes[0].origin().total_bytes() > 0
+    s.link.conns[2].paused = false
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    let got = sim_frames(s, 3, 0)
+    got.sort()
+    assert got == ["1:payload 1", "2:payload 2", "3:payload 3"]
+    assert sim_count(s, 3, { e => e is .TrackEnded { .. } }) == 1
+    assert sim_count(s, 3, { e => e is .SubCancelled { .. } }) == 0
+    assert sim_resets(s, 0, 2).is_empty()
+    assert s.nodes[0].origin().total_bytes() == 0
+    assert s.nodes[0].origin().retired_tracks == 0
+}
+
+test "relay drains ended lite-04 track when subscription FIN and withdrawal arrive in same pump" {
+    let s = sim_new([NodeConfig { max_active_writers: 1, ..RELAY }, NodeConfig {}, NodeConfig {}])
+    let up = sim_connect(mut s, 9, 0)
+    let down = sim_connect(mut s, 1, 0)
+    let watch = sim_connect(mut s, 2, 0)
+    sim_run(mut s)?
+    let ann_stream = sim_streams(s, up, 1, .Bidi)[0]
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("live/a")?, hops: [] }, .Lite04)?
+    sim_add(mut s, 9, up, ann_stream, out, false)?
+    let _ = s.nodes[2].watch_announcements(watch, Path.empty())?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 1, down, "live/a", VIDEO)?
+    sim_run(mut s)?
+    let sub_stream = sim_streams(s, up, 1, .Bidi)[1]
+    let ok = std.bytes.Bytes.new()
+    SubscribeReply.Ok { priority: 0, max_age_ms: 0, start: .None, end: .None }.encode(mut ok, .Lite04)?
+    sim_add(mut s, 9, up, sub_stream, ok, false)?
+    sim_run(mut s)?
+    // Pause subscriber so groups stay queued in the relay origin.
+    s.link.conns[down].paused = true
+    s.link.conns[down].window = 8
+    for key in 1..=2u64 {
+        let _ = sim_say(mut s, 9, up, .Uni, wire_group(0, key, ["msg $key"])?, true)?
+        sim_run(mut s)?
+    }
+    // Start group 3 before the control streams overtake its payload.
+    let g3_full = wire_group(0, 3, ["msg 3"])?
+    let g3_split = g3_full.len() / 2
+    let g3_head = std.bytes.Bytes.new()
+    g3_head.push_bytes(g3_full.view_of()[..g3_split])
+    let g3_tail = std.bytes.Bytes.new()
+    g3_tail.push_bytes(g3_full.view_of()[g3_split..])
+    let g3_stream = sim_say(mut s, 9, up, .Uni, g3_head, false)?
+    sim_run(mut s)?
+    // Deliver subscription FIN and the inactive announcement in one pump.
+    let end_ann = std.bytes.Bytes.new()
+    encode_message(mut end_ann, Announce { active: false, suffix: Path.parse("live/a")?, hops: [] }, .Lite04)?
+    sim_add(mut s, 9, up, ann_stream, end_ann, false)?
+    sim_add(mut s, 9, up, sub_stream, [], true)?
+    sim_run(mut s)?
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
+    assert sim_count(s, 2, { e => e is .Announced { active: false, .. } }) == 1
+    assert s.nodes[0].origin().retired_tracks == 1
+    sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000 - 1)?
+    assert node_receiving(s.nodes[0].sessions[0], 0)
+    sim_add(mut s, 9, up, g3_stream, g3_tail, true)?
+    sim_run(mut s)?
+    // Unpause subscriber: receives all completed groups and TrackEnded instead of SubCancelled.
+    s.link.conns[down].paused = false
+    sim_run(mut s)?
+    // The relay and its subscriber each observe a receive grace period.
+    for _ in 0..2 { sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)? }
+    let got = sim_frames(s, 1, sub)
+    got.sort()
+    assert got == ["1:msg 1", "2:msg 2", "3:msg 3"]
+    assert sim_count(s, 1, { e => e is .TrackEnded { .. } }) == 1
+    assert sim_count(s, 1, { e => e is .SubCancelled { .. } }) == 0
+    assert sim_resets(s, 0, down).is_empty()
+    assert s.nodes[0].origin().retired_tracks == 0
+    assert s.nodes[0].origin().total_bytes() == 0
+}
+
+test "lite-04 relay chain drains ended track when upstream relay withdraws before subscription end" {
+    let s = sim_new([
+        NodeConfig { max_active_writers: 1, ..RELAY },
+        NodeConfig { role: .Relay, hop_id: 78, max_active_writers: 1 },
+        NodeConfig {},
+        NodeConfig {},
+        NodeConfig {},
+    ])
+    let ab = sim_connect(mut s, 0, 1)
+    let pub_a = sim_connect(mut s, 2, 0)
+    let sub_b = sim_connect(mut s, 3, 1)
+    let watch_b = sim_connect(mut s, 4, 1)
+    let track = sim_publish(mut s, 2, "live/a")?
+    let _ = s.nodes[4].watch_announcements(watch_b, Path.empty())?
+    sim_run(mut s)?
+    let sub = sim_subscribe(mut s, 3, sub_b, "live/a", VIDEO)?
+    sim_run(mut s)?
+    // Pause uni media between Relay A and Relay B so groups stay queued on Relay A
+    // while Relay A's bidi withdrawal reaches Relay B immediately.
+    s.link.conns[ab].paused = true
+    s.link.conns[ab].window = 8
+    for key in 1..=4u64 {
+        let _ = sim_group(mut s, 2, track, key, ["chain $key"])?
+        sim_run(mut s)?
+    }
+    s.nodes[2].end_track(track)?
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    s.link.conns[pub_a].closed = true
+    sim_run(mut s)?
+    // Both relays immediately drop the route and notify watchers, while keeping the drain alive.
+    assert s.nodes[0].origin().find_broadcast(Path.parse("live/a")?).is_none()
+    assert s.nodes[1].origin().find_broadcast(Path.parse("live/a")?).is_none()
+    assert sim_count(s, 4, { e => e is .Announced { active: false, .. } }) == 1
+    assert s.nodes[0].origin().retired_tracks == 1
+    assert s.nodes[1].origin().retired_tracks == 1
+    // Path can be reused on Relay B immediately while Relay A is still draining to Relay B.
+    let reused = sim_publish(mut s, 4, "live/a")?
+    sim_run(mut s)?
+    assert s.nodes[1].origin().find_broadcast(Path.parse("live/a")?).is_some()
+    // FIN arrives with only 100 ms left, less than the normal receive grace.
+    sim_wait(mut s, RETIRED_DRAIN_NS / 1_000_000 - 100)?
+    s.link.conns[ab].paused = false
+    sim_run(mut s)?
+    assert s.nodes[1].origin().retired_tracks == 1
+    sim_wait(mut s, 100)?
+    assert s.nodes[1].origin().retired_tracks == 0
+    assert s.nodes[1].origin().total_bytes() == 0
+    sim_wait(mut s, DRAIN_GRACE_NS / 1_000_000)?
+    let got = sim_frames(s, 3, sub)
+    got.sort()
+    assert got == ["1:chain 1", "2:chain 2", "3:chain 3", "4:chain 4"]
+    assert sim_count(s, 3, { e => e is .TrackEnded { .. } }) == 1
+    assert sim_count(s, 3, { e => e is .SubCancelled { .. } }) == 0
+    assert sim_resets(s, 0, ab).is_empty() && sim_resets(s, 1, sub_b).is_empty()
+    assert s.nodes[0].origin().retired_tracks == 0 && s.nodes[0].origin().total_bytes() == 0
+    assert s.nodes[1].origin().retired_tracks == 0 && s.nodes[1].origin().total_bytes() == 0
+    // Reused broadcast on Relay B still serves new subscribers cleanly.
+    let fresh_sub = sim_subscribe(mut s, 3, sub_b, "live/a", VIDEO)?
+    sim_run(mut s)?
+    let _ = sim_group(mut s, 4, reused, 10, ["reused"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 3, fresh_sub) == ["10:reused"]
+}

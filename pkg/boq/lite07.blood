@@ -798,29 +798,36 @@ priv fn l7_info_failed(mut n: Node, si: u64, track: TrackId, code: StreamCode) {
     let raw = code.to_u64() ?? 0
     let subs: Vec<u64> = []
     for r in n.sessions[si].recvs { if r.track == track { subs.push(r.id) } }
-    let (path, name) = l7_track_name(n, track)
+    let active = l7_active_track_name(n, si, track)
     for id in subs {
         if sess_bidi_of_recv(n.sessions[si], id) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .Cancelled) }
         node_recv_failed(mut n, si, id, raw)
     }
-    for sj in 0..n.sessions.len() {
-        let bi: u64 = 0
-        while bi < n.sessions[sj].bidis.len() {
-            let asks = n.sessions[sj].bidis[bi].kind == .ServeTrack && n.sessions[sj].bidis[bi].asked && !n.sessions[sj].bidis[bi].fin
-            if asks && n.sessions[sj].bidis[bi].prefix == path && n.sessions[sj].bidis[bi].name == name {
-                sess_drop_bidi(mut n.sessions[sj], bi, code)
-            } else {
-                bi += 1
+    if active is .Some((path, name)) {
+        for sj in 0..n.sessions.len() {
+            let bi: u64 = 0
+            while bi < n.sessions[sj].bidis.len() {
+                let asks = n.sessions[sj].bidis[bi].kind == .ServeTrack && n.sessions[sj].bidis[bi].asked && !n.sessions[sj].bidis[bi].fin
+                if asks && n.sessions[sj].bidis[bi].prefix == path && n.sessions[sj].bidis[bi].name == name {
+                    sess_drop_bidi(mut n.sessions[sj], bi, code)
+                } else {
+                    bi += 1
+                }
             }
         }
     }
     node_prune_track(mut n, track)
 }
 
-priv fn l7_track_name(n: Node, track: TrackId) -> (Path, str) {
-    let .Some(t) = n.origin.track(track) else { return (Path.empty(), "") }
-    let .Some(b) = n.origin.broadcast(t.broadcast) else { return (Path.empty(), "") }
-    (b.path.clone(), t.name.clone())
+/// The path and track name if this track still backs the active route on si.
+priv fn l7_active_track_name(n: Node, si: u64, track: TrackId) -> Option<(Path, str)> {
+    let t = n.origin.track(track)?
+    if t.retired { return .None }
+    let b = n.origin.broadcast(t.broadcast)?
+    if b.retired || b.owner_conn != .Some(n.sessions[si].conn) { return .None }
+    if n.origin.find_broadcast(b.path) != .Some(t.broadcast) { return .None }
+    if n.origin.find_track(t.broadcast, t.name) != .Some(track) { return .None }
+    .Some((b.path.clone(), t.name.clone()))
 }
 
 /// The broadcast that a request names, if we have it as that identity.
@@ -836,12 +843,16 @@ priv fn l7_find_target(n: Node, target: Target07) -> BroadcastId fails { StreamC
 priv fn l7_sweep_tracks(mut n: Node, si: u64) {
     if n.sessions[si].version != .Lite07 { return }
     let known: Vec<KnownInfo07> = []
-    for k in n.sessions[si].infos { if n.origin.track(k.track).is_some() { known.push(KnownInfo07 { track: k.track, info: k.info }) } }
+    for k in n.sessions[si].infos {
+        if n.origin.track(k.track) is .Some(t) && !(t.retired && t.ended) {
+            known.push(KnownInfo07 { track: k.track, info: k.info })
+        }
+    }
     n.sessions[si].infos = move known
     let keys: Vec<u64> = []
     for b in n.sessions[si].bidis {
         let waits = b.kind == .ServeTrack && b.asked && !b.fin
-        let moot = b.kind == .AskTrack && !b.fin && b.track is .Some(track) && n.origin.track(track).is_none()
+        let moot = b.kind == .AskTrack && !b.fin && b.track is .Some(track) && !(n.origin.track(track) is .Some(t) && !(t.retired && t.ended))
         if waits || moot { keys.push(b.key) }
     }
     for key in keys {
@@ -1627,7 +1638,7 @@ priv fn l7_answer(mut n: Node, si: u64, vi: u64, now: std.time.Instant) {
     let largest = t.largest
     let start: Option<u64> = .None
     let recv: Option<(u64, u64)> = .None
-    if node_owner(n, t.broadcast) is .Some(conn) && n.index.get_cloned(conn) is .Some(from) {
+    if !(t.retired && t.ended) && node_owner(n, t.broadcast) is .Some(conn) && n.index.get_cloned(conn) is .Some(from) {
         if sess_shared_recv(n.sessions[from], track) is .Some(ri) {
             let edge = n.sessions[from].recvs[ri].edge
             if edge is .Some(e) && (largest is .None || (largest is .Some(l) && e.group > l.group)) { largest = edge }
@@ -1753,8 +1764,8 @@ priv fn l7_finish_serve(mut n: Node, si: u64, vi: u64) {
     let track = n.sessions[si].serves[vi].track
     let .Some(t) = n.origin.track(track) else { return }
     if t.ended && !n.sessions[si].serves[vi].end_sent {
-        let group: u64 = 0
-        if t.latest_key is .Some(key) { group = key.saturating_add(1) }
+        let group = t.end_key ?? 0
+        if t.latest_key is .Some(key) { group = std.num.max(group, key.saturating_add(1)) }
         if n.origin.latest_group(track) is .Some(id) { group = std.num.max(group, l7_group_end(n, id) ?? 0) }
         n.sessions[si].serves[vi].end_sent = true
         l7_name_gaps(mut n, si, vi, group)
@@ -1981,22 +1992,23 @@ priv fn l7_set_floor(mut n: Node, track: TrackId, floor: u64, now: std.time.Inst
     }
 }
 
-/// Waits no longer than needed for the groups before the end of a track: not at all
-/// once each is accounted for that the publisher started with.
-priv fn l7_hasten(mut r: Recv, now: std.time.Instant) {
-    let .Some(last) = r.last else { return }
-    let .Draining(until) = r.state else { return }
+/// Shortens the tail grace and returns true once every requested group
+/// through the explicit track end has been accounted for.
+priv fn l7_hasten(mut r: Recv, now: std.time.Instant) -> bool {
+    let .Some(last) = r.last else { return false }
+    let .Draining(until) = r.state else { return false }
     if last > 0 {
-        if r.settled.overflowed { return }
+        if r.settled.overflowed { return false }
         for a in r.asks {
-            if !a.started { return }
+            if !a.started { return false }
             let .Some(first) = a.first else { continue }
             let end = last
             if a.range.end is .Some(.Position { group, .. }) { end = std.num.min(end, group) }
-            if !l7_all_settled(r.settled, first, end) { return }
+            if !l7_all_settled(r.settled, first, end) { return false }
         }
     }
     r.state = .Draining(std.num.min(until, now.ns.saturating_add(DRAIN_GRACE_NS)))
+    true
 }
 
 // Groups

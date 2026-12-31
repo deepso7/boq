@@ -11,6 +11,9 @@ priv const DRAIN_GRACE_NS: u64 = 250_000_000
 /// Subscribers ask for no age limit with the largest integer JavaScript holds.
 priv const NO_AGE_LIMIT_MS: u64 = 9_007_199_254_740_991
 
+/// Maximum receive-window credit one incomplete frame is assumed to pin (1 MiB).
+priv const MAX_FRAME_WINDOW_COST: u64 = 1_048_576
+
 @derive(Copy)
 priv enum Act {
     Finish { stream: u64 }
@@ -129,11 +132,19 @@ priv struct Writer {
     /// Whether GROUP_END is written, or in head.
     ended: bool = false
     retired: Option<u64> = .None
+    /// Bytes written since the transport last drained this stream.
+    written: u64 = 0
+    /// Some of those bytes have been acknowledged, and some remain buffered.
+    started: bool = false
+    /// Since when this stalled mid-frame writer has blocked ready work, in clock nanoseconds.
+    mid_stalled_since: Option<u64> = .None
 }
 
 priv struct Finished {
     delivered: bool = false
     charge: u64
+    written: u64
+    started: bool = false
     evicted: bool = false
     retired: Option<u64> = .None
     stream: u64
@@ -275,6 +286,10 @@ priv struct Session {
     media_blocked: bool = false
     /// Since when media_send_cap has left no room, in clock nanoseconds.
     media_full_since: Option<u64> = .None
+    /// Earliest stall timestamp among immature writers whose grace expiry can unblock ready media.
+    mid_full_since: Option<u64> = .None
+    /// Since when the transport has had more unsent media than unsent_target, in clock nanoseconds.
+    backlog_since: Option<u64> = .None
     ack_retry: u64 = std.u64.MAX
     finished_bytes: u64 = 0
     finished_deadline: u64 = std.u64.MAX
@@ -500,16 +515,36 @@ priv fn sess_expire(mut s: Session, mut o: Origin, vi: u64, now: u64) {
 
 /// ACKs arrive only between pumps. Refresh once before expiry or cancellation,
 /// then account for new streams as they finish during this turn.
-priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, mut l: L) {
+/// When retired tracks are draining, records delivered groups that may now be reclaimed.
+priv fn sess_refresh_finished<L: Link + ?Discard>(mut s: Session, o: Origin, mut l: L, mut trimmed: Vec<GroupId>) {
     let total = 0u64
     let delivered = false
+    let track_retired = o.retired_tracks > 0
+    for v in mut s.serves {
+        for w in mut v.writers {
+            let bytes = l.send_buffered(s.conn, w.stream) ?? 0
+            if bytes == 0 { w.written = 0 }
+            let started = bytes < w.written
+            if started != w.started {
+                w.started = started
+                v.priority_changed = true
+            }
+        }
+    }
     for f in mut s.finished {
         if l.send_buffered(s.conn, f.stream) is .Some(bytes) {
             f.charge = bytes
+            if !f.started && bytes < f.written {
+                f.started = true
+                for v in mut s.serves { if v.bidi == f.bidi { v.priority_changed = true } }
+            }
             total += bytes
         } else {
             f.delivered = true
             for v in mut s.serves { if v.bidi == f.bidi { v.priority_changed = true } }
+            if track_retired && o.group(f.item.group) is .Some(g) && g.readers == 0 && origin_track_retired(o, g.track) {
+                trimmed.push(f.item.group)
+            }
             l.forget(s.conn, f.stream)
             delivered = true
         }
@@ -641,17 +676,6 @@ priv fn sess_closed(w: Writer, g: Group) -> bool {
     g.state is .Complete | .Incomplete || (w.stop is .Some(stop) && g.frames.len() >= stop)
 }
 
-/// Whether writing would get anywhere.
-priv fn sess_can_write(w: Writer, o: Origin) -> bool {
-    if w.blocked { return false }
-    if w.head_at < w.head.len() { return true }
-    let .Some(g) = o.group(w.item.group) else { return false }
-    if g.state == .Aborted { return true }
-    if w.frame >= sess_frames(w, g) { return sess_closed(w, g) }
-    let f = g.frames[w.frame]
-    !w.sized || w.offset < f.received || w.offset == f.declared_size
-}
-
 /// Whether a writer has written every frame there is, so that moving on takes
 /// no room in the transport.
 priv fn sess_wrote_all(w: Writer, g: Group) -> bool {
@@ -689,53 +713,224 @@ priv fn sess_outranks(a: Rank, b: Rank) -> bool {
     if a.order == .Descending { a.key > b.key } else { a.key < b.key }
 }
 
+/// Receive-window credit pinned by a writer currently in the middle of a frame.
+priv fn sess_mid_frame_cost(w: Writer, o: Origin) -> u64 {
+    if !w.sized { return 0 }
+    let .Some(g) = o.group(w.item.group) else { return 0 }
+    if g.state == .Aborted || w.frame >= g.frames.len() { return 0 }
+    let f = g.frames[w.frame]
+    if w.offset >= f.declared_size { return 0 }
+    std.num.min(f.declared_size, MAX_FRAME_WINDOW_COST)
+}
+
+/// Total receive-window credit committed by incomplete frames across this connection.
+priv fn sess_incomplete_bytes(s: Session, o: Origin) -> u64 {
+    let total = 0u64
+    for v in s.serves {
+        for w in v.writers { total = total.saturating_add(sess_mid_frame_cost(w, o)) }
+    }
+    total
+}
+
+/// Whether starting a frame of `frame_size` stays within the connection's incomplete-frame cap.
+/// Always permits starting when no other frame is mid-flight so huge single frames can stream.
+priv fn sess_can_start_frame(mid_bytes: u64, frame_size: u64, mid_cap: u64) -> bool {
+    let cost = std.num.min(frame_size, MAX_FRAME_WINDOW_COST)
+    cost == 0 || mid_bytes == 0 || mid_bytes.saturating_add(cost) <= mid_cap
+}
+
+/// Whether a writer can make progress without exceeding the connection's incomplete-frame cap.
+priv fn sess_writer_runnable(w: Writer, o: Origin, mid_bytes: u64, mid_cap: u64) -> bool {
+    if w.blocked { return false }
+    if w.head_at < w.head.len() { return true }
+    let .Some(g) = o.group(w.item.group) else { return false }
+    if g.state == .Aborted { return true }
+    if w.frame >= sess_frames(w, g) { return sess_closed(w, g) }
+    let f = g.frames[w.frame]
+    if !w.sized { return sess_can_start_frame(mid_bytes, f.declared_size, mid_cap) }
+    w.offset < f.received || w.offset == f.declared_size
+}
+
+/// Whether a queued group may open a stream without exceeding the incomplete-frame cap.
+priv fn sess_can_open_group(v: Serve, item: Item, o: Origin, mid_bytes: u64, mid_cap: u64) -> bool {
+    let .Some(g) = o.group(item.group) else { return false }
+    let first = if item.frame > 0 { item.frame } else if v.lite07 { l7_first_frame(v.ranges, item.key) } else { 0 }
+    if first < g.frames.len() { return sess_can_start_frame(mid_bytes, g.frames[first].declared_size, mid_cap) }
+    mid_bytes < mid_cap || g.state != .Receiving
+}
+
 /// Only a write with room can free a slot by finishing a trailer.
-priv fn sess_pick_write(s: Session, o: Origin, cap: u64) -> Option<Pick> {
+priv fn sess_pick_write(s: Session, o: Origin, cap: u64, mid_cap: u64) -> Option<Pick> {
     let available = sess_writer_count(s) < cap
     if (!available || s.uni_blocked) && sess_credit_trailer(s) is .Some(p) { return .Some(p) }
-    sess_pick_priority(s, o, available)
+    sess_pick_priority(s, o, available, mid_cap)
 }
 
 /// Reclamation needs the highest runnable priority even when a trailer is queued.
-priv fn sess_pick(s: Session, o: Origin, cap: u64) -> Option<Pick> {
-    sess_pick_priority(s, o, sess_writer_count(s) < cap)
+priv fn sess_pick(s: Session, o: Origin, cap: u64, mid_cap: u64) -> Option<Pick> {
+    sess_pick_priority(s, o, sess_writer_count(s) < cap, mid_cap)
 }
 
-priv fn sess_pick_priority(s: Session, o: Origin, available: bool) -> Option<Pick> {
-    let best: Option<Pick> = .None
-    for vi in 0..s.serves.len() {
-        if best is .Some(b) {
-            let (p, q) = (s.serves[vi].opts.priority, s.serves[b.serve].opts.priority)
-            if p < q || (p == q && s.serves[vi].turn >= s.serves[b.serve].turn) { continue }
+/// Highest effective priority of a subscription with no writers that can open a group now.
+priv fn sess_waiting_peer_priority(s: Session, o: Origin, mid_bytes: u64, mid_cap: u64) -> Option<i8> {
+    let best: Option<i8> = .None
+    for v in s.serves {
+        if !v.ok_sent || !v.writers.is_empty() || v.queue.is_empty() { continue }
+        if best is .Some(b) && v.opts.priority <= b { continue }
+        for item in v.queue {
+            let p = sess_rank(v, item.key).priority
+            if best is .Some(b) && p <= b { continue }
+            if sess_can_open_group(v, item, o, mid_bytes, mid_cap) {
+                best = .Some(p)
+                if p == v.opts.priority { break }
+            }
         }
-        if sess_pick_group(s, vi, o, available) is .Some(p) { best = .Some(p) }
     }
     best
 }
 
-priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool) -> Option<Pick> {
+priv fn sess_prio_slot(priority: i8) -> u64 { (priority.to_i64() + 128).to_u64() }
+
+/// Incomplete-frame credit held by a stalled writer, optionally restricted
+/// to writers whose stall grace has elapsed by `mature_at`.
+priv fn sess_writer_stalled_cost(w: Writer, o: Origin, mature_at: Option<u64>) -> u64 {
+    let cost = sess_mid_frame_cost(w, o)
+    if cost == 0 || sess_writer_runnable(w, o, 0, std.u64.MAX) { return 0 }
+    if mature_at is .Some(now_ns) {
+        let .Some(at) = w.mid_stalled_since else { return 0 }
+        if now_ns < at.saturating_add(MEDIA_STALL_NS) { return 0 }
+    }
+    cost
+}
+
+/// Incomplete-frame credit left in `base_mid` after reclaiming all stalled
+/// writers eligible to yield to a blocked item on `v` with `rank`.
+priv fn sess_mid_after_reclaim(
+    v: Serve,
+    o: Origin,
+    rank: Rank,
+    base_mid: u64,
+    stalled_le: view [u64; 256],
+    serve_stalled: bool,
+    mature_at: Option<u64>,
+) -> Option<u64> {
+    let credit = stalled_le[sess_prio_slot(rank.priority)]
+    if credit == 0 { return .None }
+    let ineligible = 0u64
+    if serve_stalled {
+        for w in v.writers {
+            let cost = sess_writer_stalled_cost(w, o, mature_at)
+            if cost == 0 { continue }
+            let wr = sess_rank(v, w.item.key)
+            if wr.priority <= rank.priority && !sess_outranks(rank, wr) {
+                ineligible = ineligible.saturating_add(cost)
+            }
+        }
+    }
+    let reclaimable = credit.saturating_sub(ineligible)
+    if reclaimable == 0 { return .None }
+    .Some(base_mid.saturating_sub(reclaimable))
+}
+
+/// Highest-ranked ready work of `vi` that is blocked by `mid_cap` and can start
+/// once stalled writers eligible to yield to it are reclaimed from `base_mid`.
+priv fn sess_blocked_rank(
+    s: Session,
+    vi: u64,
+    o: Origin,
+    available: bool,
+    mid_bytes: u64,
+    base_mid: u64,
+    mid_cap: u64,
+    stalled_le: view [u64; 256],
+    mature_at: Option<u64>,
+) -> Option<Rank> {
+    let serve_stalled = for w in s.serves[vi].writers {
+        if sess_writer_stalled_cost(w, o, mature_at) > 0 { break true }
+    } else { false }
+    let best: Option<Rank> = .None
+    for w in s.serves[vi].writers {
+        if !sess_writer_runnable(w, o, mid_bytes, std.u64.MAX) || sess_writer_runnable(w, o, mid_bytes, mid_cap) { continue }
+        let rank = sess_rank(s.serves[vi], w.item.key)
+        if best is .Some(b) && !sess_outranks(rank, b) { continue }
+        let .Some(after_mid) = sess_mid_after_reclaim(s.serves[vi], o, rank, base_mid, stalled_le, serve_stalled, mature_at) else { continue }
+        if !sess_writer_runnable(w, o, after_mid, mid_cap) { continue }
+        best = .Some(rank)
+    }
+    if s.serves[vi].ok_sent && !s.uni_blocked && !s.going_away && available {
+        for item in s.serves[vi].queue {
+            if !sess_can_open_group(s.serves[vi], item, o, mid_bytes, std.u64.MAX)
+                || sess_can_open_group(s.serves[vi], item, o, mid_bytes, mid_cap) { continue }
+            let rank = sess_rank(s.serves[vi], item.key)
+            if best is .Some(b) && !sess_outranks(rank, b) { continue }
+            let .Some(after_mid) = sess_mid_after_reclaim(s.serves[vi], o, rank, base_mid, stalled_le, serve_stalled, mature_at) else { continue }
+            if !sess_can_open_group(s.serves[vi], item, o, after_mid, mid_cap) { continue }
+            best = .Some(rank)
+        }
+    }
+    best
+}
+
+priv fn sess_pick_priority(s: Session, o: Origin, available: bool, mid_cap: u64) -> Option<Pick> {
+    let mid_bytes = sess_incomplete_bytes(s, o)
+    let waiting_peer: Option<i8> = if available && !s.uni_blocked && !s.going_away && s.serves.len() > 1 {
+        sess_waiting_peer_priority(s, o, mid_bytes, mid_cap)
+    } else { .None }
+    let best: Option<Pick> = .None
+    let best_priority: i8 = -128
+    let best_mid = false
+    for vi in 0..s.serves.len() {
+        let .Some((p, priority, is_mid)) = sess_pick_group(s, vi, o, available, mid_bytes, mid_cap, waiting_peer) else { continue }
+        if best is .Some(b) {
+            if priority < best_priority { continue }
+            if priority == best_priority {
+                if best_mid && !is_mid { continue }
+                if best_mid == is_mid && s.serves[vi].turn >= s.serves[b.serve].turn { continue }
+            }
+        }
+        best = .Some(p)
+        best_priority = priority
+        best_mid = is_mid
+    }
+    best
+}
+
+priv fn sess_pick_group(s: Session, vi: u64, o: Origin, available: bool, mid_bytes: u64, mid_cap: u64, waiting_peer: Option<i8>) -> Option<(Pick, i8, bool)> {
     let best: Option<Pick> = .None
     let top = Rank { priority: 0, key: 0 }
+    let best_mid: Option<Pick> = .None
+    let mid_top = Rank { priority: 0, key: 0 }
     for i in 0..s.serves[vi].writers.len() {
-        let rank = sess_rank(s.serves[vi], s.serves[vi].writers[i].item.key)
-        if best.is_some() && !sess_outranks(rank, top) { continue }
-        if sess_can_write(s.serves[vi].writers[i], o) {
-            best = .Some(Pick { serve: vi, queued: false, index: i })
-            top = rank
+        let w = s.serves[vi].writers[i]
+        let rank = sess_rank(s.serves[vi], w.item.key)
+        if !sess_writer_runnable(w, o, mid_bytes, mid_cap) { continue }
+        if sess_mid_frame_cost(w, o) > 0 {
+            if best_mid.is_none() || sess_outranks(rank, mid_top) {
+                best_mid = .Some(Pick { serve: vi, queued: false, index: i })
+                mid_top = rank
+            }
         }
-    }
-    if !s.serves[vi].ok_sent || s.uni_blocked || s.going_away { return best }
-    if !available { return best }
-    if !s.serves[vi].writers.is_empty() {
-        for v in s.serves {
-            if v.ok_sent && v.writers.is_empty() && !v.queue.is_empty() && v.opts.priority >= s.serves[vi].opts.priority { return best }
-        }
-    }
-    for i in 0..s.serves[vi].queue.len() {
-        let rank = sess_rank(s.serves[vi], s.serves[vi].queue[i].key)
         if best.is_some() && !sess_outranks(rank, top) { continue }
-        best = .Some(Pick { serve: vi, queued: true, index: i })
+        best = .Some(Pick { serve: vi, queued: false, index: i })
         top = rank
     }
-    best
+    if s.serves[vi].ok_sent && !s.uni_blocked && !s.going_away && available {
+        let yield_prio: Option<i8> = if !s.serves[vi].writers.is_empty() { waiting_peer } else { .None }
+        if yield_prio is .None || (yield_prio is .Some(wp) && s.serves[vi].opts.priority > wp) {
+            for i in 0..s.serves[vi].queue.len() {
+                let item = s.serves[vi].queue[i]
+                let rank = sess_rank(s.serves[vi], item.key)
+                if yield_prio is .Some(wp) && wp >= rank.priority { continue }
+                if best.is_some() && !sess_outranks(rank, top) { continue }
+                if !sess_can_open_group(s.serves[vi], item, o, mid_bytes, mid_cap) { continue }
+                best = .Some(Pick { serve: vi, queued: true, index: i })
+                top = rank
+            }
+        }
+    }
+    if best_mid is .Some(mp) {
+        if best is .Some(bp) && top.priority > mid_top.priority { return .Some((bp, top.priority, false)) }
+        return .Some((mp, mid_top.priority, true))
+    }
+    if best is .Some(bp) { .Some((bp, top.priority, false)) } else { .None }
 }

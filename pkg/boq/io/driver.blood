@@ -51,7 +51,7 @@ priv fn media_cap(config: boq.NodeConfig, limits: bquic.Limits, role: boq.NodeRo
 pub struct RelayOptions {
     /// Forward each incoming stream as data arrives. A publisher may finish
     /// its last stream first, leaving earlier streams waiting for payload.
-    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS }
+    pub node: boq.NodeConfig = boq.NodeConfig { role: .Relay, max_active_writers: DEFAULT_UNI_STREAMS, unsent_target: .Some(65_536) }
     /// Overrides node.hop_id. If both are zero, listen picks a random identity.
     pub hop_id: u64 = 0
 }
@@ -128,10 +128,11 @@ pub fn Relay.take_events(mut r: Relay) -> Vec<boq.NodeEvent> { r.node.take_event
 
 /// Runs one turn. False means that shutdown has left no more events.
 pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     if r.stopped { return false }
     let until = time_limit(max_wait)
-    if r.runnable { let _ = r.node.pump(mut r.link, instant()) }
+    // The last turn ended with a pump. Another before the transport has sent
+    // what that wrote would only pile up more.
     let wait = poll_wait(r.node, r.runnable, until)
     let batch = ReadBatch {}
     for _ in 0..EVENT_BATCH {
@@ -169,7 +170,7 @@ pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
 /// Set stop with notify_all, then wake the relay. This discards application
 /// events each turn. Use step instead to inspect them.
 pub fn Relay.run_until(mut r: Relay, stop: std.sync.WaitFlag)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native } fails { bquic.io.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     while !stop.is_set() && r.step(std.time.seconds(30))? { let _ = r.take_events() }
 }
 

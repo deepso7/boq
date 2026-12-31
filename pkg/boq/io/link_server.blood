@@ -57,7 +57,7 @@ pub fn ServerLink.local_address(l: ServerLink) -> std.sys.SocketAddr { l.server.
 ///
 /// A client that agreed on a protocol which isn't supported is disconnected, and never heard of.
 pub fn ServerLink.next_within(mut l: ServerLink, limit: std.time.Duration) -> Option<ServerEvent>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, bquic.io.Native }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native }
     fails { bquic.io.Error } {
     let until = time_limit(limit)
     l.flush()
@@ -204,6 +204,11 @@ impl boq.Link for ServerLink {
         let .Some(c) = l.conns.get_view(conn) else { return 0 }
         let .Some(stats) = l.server.stats(c.id) else { return 0 }
         stats.send_buffered
+    }
+    fn conn_unsent(l: Self, conn: u64) -> u64 {
+        let .Some(c) = l.conns.get_view(conn) else { return 0 }
+        let .Some(stats) = l.server.stats(c.id) else { return 0 }
+        stats.send_buffered.saturating_sub(stats.in_flight)
     }
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
         let .Ok(s) = try server_stream(l, conn, id) else { return .None }

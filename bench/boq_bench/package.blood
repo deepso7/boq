@@ -7,12 +7,12 @@ Package {
         Dep { name: "boq.io", caps: [.Fs, .Net, .Clock, .Random] }
         Dep {
             name: "bquic"
-            source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic" }
+            source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.1", path: "pkg/bquic" }
             caps: [.Fs]
         }
         Dep {
             name: "bquic.io"
-            source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.3.0", path: "pkg/bquic/io" }
+            source: .Git { url: "https://github.com/deepso7/bquic", tag: "v0.4.1", path: "pkg/bquic/io" }
             caps: [.Fs, .Net, .Clock, .Random]
             allow_ffi: true
         }

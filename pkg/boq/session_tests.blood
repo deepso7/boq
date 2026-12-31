@@ -956,6 +956,46 @@ test "a stalled media writer leaves room for another subscription reply" {
     assert sim_count(s, 1, { e => e is .FrameReceived { size: 65_536, .. } }) == 1
 }
 
+/// A publisher that wants at most 16 KiB unsent. Nothing has left yet of a group of 48 KiB.
+priv fn sim_backlog() -> Sim fails { PathError, NodeError, OriginError, NotFound } {
+    let s = sim_pair()
+    s.nodes[0].config.unsent_target = .Some(16_384)
+    s.nodes[0].config.peer_tick_budget = 16_384
+    let a = sim_publish(mut s, 0, "a")?
+    let _ = sim_subscribe(mut s, 1, 0, "a", VIDEO)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let _ = sim_group(mut s, 0, a, 1, ["x".repeat(49_152)])?
+    sim_run(mut s)?
+    s.link.at = 0
+    move s
+}
+
+test "media waits in the origin while the transport has a backlog, and follows as that is sent" {
+    let s = sim_backlog()?
+    assert s.link.conn_unsent(0) == 16_384
+    s.link.conns[0].paused = false
+    // One look a millisecond, well within the time that media may be held.
+    sim_wait(mut s, 1)?
+    sim_wait(mut s, 1)?
+    assert sim_count(s, 1, { e => e is .FrameReceived { size: 49_152, .. } }) == 1
+    assert s.link.resets.is_empty()
+}
+
+test "a backlog that the peer holds up keeps media back only briefly" {
+    let s = sim_backlog()?
+    sim_wait(mut s, 9)?
+    s.link.at = 0
+    assert s.link.conn_unsent(0) == 16_384
+    sim_wait(mut s, 1)?
+    s.link.at = 0
+    assert s.link.conn_unsent(0) > 49_152
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_count(s, 1, { e => e is .FrameReceived { size: 49_152, .. } }) == 1
+    assert s.link.resets.is_empty()
+}
+
 /// Whether every frame in the events can be read right now.
 priv fn frames_readable(n: Node, events: Vec<NodeEvent>) -> bool {
     for e in events {

@@ -10,8 +10,8 @@ WebTransport and relay authorization are unsupported. Anyone who can reach a `bo
 
 ## Setup
 
-You need Blood 0.0.26, Clang 16 or later, and Git. Blood fetches both QUIC packages directly from
-[deepso7/bquic v0.3.0](https://github.com/deepso7/bquic/releases/tag/v0.3.0) using the commit pinned in `package.lock`.
+You need Blood 0.0.28, Clang 16 or later, and Git. Blood fetches both QUIC packages directly from
+[deepso7/bquic v0.4.1](https://github.com/deepso7/bquic/releases/tag/v0.4.1) using the commit pinned in `package.lock`.
 
 ```sh
 blood pkg fetch
@@ -92,6 +92,22 @@ tail -f app.log | ./boq publish relay.example.com:4443 logs/app lines
 A relay subscribes to a track once, however many subscribers it has, and only while it has any. New subscribers start
 at the latest group. When one falls behind, the oldest groups are dropped, so that it stays live.
 
+When a publisher finishes a track and then disconnects or withdraws the broadcast, existing subscribers
+have up to five seconds to receive queued groups, subject to the usual cache limits. Another publisher
+can reuse the path immediately. Tracks without an explicit end are cancelled on disconnect.
+
+### Relay flow control
+
+The relay keeps media in the shared origin while a subscriber has at least 64 KiB waiting to be sent.
+This pause lasts at most 10 ms per backlog. Set `RelayOptions.node.unsent_target` to `.None` to disable it.
+Custom `Link` implementations must implement `conn_unsent`, an estimate of bytes still waiting to go on the wire.
+
+To keep partial frames from filling a subscriber’s receive window, the scheduler prefers finishing a frame
+before starting another at the same priority. `NodeConfig.max_incomplete_frame_bytes` defaults to 1.5 MiB
+per connection. Each open frame counts up to 1 MiB, and a single larger frame can always start on its own.
+
+With bquic v0.4.1, callers of `Relay.step`, `Relay.run_until` and `ServerLink.next_within` need `std.sys.Random`.
+
 ## Interoperability
 
 `./scripts/interop.sh` runs upstream's `moq-relay` and `clock` example against `boq` over QUIC on localhost. It passes
@@ -119,18 +135,17 @@ from `.repos/moq`, `MOQ_REPO` or a fresh clone. `KEEP_LOGS=1` keeps the logs of 
 
 See [in-memory fanout](bench/FANOUT.md) for separate publisher and reader measurements against MoQ’s Rattle implementation.
 
-All results below were measured on `mito` with `boq` at `9f3d381` over `moq-lite-07`.
+We measured both relays on `mito` with `boq` at `16a4671` over `moq-lite-07`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks-mito-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/benchmarks-mito-light.png">
-  <img alt="boq vs moq-relay Linux benchmarks (6-run average)" src="docs/benchmarks-mito-light.png">
+  <img alt="boq vs moq-relay Linux benchmarks (5-run average)" src="docs/benchmarks-mito-light.png">
 </picture>
 
-With identical Rust clients, `boq` used less relay CPU time and peak RSS in every lossless comparison.
-At the same paced fanout, it used **45–58% less CPU time** and **41–42% less peak RSS**.
-With eight subscribers and no pacing, `boq` delivered **726 MB/s** versus **1,279 MB/s** for `moq-relay`,
-using **28% less CPU time** and **39% less peak RSS**.
+With identical Rust clients and paced fanout, `boq` used **47–57% less relay CPU time** and **42% less peak RSS** than `moq-relay`.
+With eight subscribers and no pacing, `boq` delivered **698 MB/s** versus **1,308 MB/s** for `moq-relay`,
+using **25% less CPU time**. Peak RSS was **79.6 MiB** for `boq` and **78.7 MiB** for `moq-relay`.
 
 `boq relay` currently runs on one thread via `bquic.io.listen`. `moq-relay` uses multithreaded Tokio across all eight vCPUs.
 
@@ -141,15 +156,20 @@ running Ubuntu 26.04.1 (Linux 7.0.0). Clients used `moq-lite-07` over raw QUIC o
 
 | Relay | Release build | Binary | Idle threads | Idle peak RSS (3-start mean) |
 |---|---|---:|---:|---:|
-| `boq` | `9f3d381`, Blood 0.0.26, `bquic` v0.3.0 | 3.24 MiB | 1 | 4.27 MiB |
-| `moq-relay` 0.22.7 | `moq-dev/moq` at `e19ea321`, Rust 1.98.1 | 35.30 MiB | 20 | 15.04 MiB |
+| `boq` | `16a4671`, Blood 0.0.26, `bquic` v0.3.0 | 3.25 MiB | 1 | 4.38 MiB |
+| `moq-relay` 0.22.7 | `moq-dev/moq` at `e19ea321`, Rust 1.98.1 | 35.30 MiB | 20 | 15.06 MiB |
 
 Paths read **publisher → relay → subscriber**. Comparing R→B→R with R→R→R changes only the relay.
 B→B→B measures the full pure-Blood stack, including both clients.
 
-Each configuration ran in six interleaved rounds. The 210 runs that passed the contention checks had no relay crashes
-or UDP buffer drops. Tables show **six-run arithmetic means**. Every tabulated run delivered every frame.
-The large-keyframe exception is reported separately.
+We ran 35 configurations in interleaved rounds, rotating the order of the relay and client combinations.
+The tables show **five-run arithmetic means** from the first five complete rounds. We excluded an incomplete
+sixth round because of sustained CPU contention on the host. We retried 23 attempts in the first five rounds
+based on host load or CPU steal time, independently of delivery and throughput.
+
+All 175 accepted runs delivered all 427,180 expected frames, with no relay crashes or UDP buffer drops.
+The tables show selected paths. B→R→B and paced B→B→B also contributed to the delivery totals.
+
 MB/s is aggregate payload throughput across N subscribers. One-way latency averages each subscriber's per-run
 percentiles. GNU `time -v` measured relay CPU (user + system) and peak RSS (KiB ÷ 1,024).
 
@@ -159,12 +179,12 @@ The publisher sent 960 × 32 KiB frames, one every 4 ms.
 
 | N | Path | MB/s | Relay CPU (s) | Peak RSS (MiB) | p50 (µs) | p99 (µs) |
 |---:|---|---:|---:|---:|---:|---:|
-| 1 | R→B→R | 8.20 | 0.172 | 35.2 | 482 | 798 |
-| 1 | R→R→R | 8.20 | 0.310 | 60.3 | 558 | 965 |
-| 4 | R→B→R | 32.81 | 0.298 | 35.6 | 522 | 841 |
-| 4 | R→R→R | 32.81 | 0.712 | 60.2 | 551 | 989 |
-| 8 | R→B→R | 65.62 | 0.477 | 36.1 | 638 | 1,119 |
-| 8 | R→R→R | 65.62 | 1.050 | 60.8 | 611 | 1,098 |
+| 1 | R→B→R | 8.20 | 0.150 | 35.2 | 431 | 778 |
+| 1 | R→R→R | 8.20 | 0.282 | 61.0 | 513 | 884 |
+| 4 | R→B→R | 32.81 | 0.290 | 35.6 | 499 | 849 |
+| 4 | R→R→R | 32.81 | 0.640 | 61.2 | 514 | 932 |
+| 8 | R→B→R | 65.62 | 0.452 | 36.0 | 599 | 965 |
+| 8 | R→R→R | 65.60 | 1.048 | 61.7 | 568 | 1,031 |
 
 ### Real-time latency and group churn
 
@@ -174,18 +194,15 @@ A reported 0 ms means CPU time fell below the timer’s resolution.
 
 | Workload | Path | p50 (µs) | p99 (µs) | MB/s | Relay CPU (ms) | Peak RSS (MiB) |
 |---|---|---:|---:|---:|---:|---:|
-| D · 200 fps | R→B→R | 393 | 824 | 0.82 | 33 | 5.9 |
-| D · 200 fps | R→R→R | 458 | 883 | 0.82 | 75 | 28.5 |
-| D · 200 fps | B→B→B | 253 | 408 | 0.82 | 37 | 5.9 |
-| E · unpaced | R→B→R | 7,211 | 10,114 | 53.43 | 0 | 5.9 |
-| E · unpaced | R→R→R | 16,679 | 18,679 | 28.85 | 30 | 32.4 |
-| E · unpaced | B→B→B | 57 | 235 | 73.38 | 0 | 5.5 |
-| E · 1 ms | R→B→R | 393 | 769 | 1.03 | 33 | 5.2 |
-| E · 1 ms | R→R→R | 514 | 769 | 1.03 | 107 | 29.0 |
-| E · 1 ms | B→B→B | 163 | 743 | 1.03 | 40 | 5.3 |
-
-At 1 ms intervals, B→B→B recorded p99 latencies of 1,490 and 1,743 µs in two runs.
-The other four ranged from 285 to 317 µs.
+| D · 200 fps | R→B→R | 346 | 814 | 0.82 | 26 | 5.9 |
+| D · 200 fps | R→R→R | 407 | 810 | 0.82 | 66 | 28.6 |
+| D · 200 fps | B→B→B | 220 | 509 | 0.82 | 26 | 6.0 |
+| E · unpaced | R→B→R | 7,714 | 10,516 | 50.15 | 2 | 5.8 |
+| E · unpaced | R→R→R | 16,096 | 18,059 | 29.93 | 30 | 32.3 |
+| E · unpaced | B→B→B | 52 | 261 | 77.78 | 0 | 5.5 |
+| E · 1 ms | R→B→R | 343 | 543 | 1.03 | 26 | 5.2 |
+| E · 1 ms | R→R→R | 414 | 738 | 1.03 | 84 | 29.0 |
+| E · 1 ms | B→B→B | 123 | 317 | 1.03 | 28 | 5.2 |
 
 ### Unpaced throughput
 
@@ -193,27 +210,29 @@ A sent 100 MiB in 1,600 × 64 KiB frames. C used the same 30 MiB as Cp without p
 
 | Workload | N | Path | MB/s | Relay CPU (s) | Peak RSS (MiB) |
 |---|---:|---|---:|---:|---:|
-| A · bulk | 1 | R→B→R | 390 | 0.263 | 74.8 |
-| A · bulk | 1 | R→R→R | 513 | 0.368 | 167.9 |
-| A · bulk | 1 | B→B→B | 436 | 0.202 | 42.9 |
-| C · fanout | 1 | R→B→R | 347 | 0.087 | 48.6 |
-| C · fanout | 1 | R→R→R | 453 | 0.128 | 74.4 |
-| C · fanout | 1 | B→B→B | 376 | 0.065 | 35.7 |
-| C · fanout | 4 | R→B→R | 631 | 0.197 | 47.3 |
-| C · fanout | 4 | R→R→R | 1,003 | 0.288 | 76.4 |
-| C · fanout | 4 | B→B→B | 805 | 0.150 | 36.2 |
-| C · fanout | 8 | R→B→R | 726 | 0.350 | 47.8 |
-| C · fanout | 8 | R→R→R | 1,279 | 0.488 | 78.7 |
-| C · fanout | 8 | B→B→B | 762 | 0.330 | 63.0 |
-
-With eight subscribers, the full Blood stack averaged **762 MB/s**.
+| A · bulk | 1 | R→B→R | 415 | 0.252 | 69.3 |
+| A · bulk | 1 | R→R→R | 541 | 0.354 | 168.5 |
+| A · bulk | 1 | B→B→B | 462 | 0.184 | 38.4 |
+| C · fanout | 1 | R→B→R | 356 | 0.084 | 48.9 |
+| C · fanout | 1 | R→R→R | 488 | 0.122 | 75.2 |
+| C · fanout | 1 | B→B→B | 387 | 0.062 | 36.2 |
+| C · fanout | 4 | R→B→R | 608 | 0.200 | 54.0 |
+| C · fanout | 4 | R→R→R | 1,103 | 0.284 | 76.7 |
+| C · fanout | 4 | B→B→B | 783 | 0.158 | 36.8 |
+| C · fanout | 8 | R→B→R | 698 | 0.362 | 79.6 |
+| C · fanout | 8 | R→R→R | 1,308 | 0.480 | 78.7 |
+| C · fanout | 8 | B→B→B | 729 | 0.348 | 88.2 |
 
 ### Large keyframes (B)
 
-With 64 × 512 KiB keyframes (32 MiB), R→R→R and B→B→B both completed **6/6 runs** with **100% delivery**.
-B→B→B averaged **399 MB/s**. R→B→R completed **5/6 runs** and delivered **383/384 frames (99.7%)**.
-In round 5, the Rust subscriber logged `group 7: old` and received 63 of 64 frames.
+The publisher sent 64 × 512 KiB frames (32 MiB) without pacing. Subscribers read continuously throughout the run.
+
+| Path | Complete runs | Frames delivered | MB/s | Relay CPU (s) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| R→B→R | 5/5 | 320/320 | 460 | 0.084 | 45.1 |
+| R→R→R | 5/5 | 320/320 | 575 | 0.110 | 61.5 |
+| B→B→B | 5/5 | 320/320 | 404 | 0.064 | 38.0 |
 
 **Reproducing.** Build the [Blood benchmark clients](bench/boq_bench) with `blood build --release bench/boq_bench`.
-Use `9f3d381` and pass `--version lite-07` to the Blood relay and clients. Start the relay, then run `subscribe`
+Use `16a4671` and pass `--version lite-07` to the Blood relay and clients. Start the relay, then run `subscribe`
 once per subscriber before starting `publish` with the workload above. The R paths also require the Rust benchmark clients.
