@@ -1337,3 +1337,80 @@ test "relay trims after removing the only unacknowledged range and ignores outst
     sim_run(mut s)?
     assert s.nodes[0].origin().charged == 240
 }
+
+test "lite-07 relay tells a later reader which settled groups it no longer has" {
+    let s = sim_middle07()?
+    s.nodes[0].config.track_history_target = .Some(120)
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    let (up, _) = upstream07_ask(mut s)?
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(0), largest: largest07(12) }])?, false)?
+    let seen: u64 = 0
+    // Out of order, and 4 is still on its way.
+    for key in [1u64, 0, 3, 2, 5, 6, 7, 8, 9, 10, 11, 12] {
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, key, ["0123456789abcdef"], true)?, true)?
+        sim_run(mut s)?
+        seen += hear07_groups(mut s, 1, 8, seen)?.len()
+        sim_run(mut s)?
+    }
+    let track = s.nodes[0].sessions[1].serves[0].track
+    let first = s.nodes[0].origin().groups_in_range(track, .None, .None)[0]
+    let kept = if s.nodes[0].origin().group(first) is .Some(g) { g.key } else { fail NotFound {} }
+    assert kept > 5 && kept <= 12
+    let late = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, late)?
+    assert said == [.Start { range_id: 0, start: .Some(0), largest: largest07(12) }, .Drop { start: 0, end: 4 }, .Drop { start: 5, end: kept }]
+    let got = [g.0 for g in hear07_groups(mut s, 1, 8, seen)?]
+    seen += got.len()
+    got.sort()
+    assert got == [key for key in kept..13]
+    sim_run(mut s)?
+    // Both get the group that was missing, and a third reader finds it between the others.
+    let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, 4, ["x"], true)?, true)?
+    sim_run(mut s)?
+    assert [g.0 for g in hear07_groups(mut s, 1, 8, seen)?] == [4, 4]
+    // It took the room of the oldest one.
+    assert s.nodes[0].origin().groups_in_range(track, .Some(4), .Some(4)).len() == 1
+    assert s.nodes[0].origin().groups_in_range(track, .Some(5), .Some(kept)).is_empty()
+    assert s.nodes[0].origin().groups_in_range(track, .Some(kept + 1), .Some(kept + 1)).len() == 1
+    let third = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(2, "a", [SubRange07 { start: position07(2, 0) }])?, false)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, third)?
+    assert said == [.Start { range_id: 0, start: .Some(4), largest: largest07(12) }, .Drop { start: 5, end: kept + 1 }]
+    let (again, _) = hear07_replies07(mut s, late)?
+    assert again.is_empty() && s.nodes[0].sessions[0].recvs.len() == 1
+}
+
+test "lite-07 relay starts a later reader past the settled groups it forgot" {
+    let s = sim_middle07()?
+    s.nodes[0].config.track_history_target = .Some(120)
+    let _ = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    let (up, _) = upstream07_ask(mut s)?
+    let last = (MAX_SPANS + 9) * 2
+    sim_add(mut s, 9, 0, up, wire07_replies([.Start { range_id: 0, start: .Some(0), largest: largest07(last) }])?, false)?
+    let seen: u64 = 0
+    for i in 0..MAX_SPANS + 10 {
+        let _ = sim_say(mut s, 9, 0, .Uni, wire07_group(0, i * 2, ["0123456789abcdef"], true)?, true)?
+        sim_run(mut s)?
+        seen += hear07_groups(mut s, 1, 8, seen)?.len()
+        sim_run(mut s)?
+    }
+    assert s.nodes[0].sessions[0].recvs[0].settled.overflowed
+    let known = s.nodes[0].sessions[0].recvs[0].settled.spans[0].start
+    assert known == 20
+    let track = s.nodes[0].sessions[1].serves[0].track
+    let settled = s.nodes[0].sessions[0].recvs[0].settled
+    assert l7_known_start(s.nodes[0].origin(), track, settled, .Some(last), 0, .Some(10)).is_none()
+    let late = sim_say(mut s, 8, 1, .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: position07(0, 0) }])?, false)?
+    sim_run(mut s)?
+    let (said, _) = hear07_replies07(mut s, late)?
+    assert said[0] == .Start { range_id: 0, start: .Some(known), largest: largest07(last) }
+    let got = [g.0 for g in hear07_groups(mut s, 1, 8, seen)?]
+    assert said.len() - 1 + got.len() == MAX_SPANS
+    for i in 1..said.len() { assert said[i] == .Drop { start: known + (i - 1) * 2, end: known + (i - 1) * 2 + 1 } }
+    assert !s.nodes[0].sessions[1].refused && s.nodes[0].sessions[1].serves[1].named.spans.len() <= MAX_SPANS
+    // With an older group retained, never announce a floor above the cached group.
+    let first = got[0]
+    let spans = Spans07 { overflowed: true, spans: [W07Span { start: last + 1, end: last + 2 }] }
+    assert l7_known_start(s.nodes[0].origin(), track, spans, .Some(last), first, .Some(first)) == .Some(first)
+}
