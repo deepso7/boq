@@ -333,26 +333,32 @@ priv fn sim_deliver(mut s: Sim, conn: u64, to: u64, e: FlEvent) {
     }
 }
 
+/// Runs one pump-and-deliver round across all nodes. Returns whether anything moved.
+priv fn sim_step(mut s: Sim) -> bool {
+    let busy = false
+    for i in 0..s.nodes.len() {
+        s.link.at = i
+        if s.nodes[i].pump(mut s.link, sim_time(s)) { busy = true }
+        // As in Client.take_events.
+        if s.nodes[i].has_held_group() { busy = true }
+        s.logs[i].append_move(s.nodes[i].take_events())
+    }
+    for conn in 0..s.link.conns.len() {
+        for (to, e) in fl_take_events(mut s.link, conn) {
+            busy = true
+            sim_deliver(mut s, conn, to, e)
+        }
+    }
+    // A read releases transport bytes, as if an ACK reached the sender.
+    let moved = busy || s.link.acked
+    s.link.acked = false
+    moved
+}
+
 /// Runs until nothing moves, without letting time pass. Fails if that never comes.
 priv fn sim_run(mut s: Sim) fails { NotFound } {
     for _ in 0..20_000 {
-        let busy = false
-        for i in 0..s.nodes.len() {
-            s.link.at = i
-            if s.nodes[i].pump(mut s.link, sim_time(s)) { busy = true }
-            // As in Client.take_events.
-            if s.nodes[i].has_held_group() { busy = true }
-            s.logs[i].append_move(s.nodes[i].take_events())
-        }
-        for conn in 0..s.link.conns.len() {
-            for (to, e) in fl_take_events(mut s.link, conn) {
-                busy = true
-                sim_deliver(mut s, conn, to, e)
-            }
-        }
-        // A read releases transport bytes, as if an ACK reached the sender.
-        if !busy && !s.link.acked { return }
-        s.link.acked = false
+        if !sim_step(mut s) { return }
     }
     fail NotFound {}
 }
