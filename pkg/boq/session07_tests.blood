@@ -2135,3 +2135,103 @@ test "lite-07 freshly stalled writer gets its own stall grace instead of inherit
     assert sim_frames(s, 1, q_sub) == ["1:$q_payload"]
     assert s.nodes[0].next_deadline(sim_time(s)).is_none()
 }
+
+test "lite-07 reclaimed room follows a group across disjoint ranges" {
+    for delayed in [false, true] { check_reclaimed_ranges(delayed)? }
+}
+
+priv fn check_reclaimed_ranges(delayed: bool) fails { PathError, OriginError, CodecError, LinkError, NotFound } {
+    let s = sim_solo07(NodeConfig { write_chunk_bytes: 256 })?
+    let (track, _) = sim_serve07(mut s, [
+        SubRange07 { priority: 8, start: position07(5, 0), end: position07(5, 1) },
+        SubRange07 { priority: 8, start: position07(5, 2) },
+    ])?
+    let low = sim_publish(mut s, 0, "low")?
+    let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(5, "low", [SubRange07 { priority: 0, start: position07(1, 0) }])?, false)?
+    for key in 1..3u64 {
+        let _ = sim_group(mut s, 0, low, key, ["x".repeat(1024)])?
+        sim_run(mut s)?
+    }
+    // Reclaiming one low-priority stream leaves the other above the soft share.
+    s.link.at = 0
+    s.nodes[0].config.media_send_cap = .Some(s.link.conn_send_buffered(0))
+    s.nodes[0].config.fanout_send_budget = .Some(256)
+    let id = s.nodes[0].begin_group(track, 5, sim_time(s))?
+    let _ = s.nodes[0].publish_frame(id, "a")?
+    if delayed {
+        origin_close_group(mut s.nodes[0].origin, id)?
+    } else {
+        let _ = s.nodes[0].publish_frame(id, "gap")?
+        let _ = s.nodes[0].publish_frame(id, "c")?
+        s.nodes[0].finish_group(id)?
+    }
+    sim_run(mut s)?
+    sim_wait(mut s, 250)?
+    assert sim_resets(s, 0, 0).len() == 1
+    if delayed {
+        assert s.nodes[0].sessions[0].serves[0].partial.len() == 1
+        // A short replay only repeats frame 0. Neither its header nor its
+        // incomplete FIN should open a stream for frame 2.
+        origin_reopen_group(mut s.nodes[0].origin, id)
+        node_offer(mut s.nodes[0], track, id, 5, sim_time(s))
+        sim_run(mut s)?
+        origin_close_group(mut s.nodes[0].origin, id)?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].serves[0].partial.len() == 1
+        assert s.nodes[0].sessions[0].reclaimed_for.is_some()
+        // The third stream reaches the requested frame.
+        origin_reopen_group(mut s.nodes[0].origin, id)
+        node_offer(mut s.nodes[0], track, id, 5, sim_time(s))
+        let _ = s.nodes[0].publish_frame(id, "gap")?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].serves[0].partial.len() == 1
+        let _ = s.nodes[0].publish_frame(id, "c")?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].serves[0].writers.len() == 1
+        s.nodes[0].finish_group(id)?
+        sim_run(mut s)?
+    }
+    let got = hear07_groups(mut s, 0, 9, 2)?
+    assert got.len() == 2
+    assert got[0].1.view_of() == wire07_group(4, 5, ["a"], false)?.view_of()
+    let want = wire07_uni(.Group, GroupHeader07 { subscribe_id: 4, group_key: 5, frame_start: 2 })?
+    encode_frame_header07(mut want, 1, .None, .None)?
+    want.push_str("c")
+    encode_group_end07(mut want, 1)
+    assert got[1].1.view_of() == want.view_of()
+    assert s.nodes[0].sessions[0].reclaimed_for.is_none()
+}
+
+test "lite-07 goaway drains existing writers without starting a pending range" {
+    for partial in [true, false] {
+        let s = sim_solo07(NodeConfig {})?
+        let (track, _) = sim_serve07(mut s, [
+            SubRange07 { start: position07(5, 0), end: position07(5, 2) },
+            SubRange07 { start: position07(5, 3) },
+        ])?
+        let id = s.nodes[0].begin_group(track, 5, sim_time(s))?
+        let _ = s.nodes[0].publish_frame(id, "a")?
+        if partial {
+            let _ = s.nodes[0].publish_frame(id, "b")?
+            origin_close_group(mut s.nodes[0].origin, id)?
+        }
+        sim_run(mut s)?
+        let away = wire07_bidi(.Goaway, Goaway07 { uri: "https://b.example" })?
+        let _ = sim_say(mut s, 9, 0, .Bidi, away, true)?
+        sim_run(mut s)?
+        assert s.nodes[0].sessions[0].going_away
+        if partial {
+            origin_reopen_group(mut s.nodes[0].origin, id)
+        } else {
+            let _ = s.nodes[0].publish_frame(id, "b")?
+        }
+        let _ = s.nodes[0].publish_frame(id, "gap")?
+        let _ = s.nodes[0].publish_frame(id, "late")?
+        s.nodes[0].finish_group(id)?
+        sim_run(mut s)?
+        let got = hear07_groups(mut s, 0, 9, 0)?
+        assert got.len() == 1
+        assert got[0].1.view_of() == wire07_group(4, 5, ["a", "b"], false)?.view_of()
+        assert s.nodes[0].is_drained()
+    }
+}

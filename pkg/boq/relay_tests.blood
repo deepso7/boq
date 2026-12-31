@@ -759,3 +759,43 @@ test "lite-04 relay chain drains ended track when upstream relay withdraws befor
     sim_run(mut s)?
     assert sim_frames(s, 3, fresh_sub) == ["10:reused"]
 }
+
+test "relay shares the fanout budget among active subscribers only" {
+    let cfg = NodeConfig {
+        media_send_cap: .Some(65_536),
+        fanout_send_budget: .Some(131_072),
+        write_chunk_bytes: 16_384,
+        peer_tick_budget: 16_384,
+        ..RELAY
+    }
+    let (s, track) = sim_relay(cfg, 8)?
+    // 1 active subscriber alongside 7 idle peers still gets its full per-connection cap.
+    let _ = sim_join(mut s, 2, VIDEO)?
+    s.link.conns[1].paused = true
+    let big = "a".repeat(98_304)
+    let _ = sim_group(mut s, 1, track, 1, [big.clone()])?
+    sim_run(mut s)?
+    s.link.at = 0
+    assert s.link.conn_send_buffered(1) == 65_536
+    s.link.conns[1].paused = false
+    sim_run(mut s)?
+    assert sim_count(s, 2, { e => e is .GroupEnded { .. } }) == 1
+
+    // All 8 subscribers active and paused: aggregate buffering stays bounded by fanout_send_budget
+    // and every subscriber still gets at least its fair share (131_072 / 8 = 16_384).
+    for node in 3..10 { let _ = sim_join(mut s, node, VIDEO)? }
+    for conn in 1..9u64 { s.link.conns[conn].paused = true }
+    let _ = sim_group(mut s, 1, track, 2, [big.clone()])?
+    sim_run(mut s)?
+    s.link.at = 0
+    for conn in 1..9u64 {
+        let buf = s.link.conn_send_buffered(conn)
+        assert buf == 16_384
+    }
+    for conn in 1..9u64 { s.link.conns[conn].paused = false }
+    sim_run(mut s)?
+    for node in 2..10 {
+        assert sim_count(s, node, { e => e is .FrameReceived { size: 98_304, .. } }) >= 1
+    }
+    assert s.link.resets.is_empty()
+}

@@ -111,6 +111,8 @@ priv struct Partial07 {
     group: GroupId
     key: u64
     frame: u64
+    /// Next requested frame, refreshed whenever the ranges change.
+    waiting: Option<u64> = .None
 }
 
 priv struct Writer {
@@ -286,6 +288,8 @@ priv struct Session {
     media_blocked: bool = false
     /// Since when media_send_cap has left no room, in clock nanoseconds.
     media_full_since: Option<u64> = .None
+    /// Subscription and group allowed to use reclaimed capacity above the soft share.
+    reclaimed_for: Option<(u64, GroupId)> = .None
     /// Earliest stall timestamp among immature writers whose grace expiry can unblock ready media.
     mid_full_since: Option<u64> = .None
     /// Since when the transport has had more unsent media than unsent_target, in clock nanoseconds.

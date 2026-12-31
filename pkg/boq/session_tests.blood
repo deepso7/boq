@@ -1173,3 +1173,38 @@ test "a slow track that makes progress keeps its streams from a higher priority 
     assert s.link.resets.is_empty()
     assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == sub }) == 1
 }
+
+test "a soft fanout share cannot trigger media reclamation" {
+    let (s, b, sub) = sim_stalled(VIDEO, SubscribeUpdate { priority: 1, ..VIDEO }, false)?
+    s.nodes[0].config.write_chunk_bytes = 16_384
+    s.nodes[0].config.fanout_send_budget = .Some(49_152)
+    s.nodes[0].config.media_send_cap = .Some(65_536)
+    let _ = sim_group(mut s, 0, b, 1, ["urgent"])?
+    sim_wait(mut s, 300)?
+    assert s.link.resets.is_empty()
+    assert sim_frames(s, 1, sub).is_empty()
+    for x in mut s.link.conns[0].streams { x.held = false }
+    sim_run(mut s)?
+    assert sim_frames(s, 1, sub) == ["1:urgent"]
+    assert s.link.resets.is_empty()
+}
+
+test "urgent media uses reclaimed hard cap room above the fanout share" {
+    for size in [6u64, 20_000] {
+        let (s, b, sub) = sim_stalled(VIDEO, SubscribeUpdate { priority: 1, ..VIDEO }, true)?
+        s.nodes[0].config.write_chunk_bytes = 16_384
+        s.nodes[0].config.fanout_send_budget = .Some(16_384)
+        let _ = sim_group(mut s, 0, b, 1, ["y".repeat(size)])?
+        sim_wait(mut s, 250)?
+        assert sim_resets(s, 0, 0).len() == 1
+        assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == sub }) == 1
+        // The grant belongs only to the urgent group, not subsequent groups.
+        let _ = sim_group(mut s, 0, b, 2, ["next"])?
+        sim_wait(mut s, 300)?
+        assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == sub }) == 1
+        assert sim_resets(s, 0, 0).len() == 1
+        for x in mut s.link.conns[0].streams { x.held = false }
+        sim_run(mut s)?
+        assert sim_count(s, 1, { e => e is .GroupEnded { sub_id, .. } && sub_id == sub }) == 2
+    }
+}
