@@ -290,7 +290,9 @@ impl Link for FakeLink {
         .Some(l.kept.len() - 1)
     }
     fn write_kept(mut l: Self, conn: u64, id: u64, kept: u64, start: u64, len: u64) -> u64 fails { LinkError } {
-        assert l.kept[kept].users > 0
+        if kept >= l.kept.len() || l.kept[kept].users == 0 { fail .Unknown }
+        let size = l.kept[kept].data.len()
+        if start > size || len > size - start { fail .Unknown }
         let part = l.kept[kept].data.view_of()[start..start + len].to_vec()
         l.write(conn, id, part)?
     }

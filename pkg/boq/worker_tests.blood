@@ -456,6 +456,28 @@ test "a worker takes what another already has rather than its own waiting publis
 
 priv fn sim_share(mut s: Sim) { s.link.shares = true }
 
+test "the fake link refuses payloads and ranges that it doesn't have, as the real one does" {
+    let l = fl_new()
+    l.conns.push(FlConn { ends: [0, 1] })
+    let id = l.open(0, .Uni)?
+    let data = std.bytes.Bytes.new()
+    data.push_str("abcd")
+    let kept = l.keep("x", mut data) ?? fail NotFound {}
+    assert (try l.write_kept(0, id, kept + 1, 0, 1)) == .Err(.Unknown)
+    assert (try l.write_kept(0, id, std.u64.MAX, 0, 1)) == .Err(.Unknown)
+    for (start, len) in [(4u64, 1u64), (5, 0), (0, 5), (std.u64.MAX, 1), (1, std.u64.MAX)] {
+        assert (try l.write_kept(0, id, kept, start, len)) == .Err(.Unknown)
+    }
+    assert l.conn_send_buffered(0) == 0
+    assert l.write_kept(0, id, kept, 1, 3)? == 3 && l.write_kept(0, id, kept, 4, 0)? == 0
+    let _ = l.release_kept(kept)
+    assert (try l.write_kept(0, id, kept, 0, 1)) == .Err(.Unknown)
+    l.at = 1
+    let out = std.bytes.Bytes.new()
+    let _ = l.read(0, id, mut out, 10)?
+    assert out.to_str()? == "bcd"
+}
+
 /// A group of three frames, large enough to share: 18,000 bytes or more.
 priv fn sim_large_group(mut s: Sim, node: u64, track: TrackId, key: u64) fails { OriginError } {
     let g = s.nodes[node].begin_group(track, key, sim_time(s))?

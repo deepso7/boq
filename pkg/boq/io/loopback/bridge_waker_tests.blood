@@ -136,3 +136,74 @@ test "each worker's place can be taken once" {
         assert l.version(std.u64.MAX) == .Some(.Lite07) && l.version(std.u64.MAX - 2) == .None && l.conn_count() == 0
     }
 }
+
+/// Whether a link treats a connection as unknown, whatever is asked of it.
+priv fn leads_nowhere(mut l: boq.io.ServerLink, conn: u64) -> bool {
+    let out = std.bytes.Bytes.new()
+    let unknown = (try l.open(conn, .Uni)) == .Err(.Unknown) && (try l.read(conn, 0, mut out, 1)) == .Err(.Unknown) &&
+        (try l.write(conn, 0, "x")) == .Err(.Unknown) && (try l.writable(conn, 0)) == .Err(.Unknown) &&
+        (try l.write_kept(conn, 0, 0, 0, 1)) == .Err(.Unknown)
+    l.set_priority(conn, 0, 1)
+    l.finish(conn, 0)
+    l.reset(conn, 0, .Cancelled)
+    l.stop(conn, 0, .Cancelled)
+    l.abandon(conn, 0, .Cancelled)
+    l.forget(conn, 0)
+    l.disconnect(conn, .None, "")
+    l.cleanup_conn(conn)
+    unknown && l.version(conn) == .None && l.stream_count(conn) == 0 && l.send_buffered(conn, 0) == .None &&
+        l.conn_send_buffered(conn) == 0 && l.conn_unsent(conn) == 0 && !l.awaits_reader(conn)
+}
+
+/// Sends a word from one worker to another.
+priv fn says(mut from: boq.io.ServerLink, to_conn: u64, mut to: boq.io.ServerLink, from_conn: u64) -> bool fails { boq.LinkError } {
+    let id = from.open(to_conn, .Uni)?
+    let _ = from.write(to_conn, id, "word")?
+    from.finish(to_conn, id)
+    while to.bridge_event() is .Some(e) {
+        if e != (.Readable { conn: from_conn, id }) { continue }
+        let out = std.bytes.Bytes.new()
+        let got = to.read(from_conn, id, mut out, 10)?
+        return got.fin && out.view_of() == std.bytes.of_str("word")
+    }
+    false
+}
+
+test "a worker's own number leads nowhere, and those of the others still lead to them" {
+    provide { std.sys.Host, bquic.io.Native } {
+        let pem = new_pem()?
+        let hub = boq.io.WorkerHub.new(3)
+        defer hub.close()
+        let a = start_link(hub, pem, 0)?
+        defer a.close()
+        let b = start_link(hub, pem, 1)?
+        defer b.close()
+        let c = start_link(hub, pem, 2)?
+        defer c.close()
+        let (to_a, to_b, to_c) = (std.u64.MAX, std.u64.MAX - 1, std.u64.MAX - 2)
+        assert leads_nowhere(mut a, to_a)
+        assert leads_nowhere(mut b, to_b)
+        assert leads_nowhere(mut c, to_c)
+        // None of that reached anyone else.
+        assert a.bridge_event() == .None && b.bridge_event() == .None && c.bridge_event() == .None
+        assert says(mut a, to_b, mut b, to_a)? && says(mut b, to_a, mut a, to_b)?
+        assert says(mut b, to_c, mut c, to_b)? && says(mut c, to_a, mut a, to_c)?
+    }
+}
+
+test "a link without other workers has no connection to any" {
+    provide { std.sys.Host, bquic.io.Native } {
+        let pem = new_pem()?
+        let hub = boq.io.WorkerHub.new(1)
+        defer hub.close()
+        let only = start_link(hub, pem, 0)?
+        defer only.close()
+        let config = boq.io.MoqServerConfig.new(boq.io.server_identity_from_pem(pem.cert, pem.key)?)
+        let plain = boq.io.ServerLink.listen(std.sys.SocketAddr.localhost(0), move config)?
+        defer plain.close()
+        for conn in [std.u64.MAX, std.u64.MAX - 1] {
+            assert leads_nowhere(mut only, conn)
+            assert leads_nowhere(mut plain, conn)
+        }
+    }
+}

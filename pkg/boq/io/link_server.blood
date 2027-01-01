@@ -86,8 +86,12 @@ pub fn ServerLink.bridge_event(mut l: ServerLink) -> Option<ServerEvent> {
 /// is for `RelayWorkers` alone, which shows its nodes to nobody.
 priv fn share_groups(mut l: ServerLink) { if l.workers > 1 { l.ports[0].shares = true } }
 
-/// Whether a connection leads to another worker, and not to a client.
-priv fn is_worker(l: ServerLink, conn: u64) -> bool { worker_conn(conn) < l.workers }
+/// Whether a connection leads to another worker, and not to a client. This worker's own number leads nowhere.
+priv fn is_worker(l: ServerLink, conn: u64) -> bool {
+    let other = worker_conn(conn)
+    // With several workers there always is a port.
+    l.workers > 1 && other < l.workers && other != l.ports[0].index
+}
 
 pub fn ServerLink.local_address(l: ServerLink) -> std.sys.SocketAddr { l.server.local_address() }
 

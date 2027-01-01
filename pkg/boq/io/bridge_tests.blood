@@ -347,14 +347,45 @@ priv fn turn(mut n: boq.Node, mut p: WorkerPort, now: std.time.Instant) -> bool 
     n.pump(mut p, now) || busy
 }
 
-@derive(Copy)
-priv struct Received { frames: u64 = 0, bytes: u64 = 0, ended: u64 = 0, lost: u64 = 0 }
+priv const FRAME_SIZE: u64 = 100_000
+priv const GROUP_FRAMES: u64 = 3
 
+/// What came of `groups` groups, whose keys count from 0.
+priv struct Received {
+    /// Every frame is a part of this: see `frame_at`.
+    source: Vec<u8>
+    /// How many frames of each group came, by its key.
+    frames: Vec<u64>
+    bytes: u64 = 0
+    ended: u64 = 0
+    lost: u64 = 0
+}
+
+priv fn new_received(groups: u64) -> Received {
+    // Without a period, so that no part equals another.
+    let source: Vec<u8> = [(at * 2_654_435_761 / 65_536 % 256).to_u8() for at in 0..FRAME_SIZE + groups * GROUP_FRAMES]
+    Received { source, frames: [0u64 for _ in 0..groups] }
+}
+
+/// Where the payload of a frame starts in the source. Each has its own place.
+priv fn frame_at(key: u64, frame: u64) -> u64 { key * GROUP_FRAMES + frame }
+
+/// Counts what a node received, and checks that each frame is the next of its group and has exactly its payload.
 priv fn count_received(mut n: boq.Node, mut r: Received) {
     for e in n.take_events() {
         match e {
-            .FrameReceived { size, .. } => {
-                r.frames += 1
+            .FrameReceived { group_id, frame_idx, size, .. } => {
+                let key = if n.origin().group(group_id) is .Some(g) { g.key } else { std.u64.MAX }
+                assert key < r.frames.len() && frame_idx == r.frames[key] && frame_idx < GROUP_FRAMES
+                assert size == FRAME_SIZE
+                let from = frame_at(key, frame_idx)
+                let is_whole = if n.origin().frame_slice(group_id, frame_idx, 0, std.u64.MAX) is .Some(data) {
+                    data == r.source.view_of()[from..from + FRAME_SIZE]
+                } else {
+                    false
+                }
+                assert is_whole
+                r.frames[key] += 1
                 r.bytes += size
             }
             .GroupEnded { .. } => { r.ended += 1 }
@@ -388,13 +419,15 @@ test "nodes carry a track from worker to worker" {
         let _ = turn(mut a, mut p.a, now)
         let _ = turn(mut b, mut p.b, now)
     }
-    let r = Received {}
-    let frame: Vec<u8> = [9u8 for _ in 0..100_000u64]
+    let r = new_received(100)
     // More than the pipe holds, in groups that overlap.
     for key in 0..100u64 {
         now.ns += 1_000_000
         let g = a.begin_group(track, key, now)?
-        for _ in 0..3 { let _ = a.publish_frame(g, frame)? }
+        for i in 0..GROUP_FRAMES {
+            let from = frame_at(key, i)
+            let _ = a.publish_frame(g, r.source.view_of()[from..from + FRAME_SIZE])?
+        }
         a.finish_group(g)?
         for _ in 0..20 {
             let _ = turn(mut a, mut p.a, now)
@@ -410,7 +443,8 @@ test "nodes carry a track from worker to worker" {
     }
     count_received(mut b, mut r)
     assert r.lost == 0
-    assert r.ended == 100 && r.frames == 300
+    assert r.ended == 100
+    for count in r.frames { assert count == GROUP_FRAMES }
     assert r.bytes == 30_000_000
     assert p.a.conn_send_buffered(TO_1) == 0
 }
