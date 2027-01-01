@@ -42,7 +42,9 @@ single-threaded builds prior to multi-worker support. Multi-worker benchmarks ar
   32 MiB history target, 3 MiB client `media_send_cap`), except `fanout_send_budget` (default 16 MiB), which is shared
   loosely as `min(budget, max(2 * (budget / workers), media_send_cap))` (16, 8, and 4 MiB/worker at 2, 4, and 8
   workers, floored at 3 MiB/worker from 11 to 32 workers). `MoqServerConfig.max_connections` (default 10,000) is shared
-  globally across all workers.
+  globally across all workers. Between each worker pair, per-direction bridge subscriptions are capped at 4,096 by
+  default—derived from `limits.max_subscriptions` and `Origin` capacity in `node_worker_config`
+  (`pkg/boq/node.blood`)—and excess subscriptions are rejected with `Internal` (see `pkg/boq/lite07.blood`).
 - **Shared payloads (`pkg/boq/io/vault.blood`):** Under `RelayWorkers` (`> 1` worker), completed groups of at least
   16 KiB share one immutable payload copy across workers with identical bytes, matched by hashed `(path, track, key)`
   and full byte comparison. Each worker keeps its own frame metadata, counts full bytes against its `Origin` limits,
@@ -106,7 +108,8 @@ compiled example, see `relay_workers` in [apps/boq/main.blood](../apps/boq/main.
 
 ## Testing cross-worker delivery on Linux
 
-`./scripts/multicore.sh` runs client-facing QUIC clients and proves tracks cross workers over the in-memory bridge.
+`./scripts/multicore.sh` runs external QUIC `boq` publishers, subscribers, and announcement watchers against
+`boq relay --workers` and proves tracks cross workers over the in-memory bridge.
 
 ```sh
 ./scripts/multicore.sh                         # Linux (builds apps/boq unless BOQ is set)
