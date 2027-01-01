@@ -54,10 +54,10 @@ boq announced <addr> [prefix]            [--ca <pem>] [--sni <name>] [--count <n
 - `<addr>` is `ip:port`, `[ipv6]:port`, or `host:port`. `--sni` defaults to the host (or `localhost` for an IP), and
   `--ca` replaces the system trust store.
 - `relay` prints `listening <addr>` to stderr once ready. Port `0` picks a free port.
-- `--workers <n>` runs `1` to `32` relay worker threads (default `1`). Only Linux distributes clients across multiple
-  workers on a shared UDP port. Other systems (and Linux setups that cannot share the port) print a notice to stderr
-  and fall back to `1` worker. See [docs/MULTICORE.md](docs/MULTICORE.md) for memory, flow skew, limitations, and
-  library usage.
+- `--workers <n>` accepts `1` to `32` relay workers (default `1`, using the single-task path with no extra worker
+  thread). Only Linux distributes clients across multiple workers on a shared UDP port. Other systems (and Linux setups
+  that cannot share the port) print a notice to stderr and fall back to `1` worker. See
+  [docs/MULTICORE.md](docs/MULTICORE.md) for memory, flow skew, limitations, and library usage.
 - `publish` sends each stdin line as a frame, starting a new group every `--group-every` lines (default 10). With
   `--clock`, it emits UTC time each second in upstream's `clock` format.
 - `subscribe` prints each frame on its own line (`--clock` prepends each group's first frame).
