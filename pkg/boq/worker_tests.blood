@@ -325,6 +325,19 @@ test "a connection between workers carries more than one peer may ask for" {
     assert c.limits.max_subscriptions == 128 && c.limits.max_announcements == 1024
 }
 
+test "a worker writes no more groups to another than the bridge holds, and less if told so" {
+    let cases: Vec<(Option<u64>, u64)> = [
+        (.None, WORKER_MEDIA_BYTES), (.Some(3_145_728), WORKER_MEDIA_BYTES), (.Some(std.u64.MAX), WORKER_MEDIA_BYTES),
+        (.Some(100_000), 800_000), (.Some(1), 8),
+    ]
+    for (cap, want) in cases {
+        let n = Node.new(NodeConfig { media_send_cap: cap, ..RELAY }, [1; 32])
+        assert n.worker_config.media_send_cap == .Some(want)
+        // Peers have what was asked for.
+        assert n.config.media_send_cap == cap
+    }
+}
+
 test "workers share the starts that a publisher takes, and turn away only who exceeds them" {
     let s = sim_workers(RELAY, 3, [(0, .Lite07)])
     let conns: Vec<u64> = []

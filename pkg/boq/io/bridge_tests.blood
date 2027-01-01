@@ -415,6 +415,224 @@ test "nodes carry a track from worker to worker" {
     assert p.a.conn_send_buffered(TO_1) == 0
 }
 
+/// Two workers, and tracks of the first that the second subscribed to, each with its priority.
+priv linear struct Served {
+    pair: Pair
+    a: boq.Node
+    b: boq.Node
+    tracks: Vec<boq.TrackId>
+    /// What the second worker calls its subscriptions.
+    subs: Vec<u64>
+    now: std.time.Instant
+}
+
+priv fn serve(priorities: Vec<i8>) -> Served fails { boq.PathError, boq.OriginError, boq.NodeError } {
+    let path = boq.Path.parse("live/a")?
+    let s = Served { pair: new_pair(), a: worker_node(0), b: worker_node(1), tracks: [], subs: [], now: std.time.Instant { ns: 1_000_000_000 } }
+    errdefer end_served(move s)
+    let broadcast = s.a.publish_broadcast(path)?
+    for i in 0..priorities.len() { s.tracks.push(s.a.ensure_track(broadcast, "t$i")?) }
+    settle(mut s)
+    for i in 0..priorities.len() { s.subs.push(s.b.subscribe(TO_0, path, "t$i", priorities[i], 60_000, .None, .None)?) }
+    settle(mut s)
+    s
+}
+
+priv fn end_served(move s: Served) {
+    let Served { pair, .. } = s
+    close_pair(move pair)
+}
+
+priv fn turn_a(mut s: Served) { for _ in 0..50 { if !turn(mut s.a, mut s.pair.a, s.now) { break } } }
+
+priv fn turn_b(mut s: Served) { let _ = turn(mut s.b, mut s.pair.b, s.now) }
+
+priv fn settle(mut s: Served) {
+    for _ in 0..50 {
+        turn_a(mut s)
+        turn_b(mut s)
+    }
+}
+
+/// A whole group of one frame.
+priv fn publish(mut s: Served, track: u64, key: u64, size: u64) fails { boq.OriginError } {
+    let g = s.a.begin_group(s.tracks[track], key, s.now)?
+    let data: Vec<u8> = [9u8 for _ in 0..size]
+    let _ = s.a.publish_frame(g, data)?
+    s.a.finish_group(g)?
+}
+
+/// Bytes of groups that the second worker hasn't read, and how many groups have ended among them.
+priv fn unread(s: Served) -> (u64, u64) {
+    s.pair.a.pipes.view_linear()[0].with_mutex { mut q => (q.sides[0].media, q.sides[0].ending) }
+}
+
+/// The sizes of the frames that the second worker received since the last call.
+priv fn frame_sizes(mut s: Served) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in s.b.take_events() { if e is .FrameReceived { size, .. } { out.push(size) } }
+    out
+}
+
+test "a full pipe gives up less urgent groups for an urgent one, but not at once" {
+    let s = serve([0, 10])?
+    defer end_served(move s)
+    for key in 0..10u64 { publish(mut s, 0, key, 500_000)? }
+    turn_a(mut s)
+    assert unread(s).0 == PIPE_MEDIA_BYTES
+    publish(mut s, 1, 0, 7)?
+    turn_a(mut s)
+    s.now.ns += 249_000_000
+    turn_a(mut s)
+    assert unread(s).0 == PIPE_MEDIA_BYTES
+    // Nothing was read all this time.
+    s.now.ns += 1_000_000
+    turn_a(mut s)
+    for _ in 0..50 { turn_b(mut s) }
+    assert frame_sizes(mut s).contains(7)
+}
+
+test "requests that wait take no room from groups" {
+    let s = serve([0, 10])?
+    defer end_served(move s)
+    let data: Vec<u8> = [7u8 for _ in 0..PIPE_CONTROL_WINDOW]
+    for _ in 0..PIPE_CONTROL_BYTES / PIPE_CONTROL_WINDOW { let _ = open_with(mut s.pair.a, TO_1, .Bidi, data)? }
+    for key in 0..5u64 { publish(mut s, 0, key, 500_000)? }
+    turn_a(mut s)
+    let (before, _) = unread(s)
+    assert before > 2_500_000
+    // So neither does an urgent group have to wait, nor does another give way to it.
+    s.now.ns += 300_000_000
+    publish(mut s, 1, 0, 7)?
+    turn_a(mut s)
+    assert unread(s).0 > before && unread(s).1 == 6
+    s.now.ns += 300_000_000
+    turn_a(mut s)
+    assert unread(s).0 > before && unread(s).1 == 6
+}
+
+test "a node that filled the pipe exactly goes on within a millisecond of the first read" {
+    let s = serve([0])?
+    defer end_served(move s)
+    for key in 0..10u64 { publish(mut s, 0, key, 500_000)? }
+    turn_a(mut s)
+    assert unread(s).0 == PIPE_MEDIA_BYTES
+    // Its last write fitted, so no stream waits, and one small read is no reason to wake it.
+    assert s.pair.a.pipes.view_linear()[0].with_mutex { mut q => q.sides[0].waiting.is_empty() }
+    let id = s.pair.b.pipes.view_linear()[0].with_mutex { mut q => q.streams[q.streams.len() - 1].id }
+    let some = std.bytes.Bytes.new()
+    let _ = s.pair.b.read(TO_0, id, mut some, 1_000)?
+    assert hear(mut s.pair.a).is_empty()
+    let .Some(at) = s.a.next_deadline(s.now) else { fail boq.NodeError.UnknownConn }
+    assert at.ns <= s.now.ns + 1_000_000
+    s.now = at
+    turn_a(mut s)
+    assert unread(s).0 == PIPE_MEDIA_BYTES
+}
+
+test "a burst of small groups waits for the reader, and costs no other group its stream" {
+    let s = serve([0, 5, 10])?
+    defer end_served(move s)
+    // One that goes on for long, and is the least urgent.
+    let g = s.a.begin_group(s.tracks[0], 0, s.now)?
+    let _ = s.a.publish_frame(g, std.bytes.of_str("one"))?
+    settle(mut s)
+    for key in 0..PIPE_ENDING_STREAMS + 100 { publish(mut s, 1, key, 5)? }
+    turn_a(mut s)
+    assert unread(s).1 == PIPE_ENDING_STREAMS
+    publish(mut s, 2, 0, 7)?
+    turn_a(mut s)
+    s.now.ns += 300_000_000
+    turn_a(mut s)
+    let _ = frame_sizes(mut s)
+    // Once anything is read, the urgent one is next.
+    turn_b(mut s)
+    turn_a(mut s)
+    turn_b(mut s)
+    let early = frame_sizes(mut s)
+    assert early.contains(7)
+    settle(mut s)
+    let _ = s.a.publish_frame(g, std.bytes.of_str("second"))?
+    s.a.finish_group(g)?
+    settle(mut s)
+    let rest = frame_sizes(mut s)
+    assert rest.contains(6)
+    let small = 0u64
+    for size in early { if size == 5 { small += 1 } }
+    for size in rest { if size == 5 { small += 1 } }
+    assert small == PIPE_ENDING_STREAMS + 100
+}
+
+test "groups that were given up unread cost no other group its stream" {
+    let s = serve([0, 5, 10])?
+    defer end_served(move s)
+    let g = s.a.begin_group(s.tracks[0], 0, s.now)?
+    let _ = s.a.publish_frame(g, std.bytes.of_str("one"))?
+    settle(mut s)
+    for key in 0..PIPE_ENDING_STREAMS + 100 { publish(mut s, 1, key, 5)? }
+    turn_a(mut s)
+    assert unread(s).1 == PIPE_ENDING_STREAMS
+    // The second worker leaves that track before it looks at any of them, so the first has none left to wait for.
+    s.b.unsubscribe(TO_0, s.subs[1])
+    while s.b.pump(mut s.pair.b, s.now) {}
+    turn_a(mut s)
+    assert unread(s).1 == PIPE_ENDING_STREAMS
+    publish(mut s, 2, 0, 7)?
+    turn_a(mut s)
+    assert unread(s).1 == PIPE_ENDING_STREAMS
+    settle(mut s)
+    let _ = s.a.publish_frame(g, std.bytes.of_str("second"))?
+    s.a.finish_group(g)?
+    settle(mut s)
+    let sizes = frame_sizes(mut s)
+    assert sizes.contains(7) && sizes.contains(6)
+}
+
+test "a pipe that is full of bytes and of groups that ended gives up none for one that can't start" {
+    let s = serve([0, 5, 10])?
+    defer end_served(move s)
+    // The least urgent has its stream already, and gets the room that the others leave.
+    let g = s.a.begin_group(s.tracks[0], 0, s.now)?
+    let _ = s.a.publish_frame(g, std.bytes.of_str("one"))?
+    settle(mut s)
+    for key in 0..PIPE_ENDING_STREAMS { publish(mut s, 1, key, 6_100)? }
+    turn_a(mut s)
+    let data: Vec<u8> = [9u8 for _ in 0..100_000u64]
+    let _ = s.a.publish_frame(g, data)?
+    turn_a(mut s)
+    assert unread(s) == (PIPE_MEDIA_BYTES, PIPE_ENDING_STREAMS)
+    publish(mut s, 2, 0, 7)?
+    for _ in 0..3 {
+        turn_a(mut s)
+        s.now.ns += 300_000_000
+    }
+    turn_a(mut s)
+    assert unread(s) == (PIPE_MEDIA_BYTES, PIPE_ENDING_STREAMS)
+    s.a.finish_group(g)?
+    settle(mut s)
+    let sizes = frame_sizes(mut s)
+    assert sizes.len() == PIPE_ENDING_STREAMS + 3
+    assert sizes.contains(7) && sizes.contains(100_000)
+}
+
+test "with every stream taken by groups that go on, one gives way though others ended unread" {
+    let s = serve([0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 10])?
+    defer end_served(move s)
+    publish(mut s, 9, 0, 5)?
+    turn_a(mut s)
+    for key in 0..1_000u64 {
+        for track in 0..9u64 { let _ = s.a.begin_group(s.tracks[track], key, s.now)? }
+    }
+    for _ in 0..50 { turn_a(mut s) }
+    assert s.pair.a.pipes.view_linear()[0].with_mutex { mut q => q.sides[0].open[1] } == PIPE_OPEN_STREAMS
+    let (_, before) = unread(s)
+    publish(mut s, 10, 0, 7)?
+    turn_a(mut s)
+    // Only one, however often it tries.
+    turn_a(mut s)
+    assert unread(s).1 == before + 1
+}
+
 /// The byte at a place in a stream.
 priv fn pattern(id: u64, at: u64) -> u8 { ((id * 31 + at * 7 + at / 251) % 256).to_u8() }
 

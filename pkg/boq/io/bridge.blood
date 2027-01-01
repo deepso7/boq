@@ -12,20 +12,20 @@
 /// stream until it has read that. Nothing is ever in flight, or lost.
 namespace boq.io
 
-/// What a direction holds of groups. It is what a node lets a connection hold by default, so that a full one looks full
-/// to the node too, which may then give up less urgent groups.
-priv const PIPE_MEDIA_BYTES: u64 = 3_145_728
+/// What a direction holds of groups. A node writes no more than that to another worker, so a full pipe looks full to it
+/// too, and it may then give up less urgent groups.
+priv const PIPE_MEDIA_BYTES: u64 = boq.WORKER_MEDIA_BYTES
 /// What a direction holds of requests, answers and announcements, on top of the groups.
 priv const PIPE_CONTROL_BYTES: u64 = 1_048_576
 /// The most of these that one stream holds.
 priv const PIPE_MEDIA_WINDOW: u64 = 1_048_576
 priv const PIPE_CONTROL_WINDOW: u64 = 65_536
-/// Groups that ended, or were given up, and that the other worker hasn't heard the end of. A node gives up its oldest
-/// when it has more than that.
-priv const PIPE_ENDING_STREAMS: u64 = 512
+/// Groups that ended, or were given up, and that the other worker hasn't heard the end of. Past that a node keeps the
+/// next ones to itself, where the most urgent goes first, until any of these is read.
+priv const PIPE_ENDING_STREAMS: u64 = boq.WORKER_ENDING_STREAMS
 /// Streams of each kind that a worker may have open towards another. A track can stay in one group for good, and each
 /// subscription has two streams for as long as it lasts, so these are far more than a client gets.
-priv const PIPE_OPEN_STREAMS: u64 = 8192
+priv const PIPE_OPEN_STREAMS: u64 = boq.WORKER_OPEN_STREAMS
 /// Who waits for room is told of it as long as each could have this much.
 priv const PIPE_OFFER: u64 = 65_536
 /// Small writes share buffers of this size.
@@ -97,7 +97,7 @@ priv struct PipeSide {
     control: u64 = 0
     /// Its streams that wait for room, longest first.
     waiting: Vec<u64> = []
-    /// It hears once no more than this is buffered. 0 if it doesn't care.
+    /// It hears once no more than this is buffered of groups. 0 if it doesn't care.
     low_mark: u64 = 0
     has_credit: bool = false
     /// Whether it heard that the pipe is closed, and whether it is done with it.
@@ -197,7 +197,7 @@ priv fn pipe_arrived(mut p: Pipe, i: u64, writer: u64) {
 priv fn pipe_release(mut p: Pipe, writer: u64, is_control: bool, len: u64) {
     if len == 0 { return }
     if is_control { p.sides[writer].control -= len } else { p.sides[writer].media -= len }
-    if p.sides[writer].low_mark > 0 && p.sides[writer].media + p.sides[writer].control <= p.sides[writer].low_mark {
+    if !is_control && p.sides[writer].low_mark > 0 && p.sides[writer].media <= p.sides[writer].low_mark {
         p.sides[writer].low_mark = 0
         p.sides[writer].has_credit = true
         p.sides[writer].wake = true
@@ -386,10 +386,12 @@ priv fn pipe_write(mut p: Pipe, end: u64, id: u64, data: [u8]) -> u64 fails { bo
     len
 }
 
-// Bytes of a direction that the other end hasn't read. It counts as a wish to hear when many of them are gone.
+// Bytes of groups that the other end hasn't read. It counts as a wish to hear when many of them are gone. A node holds
+// this against its limit for groups. Everything else has room of its own, so it would only make a pipe look full that
+// isn't, and cost groups their streams.
 priv fn pipe_buffered(mut p: Pipe, end: u64) -> u64 {
     if p.closed.is_some() { return 0 }
-    let total = p.sides[end].media + p.sides[end].control
+    let total = p.sides[end].media
     p.sides[end].low_mark = if total >= PIPE_CREDIT_MIN { total / 2 } else { 0 }
     total
 }

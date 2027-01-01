@@ -148,6 +148,16 @@ priv const WORKER_PEERS: u64 = 64
 /// How many external connections' worth of bytes one between workers may hold.
 priv const WORKER_BYTES: u64 = 8
 
+/// The most bytes of groups that one direction between workers holds, whatever node_worker_config
+/// would allow. The bridge holds no more either: only a node that sees it full gives up less
+/// urgent groups for others.
+pub const WORKER_MEDIA_BYTES: u64 = 3_145_728
+
+/// What the bridge refuses a worker another stream for: this many open ones of a kind, or this
+/// many groups that ended and weren't read.
+pub const WORKER_OPEN_STREAMS: u64 = 8192
+pub const WORKER_ENDING_STREAMS: u64 = 512
+
 /// The limits of a connection between workers. It carries what all peers of one ask of
 /// the other, so what suits a single peer would cut some of them off.
 priv fn node_worker_config(config: NodeConfig) -> NodeConfig {
@@ -160,7 +170,8 @@ priv fn node_worker_config(config: NodeConfig) -> NodeConfig {
     c.max_active_writers = std.num.max(config.max_active_writers, subs.saturating_mul(2))
     c.stale_window = config.stale_window.saturating_mul(WORKER_BYTES)
     c.max_finished_bytes = config.max_finished_bytes.saturating_mul(WORKER_BYTES)
-    c.media_send_cap = .Some((config.media_send_cap ?? config.max_finished_bytes).saturating_mul(WORKER_BYTES))
+    let media = (config.media_send_cap ?? config.max_finished_bytes).saturating_mul(WORKER_BYTES)
+    c.media_send_cap = .Some(std.num.min(media, WORKER_MEDIA_BYTES))
     c.fanout_send_budget = .None
     // Nothing is encrypted, and a worker takes frames in as they come.
     c.unsent_target = .None
@@ -405,7 +416,7 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         let cap = if n.sessions[si].worker.is_some() { n.worker_config.media_send_cap } else { shared_cap }
         let writers = node_config(n, n.sessions[si]).max_active_writers
         // Expired work must not displace a live writer.
-        if !n.sessions[si].lost { sess_share_credit(mut n.sessions[si], mut n.origin, writers, false) }
+        if !n.sessions[si].lost { node_share_credit(mut n, si, writers, false) }
         node_act(mut n, mut l, si)
         node_check(mut n, mut l, si)
         node_open(mut n, mut l, si)
@@ -2550,9 +2561,46 @@ priv fn node_pick_id(s: Session, pick: Pick) -> (u64, GroupId) {
     (v.bidi, group)
 }
 
+/// Lets a subscription without a stream have that of another, if none is to be had.
+priv fn node_share_credit(mut n: Node, si: u64, writers: u64, stalled: bool) {
+    if node_waits_for_reader(n.sessions[si]) { return }
+    sess_share_credit(mut n.sessions[si], mut n.origin, writers, stalled)
+}
+
+/// Whether another worker has to read before there is a stream for a new group. The bridge
+/// refuses one for too many that are open, or too many that ended and weren't read, and a
+/// reset only helps against the first. What ended may have been given up since, and be
+/// unknown here, but the rest is known: if that is too little, it can't be the first.
+priv fn node_waits_for_reader(s: Session) -> bool {
+    if s.worker.is_none() || !s.uni_blocked { return false }
+    if s.finished.len() >= WORKER_ENDING_STREAMS { return true }
+    let held = sess_writer_count(s)
+    for b in s.bidis { if sess_is_uni(b) && b.stream.is_some() { held += 1 } }
+    held + WORKER_ENDING_STREAMS <= WORKER_OPEN_STREAMS
+}
+
+/// Finds out whether the bridge has a stream for the group that is next, before others give
+/// way to it. One that was never written to leaves nothing behind.
+priv fn node_probe_stream<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) {
+    if n.sessions[si].worker.is_none() || n.sessions[si].uni_blocked { return }
+    let .Some(pick) = node_pick_any(n, n.sessions[si]) else { return }
+    if !pick.queued { return }
+    let conn = n.sessions[si].conn
+    match try l.open(conn, .Uni) {
+        .Ok(stream) => {
+            l.reset(conn, stream, .Cancelled)
+            l.forget(conn, stream)
+        },
+        .Err(.StreamLimit) => { n.sessions[si].uni_blocked = true },
+        // Whoever opens one in earnest deals with that.
+        .Err(_) => {},
+    }
+}
+
 /// Resets one stream of a subscription less urgent than the next group to write:
 /// of the least urgent, the oldest group that holds transport bytes.
 priv fn node_reclaim_media<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -> bool {
+    node_probe_stream(mut n, mut l, si)
     let .Some(pick) = node_pick_any(n, n.sessions[si]) else { return false }
     let conn = n.sessions[si].conn
     let lowest = n.sessions[si].serves[pick.serve].opts.priority
@@ -2796,7 +2844,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         if stalled {
             // A trailer can hold the final writer slot. After the stall grace
             // it too may yield to a higher-priority subscription.
-            sess_share_credit(mut n.sessions[si], mut n.origin, writers, true)
+            node_share_credit(mut n, si, writers, true)
             node_act(mut n, mut l, si)
             room = node_media_room(mut n, mut l, si, now, cap)
         }
@@ -2902,7 +2950,7 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
         LinkError.StreamLimit => {
             n.sessions[si].uni_blocked = true
             let writers = node_config(n, n.sessions[si]).max_active_writers
-            sess_share_credit(mut n.sessions[si], mut n.origin, writers, false)
+            node_share_credit(mut n, si, writers, false)
             return .None
         },
         error => {
@@ -2982,7 +3030,7 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
                 // A blocked trailer can no longer free the slot this turn.
                 if n.sessions[si].serves[vi].writers[wi].ended {
                     let writers = node_config(n, n.sessions[si]).max_active_writers
-                    sess_share_credit(mut n.sessions[si], mut n.origin, writers, false)
+                    node_share_credit(mut n, si, writers, false)
                 }
                 return total
             }
