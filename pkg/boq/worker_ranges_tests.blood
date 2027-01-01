@@ -1,0 +1,148 @@
+namespace boq
+
+// How workers share the 64 starts that one subscription to a lite-07 publisher may have.
+
+/// Workers, the first with a publisher of "a", and a peer of each that the test plays.
+/// Returns the peers' connections: the i-th is of peer 1000 + i to worker i.
+priv fn sim_ranges07(count: u64) -> (Sim, TrackId, Vec<u64>) fails { PathError, OriginError, LinkError, CodecError, NotFound } {
+    let s = sim_workers(RELAY, count, [(0, .Lite07)])
+    let conns: Vec<u64> = []
+    for i in 0..count {
+        conns.push(sim_connect_as(mut s, i, 1000 + i, .Lite07))
+        let _ = sim_say(mut s, 1000 + i, conns[i], .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    }
+    let track = sim_publish(mut s, count, "a")?
+    sim_run(mut s)?
+    (move s, track, move conns)
+}
+
+/// Every worker's peer asks for what ranges says, before any is heard. Returns the streams.
+priv fn sim_ranges_all07(mut s: Sim, conns: Vec<u64>, id: u64, ranges: u64 -> Vec<SubRange07>) -> Vec<u64> fails { PathError, LinkError, CodecError, NotFound } {
+    let streams = [sim_range07(mut s, i, conns[i], id, ranges(i))? for i in 0..conns.len()]
+    sim_run(mut s)?
+    streams
+}
+
+priv fn sim_range07(mut s: Sim, at: u64, conn: u64, id: u64, ranges: Vec<SubRange07>) -> u64 fails { PathError, LinkError, CodecError } {
+    sim_say(mut s, 1000 + at, conn, .Bidi, wire07_subscribe(id, "a", ranges)?, false)?
+}
+
+priv fn times07(from: u64, count: u64) -> Vec<SubRange07> { [SubRange07 { start: .Some(.Time { time: from + i }) } for i in 0..count] }
+
+priv const RECENT07: SubRange07 = SubRange07 { start: .Some(.Live { latest: false, max_age_ms: .Some(5_000) }) }
+
+/// How many ranges the publisher serves of each kind: times, history, latest and recent.
+priv fn sim_kinds07(s: Sim, count: u64) -> (u64, u64, u64, u64) {
+    let (times, history, latest, recent) = (0u64, 0u64, 0u64, 0u64)
+    for r in s.nodes[count].sessions[0].serves[0].ranges {
+        match l7_range_kind(r) {
+            .Timed { .. } => { times += 1 },
+            .History => { history += 1 },
+            .Latest => { latest += 1 },
+            .Recent => { recent += 1 },
+        }
+    }
+    (times, history, latest, recent)
+}
+
+/// Every worker's peers ask for all the times they may, and then for each shared kind.
+priv fn check_ranges07(count: u64, share: u64) fails { PathError, OriginError, LinkError, CodecError, NotFound } {
+    let (s, track, conns) = sim_ranges07(count)?
+    let _ = sim_ranges_all07(mut s, conns, 0, { i => times07(1_000 * (i + 1), share) })?
+    assert sim_kinds07(s, count) == (share * count, 0, 0, 0)
+    // One time more is too many on any worker, but one that it has already is not.
+    let _ = sim_ranges_all07(mut s, conns, 1, { i => times07(1_000 * (i + 1) + share, 1) })?
+    let _ = sim_ranges_all07(mut s, conns, 2, { i => times07(1_000 * (i + 1), 1) })?
+    for i in 0..count { assert sim_resets(s, i, conns[i]) == [0x30] }
+    assert sim_kinds07(s, count) == (share * count, 0, 0, 0)
+    let _ = sim_ranges_all07(mut s, conns, 3, { _ => [SubRange07 { start: .Some(LIVE07) }] })?
+    let _ = sim_ranges_all07(mut s, conns, 4, { _ => [RECENT07] })?
+    let _ = sim_ranges_all07(mut s, conns, 5, { i => [SubRange07 { start: position07(i, 0) }] })?
+    let bare = sim_ranges_all07(mut s, conns, 6, { _ => [SubRange07 { start: .Some(LIVE07) }] })?
+    for i in 0..count { sim_add(mut s, 1000 + i, conns[i], bare[i], wire07_update([0], [])?, false)? }
+    sim_run(mut s)?
+    for i in 0..count { assert sim_resets(s, i, conns[i]) == [0x30] }
+    assert sim_kinds07(s, count) == (share * count, 1, 1, 1)
+    assert s.nodes[count].sessions[0].serves[0].ranges.len() <= MAX_RANGES07
+    assert s.nodes[count].sessions[0].serves.len() == 1 && sim_mesh_lives(s)
+    // All of them but the one without ranges get what follows.
+    let _ = sim_group(mut s, count, track, 2_000_000, ["x"])?
+    sim_run(mut s)?
+    for i in 0..count {
+        let live = false
+        for g in hear07_groups(mut s, conns[i], 1000 + i, 0)? {
+            if g.1.view_of() == wire07_group(3, 2_000_000, ["x"], true)?.view_of() { live = true }
+        }
+        assert live
+    }
+}
+
+test "two workers set room aside for live joins and history beside 30 times each" { check_ranges07(2, 30)? }
+
+test "three workers set room aside for live joins and history beside 20 times each" { check_ranges07(3, 20)? }
+
+test "32 workers set room aside for live joins and history beside a time each" { check_ranges07(32, 1)? }
+
+test "a live join on any of 32 workers fits however many times were asked for before" {
+    let (s, _, conns) = sim_ranges07(32)?
+    for id in 0..3 { let _ = sim_ranges_all07(mut s, conns, id, { i => times07(1_000 * (i + 1) + id, 1) })? }
+    let refused = [sim_resets(s, i, conns[i]).len() for i in 0..32]
+    let _ = sim_ranges_all07(mut s, conns, 3, { _ => [SubRange07 { start: .Some(LIVE07) }] })?
+    let _ = sim_ranges_all07(mut s, conns, 4, { _ => [RECENT07] })?
+    for i in 0..32 { assert sim_resets(s, i, conns[i]).len() == refused[i] }
+    assert sim_kinds07(s, 32) == (32, 0, 1, 1) && sim_mesh_lives(s)
+}
+
+test "an update on one of 32 workers may add shared kinds and swap its time, but add no other" {
+    let (s, _, conns) = sim_ranges07(32)?
+    let streams = sim_ranges_all07(mut s, conns, 0, { i => times07(1_000 * (i + 1), 1) })?
+    let shared: Vec<SubRange07> = [SubRange07 { start: .Some(LIVE07) }, RECENT07, SubRange07 { start: position07(3, 0) }]
+    for i in 0..32 { sim_add(mut s, 1000 + i, conns[i], streams[i], wire07_update([], shared)?, false)? }
+    sim_run(mut s)?
+    assert sim_kinds07(s, 32) == (32, 1, 1, 1)
+    for i in 0..32 { sim_add(mut s, 1000 + i, conns[i], streams[i], wire07_update([0], times07(1_000 * (i + 1) + 500, 1))?, false)? }
+    sim_run(mut s)?
+    assert sim_kinds07(s, 32) == (32, 1, 1, 1)
+    for i in 0..32 { assert sim_resets(s, i, conns[i]).is_empty() }
+    // Only who asks for too much loses its subscription.
+    sim_add(mut s, 1031, conns[31], streams[31], wire07_update([], times07(7, 1))?, false)?
+    sim_run(mut s)?
+    assert sim_resets(s, 31, conns[31]) == [0x30] && sim_resets(s, 30, conns[30]).is_empty()
+    assert sim_kinds07(s, 32) == (31, 1, 1, 1) && sim_mesh_lives(s)
+}
+
+test "lite-04 subscribers of 32 workers fit beside all times, live or not, and after an update" {
+    let (s, _, conns) = sim_ranges07(32)?
+    let _ = sim_ranges_all07(mut s, conns, 0, { i => times07(1_000 * (i + 1), 1) })?
+    let old: Vec<u64> = []
+    let streams: Vec<u64> = []
+    for i in 0..32 {
+        old.push(sim_connect_as(mut s, i, 2000 + i, .Lite04))
+        streams.push(sim_say(mut s, 2000 + i, old[i], .Bidi, wire_subscribe(0, "a", VIDEO)?, false)?)
+    }
+    sim_run(mut s)?
+    assert sim_kinds07(s, 32) == (32, 0, 1, 0)
+    for i in 0..32 {
+        let edit = std.bytes.Bytes.new()
+        encode_message(mut edit, SubscribeUpdate { start: .Some(i), ..VIDEO }, .Lite04)?
+        sim_add(mut s, 2000 + i, old[i], streams[i], edit, false)?
+    }
+    sim_run(mut s)?
+    assert sim_kinds07(s, 32) == (32, 1, 0, 0)
+    for i in 0..32 { assert sim_resets(s, i, old[i]).is_empty() }
+}
+
+test "a worker whose peers want no group asks for the live edge beside the others' times" {
+    let (s, _, conns) = sim_ranges07(2)?
+    let _ = sim_range07(mut s, 0, conns[0], 0, times07(1_000, 30))?
+    // Only an update can leave a subscription without ranges.
+    let bare = sim_range07(mut s, 1, conns[1], 0, times07(3_000, 1))?
+    sim_run(mut s)?
+    sim_add(mut s, 1001, conns[1], bare, wire07_update([0], [])?, false)?
+    sim_run(mut s)?
+    assert sim_kinds07(s, 2) == (30, 0, 1, 0)
+    let _ = sim_range07(mut s, 1, conns[1], 1, times07(2_000, 30))?
+    sim_run(mut s)?
+    assert sim_kinds07(s, 2) == (60, 0, 0, 0)
+    for i in 0..2 { assert sim_resets(s, i, conns[i]).is_empty() }
+}

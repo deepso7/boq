@@ -1309,6 +1309,10 @@ priv fn l7_sum_ranges(mut v: Serve) {
 
 priv const MAX_RANGES07: u64 = 64
 
+/// The kinds that all ranges share one start of, however many workers ask: History, Latest
+/// and Recent. Only starts of a time add up.
+priv const SHARED_KINDS07: u64 = 3
+
 priv fn l7_add_ranges(mut wants: Vec<Want07>, ranges: Vec<Range07>) {
     for r in ranges {
         if r.empty { continue }
@@ -1352,8 +1356,10 @@ priv fn l7_collect(n: Node, track: TrackId, skip: Option<(u64, u64)>, workers: b
 }
 
 /// Count the same distinct starts that will go on the shared Subscribe stream. Those of
-/// all workers meet on one, so each keeps its peers to an equal share, and takes the
-/// others' as they come. Turning those away would fail all of a worker's subscribers.
+/// all workers meet on one, so each keeps its peers to an equal share of the times, and
+/// takes the others' as they come. Turning those away would fail all of a worker's
+/// subscribers. Room for the shared kinds is set aside, so no times of any worker keep a
+/// live join out, or the Latest that a worker asks for when its peers want no group.
 priv fn l7_fits(n: Node, track: TrackId, skip: Option<(u64, u64)>, ranges: Vec<Range07>, legacy: Option<AskKind07>) -> bool {
     if l7_feeder(n, track).is_none() { return true }
     let (wants, _) = l7_collect(n, track, skip, false)
@@ -1363,7 +1369,10 @@ priv fn l7_fits(n: Node, track: TrackId, skip: Option<(u64, u64)>, ranges: Vec<R
     }
     let workers = 1u64
     for s in n.sessions { if s.worker.is_some() { workers += 1 } }
-    wants.len() <= std.num.max<u64>(1, MAX_RANGES07 / workers)
+    if workers == 1 { return wants.len() <= MAX_RANGES07 }
+    let times = 0u64
+    for w in wants { if w.kind is .Timed { .. } { times += 1 } }
+    times <= (MAX_RANGES07 - SHARED_KINDS07) / workers
 }
 
 /// What a relay asks a lite-07 publisher for, at most one range of each kind.

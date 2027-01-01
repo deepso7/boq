@@ -347,18 +347,19 @@ test "workers share the starts that a publisher takes, and turn away only who ex
     }
     let _ = sim_publish(mut s, 3, "a")?
     sim_run(mut s)?
+    // 64 less the three shared kinds, by three workers.
     for i in 0..3 {
-        let ranges = [SubRange07 { start: .Some(.Time { time: 100 * i + time }) } for time in 0..21]
+        let ranges = [SubRange07 { start: .Some(.Time { time: 100 * i + time }) } for time in 0..20]
         let _ = sim_say(mut s, 20 + i, conns[i], .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
     }
     sim_run(mut s)?
-    assert s.nodes[3].sessions[0].serves[0].ranges.len() == 63
+    assert s.nodes[3].sessions[0].serves[0].ranges.len() == 60
     for i in 0..3 {
         let _ = sim_say(mut s, 20 + i, conns[i], .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: .Some(.Time { time: 999 }) }])?, false)?
         sim_run(mut s)?
         assert sim_resets(s, i, conns[i]) == [0x30]
     }
-    assert s.nodes[3].sessions[0].serves[0].ranges.len() == 63 && sim_mesh_lives(s)
+    assert s.nodes[3].sessions[0].serves[0].ranges.len() == 60 && sim_mesh_lives(s)
 }
 
 test "a worker that goes away takes its broadcasts along" {
