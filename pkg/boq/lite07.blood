@@ -168,6 +168,10 @@ priv struct Ann07 {
     /// What we told the peer of, by Announce ID.
     told: Map<BroadcastId, u64>
     next_told: u64 = 0
+    /// Broadcasts that another worker has yet to hear of, or of a change to, in order. Only
+    /// those in late_ids still count. See l7_put_off.
+    late: std.VecDeque<BroadcastId>
+    late_ids: Set<BroadcastId>
 
     watches: Vec<Watch07> = []
     /// The prefixes that we ask for, pending edits included.
@@ -195,16 +199,18 @@ priv struct Ann07 {
 priv fn l7_new_ann(key: std.crypto.SipKey) -> Ann07 {
     Ann07 {
         told: Map.new(),
+        late: std.VecDeque.new(),
+        late_ids: Set.new(),
         heard: Map.new(),
         by_path: std.SecureMap.with_key(key),
         fronts: std.SecureMap.with_key(key),
     }
 }
 
-priv fn l7_new_rx(n: Node) -> Rx07 {
+priv fn l7_new_rx(n: Node, si: u64) -> Rx07 {
     Rx07 {
         typ: StreamTypeDecoder07.new(),
-        msgs: MsgDecoder07.new(n.config.limits.max_control_bytes),
+        msgs: MsgDecoder07.new(node_config(n, n.sessions[si]).limits.max_control_bytes),
         dec: GroupDecoder07.new(n.config.limits.max_frame_bytes),
     }
 }
@@ -237,12 +243,12 @@ priv fn l7_target(path: Path) -> str {
 /// Queues what opens every lite-07 connection. Our Node ID stays out of SETUP:
 /// two peers that both name one exchange routes, which we don't.
 priv fn l7_connected(mut n: Node, si: u64) {
-    let b = node_bidi(mut n, .SendSetup)
+    let b = node_bidi(mut n, si, .SendSetup)
     b.fin = true
     b.rx_done = true
     n.sessions[si].bidis.push(move b)
     l7_write_setup(mut n, si)
-    let b = node_bidi(mut n, .SendAnnounce)
+    let b = node_bidi(mut n, si, .SendAnnounce)
     encode_varint07(mut b.out, UniType07.Announce.to_u64())
     b.rx_done = true
     n.sessions[si].bidis.push(move b)
@@ -294,7 +300,7 @@ priv fn l7_feed_uni(mut n: Node, si: u64, stream: u64, data: [u8], fin: bool, no
             },
             .Announce => {
                 n.sessions[si].rxs[ri].l7.kind = .Announce
-                n.sessions[si].rxs[ri].l7.msgs = MsgDecoder07.new_typed(n.config.limits.max_control_bytes)
+                n.sessions[si].rxs[ri].l7.msgs = MsgDecoder07.new_typed(node_config(n, n.sessions[si]).limits.max_control_bytes)
                 if n.sessions[si].ann.seen { sess_refuse(mut n.sessions[si], .ProtocolViolation) }
                 n.sessions[si].ann.seen = true
             },
@@ -380,8 +386,71 @@ priv fn l7_claim(n: Node, b: Broadcast, to_worker: bool) -> Option<Claim07> {
     if claim.chain.len() >= MAX_HOPS { .None } else { .Some(claim) }
 }
 
+/// Beyond this, claims for another worker wait until it has read all that was written before.
+priv const LATE_BYTES: u64 = 65_536
+/// The longest Announce07.End.
+priv const MAX_END07_BYTES: u64 = 3 + MAX_VARINT07_BYTES
+/// More than any Announce07.Start takes: a path, an identity, 31 hops and a few numbers.
+priv const MAX_START07_BYTES: u64 = 8_192
+
+/// The most that waits to be written to another worker of what we announce: what l7_takes_claims lets through, one
+/// more claim, and the end of each broadcast that was told.
+priv fn l7_most_announced(broadcasts: u64) -> u64 {
+    broadcasts.saturating_mul(MAX_END07_BYTES).saturating_add(LATE_BYTES + MAX_START07_BYTES)
+}
+
+priv fn l7_takes_claims(s: Session) -> bool {
+    for b in s.bidis {
+        // What was sent counts until the rest is, as it takes up room just the same.
+        if b.kind == .SendAnnounce { return b.out.len() <= LATE_BYTES }
+    }
+    true
+}
+
+/// Whether what we claim of a broadcast has to wait, as another worker is behind with reading. A peer can announce
+/// in a few bytes what takes thousands here. Turning a worker away would end the relay, and reading less from the
+/// peer would hold up its requests. So we only note which broadcast it is, and say what is true of it in the end.
+/// That a broadcast ended never waits: that is short, and only one that was told can end.
+priv fn l7_put_off(mut n: Node, si: u64, id: BroadcastId) -> bool {
+    if n.sessions[si].worker.is_none() { return false }
+    if n.sessions[si].ann.late.is_empty() && l7_takes_claims(n.sessions[si]) { return false }
+    if !n.sessions[si].ann.late_ids.insert(id) { return true }
+    n.sessions[si].ann.late.push_back(id)
+    // Most may have ended since.
+    if n.sessions[si].ann.late.len() > 2 * n.sessions[si].ann.late_ids.len() + 64 {
+        let all = std.mem.replace(mut n.sessions[si].ann.late, std.VecDeque.new())
+        while all.pop_front() is .Some(other) {
+            if n.sessions[si].ann.late_ids.contains(other) { n.sessions[si].ann.late.push_back(other) }
+        }
+    }
+    true
+}
+
+/// Tells another worker what had to wait, as much as there is room for.
+priv fn l7_tell_late(mut n: Node, si: u64) {
+    while !n.sessions[si].lost && l7_takes_claims(n.sessions[si]) {
+        let .Some(id) = n.sessions[si].ann.late.pop_front() else { return }
+        if !n.sessions[si].ann.late_ids.remove(id) { continue }
+        let .Some(told) = n.sessions[si].ann.told.get_cloned(id) else {
+            l7_tell_now(mut n, si, id)
+            continue
+        }
+        let .Some(b) = n.origin.broadcast(id) else { continue }
+        let claim = l7_claim(n, b, true)
+        l7_tell_claim(mut n, si, id, told, claim)
+    }
+}
+
 /// Announces a broadcast to one peer, if it asked and should know.
 priv fn l7_tell(mut n: Node, si: u64, id: BroadcastId) {
+    if n.sessions[si].worker.is_some() {
+        if n.origin.broadcast(id) is .Some(b) && node_from_worker(n, b) { return }
+        if l7_put_off(mut n, si, id) { return }
+    }
+    l7_tell_now(mut n, si, id)
+}
+
+priv fn l7_tell_now(mut n: Node, si: u64, id: BroadcastId) {
     if n.sessions[si].ann.told.contains(id) { return }
     let .Some(b) = n.origin.broadcast(id) else { return }
     if b.owner_conn is .Some(owner) && (n.config.role == .Client || owner == n.sessions[si].conn) { return }
@@ -406,6 +475,7 @@ priv fn l7_tell(mut n: Node, si: u64, id: BroadcastId) {
 }
 
 priv fn l7_tell_ended(mut n: Node, si: u64, id: BroadcastId) {
+    if n.sessions[si].worker.is_some() { let _ = n.sessions[si].ann.late_ids.remove(id) }
     if n.sessions[si].ann.told.remove(id) is .Some(told) { l7_announce(mut n, si, .End { id: told, lost: false }) }
 }
 
@@ -418,6 +488,7 @@ priv fn l7_tell_changed(mut n: Node, conn: u64, path: Path) {
     for si in 0..n.sessions.len() {
         if n.sessions[si].lost { continue }
         let .Some(told) = n.sessions[si].ann.told.get_cloned(id) else { continue }
+        if l7_put_off(mut n, si, id) { continue }
         if n.sessions[si].worker.is_some() { l7_tell_claim(mut n, si, id, told, inside) } else { l7_tell_claim(mut n, si, id, told, outside) }
     }
 }
@@ -427,10 +498,11 @@ priv fn l7_tell_claim(mut n: Node, si: u64, id: BroadcastId, told: u64, claim: O
 }
 
 priv fn l7_on_request(mut n: Node, si: u64, message: AnnounceRequest07) fails { CodecError } {
+    let most = node_config(n, n.sessions[si]).limits.max_announcements
     let edit = std.mem.take(mut n.sessions[si].ann.partial) ?? AnnounceRequest07 { remove: [], add: [] }
     for id in message.remove { edit.remove.push(id) }
     for add in message.add { edit.add.push(add.clone()) }
-    if edit.remove.len() > n.sessions[si].ann.asks.len() || edit.add.len() > n.config.limits.max_announcements { fail .TooLarge }
+    if edit.remove.len() > n.sessions[si].ann.asks.len() || edit.add.len() > most { fail .TooLarge }
     if message.more {
         n.sessions[si].ann.partial = .Some(move edit)
         return
@@ -448,7 +520,7 @@ priv fn l7_on_request(mut n: Node, si: u64, message: AnnounceRequest07) fails { 
             if below { let _ = n.sessions[si].ann.told.remove(told) }
         }
     }
-    if n.sessions[si].ann.asks.len() + edit.add.len() > n.config.limits.max_announcements { fail .TooLarge }
+    if n.sessions[si].ann.asks.len() + edit.add.len() > most { fail .TooLarge }
     let first = n.sessions[si].ann.next_ask
     for add in edit.add {
         for ask in n.sessions[si].ann.asks {
@@ -765,7 +837,7 @@ priv fn l7_ask_info(mut n: Node, si: u64, track: TrackId) fails { CodecError } {
     let .Some(t) = n.origin.track(track) else { fail .InvalidRange }
     let .Some(place) = n.origin.broadcast(t.broadcast) else { fail .InvalidRange }
     let message = Track07 { target: Target07.any(place.path.clone()), track: t.name.clone() }
-    let b = node_bidi(mut n, .AskTrack)
+    let b = node_bidi(mut n, si, .AskTrack)
     b.track = .Some(track)
     encode_varint07(mut b.out, BidiType07.Track.to_u64())
     encode_msg07(mut b.out, message)?
@@ -1307,6 +1379,9 @@ priv fn l7_sum_ranges(mut v: Serve) {
     }
 }
 
+/// How many ranges one subscription may have, however many subscriptions a peer may. A relay
+/// asks for all its subscribers on one, and can't know of a lower limit: one join too many
+/// would end it for all.
 priv const MAX_RANGES07: u64 = 64
 
 /// The kinds that all ranges share one start of, however many workers ask: History, Latest
@@ -1438,11 +1513,6 @@ priv fn l7_awaits_floor(n: Node, v: Serve) -> bool {
     !v.lite07 && v.opts.start.is_none() && v.floor_pending && l7_track_awaits_floor(n, v.track)
 }
 
-/// How many ranges one subscription may have.
-priv fn l7_most_ranges(n: Node, si: u64) -> u64 {
-    if n.sessions[si].worker.is_some() { MAX_RANGES07 } else { n.config.limits.max_subscriptions }
-}
-
 priv fn l7_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe07, now: std.time.Instant) {
     for v in n.sessions[si].serves {
         if v.id == message.id {
@@ -1451,7 +1521,7 @@ priv fn l7_on_subscribe(mut n: Node, si: u64, bi: u64, message: Subscribe07, now
         }
     }
     // A subscription for headers alone is an extra that we don't have.
-    if message.meta || message.ranges.len() > l7_most_ranges(n, si) {
+    if message.meta || message.ranges.len() > MAX_RANGES07 {
         sess_drop_bidi(mut n.sessions[si], bi, .NotSupported)
         return
     }
@@ -1560,7 +1630,7 @@ priv fn l7_sync_partial(origin: Origin, mut v: Serve, now: std.time.Instant) {
 priv fn l7_on_update(mut n: Node, si: u64, key: u64, edit: SubscribeUpdate07, now: std.time.Instant) fails { CodecError } {
     let .Some(vi) = sess_serve(n.sessions[si], key) else { return }
     let track = n.sessions[si].serves[vi].track
-    if n.sessions[si].serves[vi].ranges.len() + edit.add.len() > edit.remove.len() + l7_most_ranges(n, si) {
+    if n.sessions[si].serves[vi].ranges.len() + edit.add.len() > edit.remove.len() + MAX_RANGES07 {
         node_unserve(mut n, si, key)
         if sess_bidi(n.sessions[si], key) is .Some(bi) { sess_drop_bidi(mut n.sessions[si], bi, .NotSupported) }
         return

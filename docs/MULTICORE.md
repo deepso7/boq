@@ -80,9 +80,18 @@ single-threaded builds prior to multi-worker support. Multi-worker benchmarks ar
 - **Lite-07 distinct start ranges:** To stay within the 64-range upstream `moq-lite-07` cap across all workers,
   multi-worker relays (`2+` workers) reserve 3 upstream starts for the shared `History`, `Latest`, and `Recent` kinds
   and count only distinct `Time` anchors against each worker's per-track cap of `floor(61 / workers)` (`1` at 32
-  workers vs. `2` previously; excess rejected with `NotSupported`). Because those 3 shared kinds are reserved, live
-  joins and non-`Time` history subscriptions cannot be crowded out by `Time` anchors. Single-worker (`--workers 1`)
-  behavior is unchanged (up to 64 distinct upstream starts per track).
+  workers vs. `2` previously, with excess rejected with `NotSupported`). Because those 3 shared kinds are reserved,
+  live joins and non-`Time` history subscriptions cannot be crowded out by `Time` anchors. Single-worker (`--workers 1`)
+  behavior is unchanged (up to 64 distinct upstream starts per track). Each `boq` Lite-07 subscription allows a fixed
+  64 ranges regardless of `ResourceLimits.max_subscriptions`, which still caps concurrent subscriptions. Compared with
+  older custom configs, values below 64 no longer lower the per-subscription range cap and values above 64 no longer
+  raise it past 64. Because `Setup07` does not advertise range limits, an external publisher enforcing a lower cap
+  (such as an older `boq` build with `max_subscriptions` below 64 or another implementation) still resets the shared
+  upstream subscription once exceeded.
+- **Delayed worker announcements:** When a peer worker's outbound `SendAnnounce` buffer exceeds 64 KiB (`LATE_BYTES`
+  in `pkg/boq/lite07.blood`), new announcements and claim updates for that worker are deferred instead of failing the
+  bridge. Deferred entries coalesce to each broadcast's latest state when flushed, so transient paths that start and
+  end under backlog (or intermediate claim updates) may be missed on lagging workers.
 - **No per-worker handle or events:** `RelayWorkers.run` drives the loop internally and discards `NodeEvent`s. Use
   `boq.io.Relay.listen` when you need custom `step` driving, `take_events`, `conn_count`, `origin_bytes`, or
   `peer_setup`.

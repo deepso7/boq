@@ -1,0 +1,292 @@
+namespace boq
+
+// Announcements between workers. No peer may have one worker turn another away, as that ends the whole relay.
+
+/// A peer without a Node.
+priv const RAW: u64 = 99
+/// What a worker may hold back for another: LATE_BYTES, one more claim, and the ends of some.
+priv const MOST_HELD: u64 = 75_000
+
+priv fn long_path(at: u64, len: u64) -> str { "$at-${"p".repeat(len - "$at-".len())}" }
+
+/// A raw lite-07 peer of a worker that has the relay's request.
+priv fn sim_raw(mut s: Sim, worker: u64, window: u64) -> u64 fails { NotFound } {
+    let conn = sim_connect_as(mut s, RAW, worker, .Lite07)
+    s.link.conns[conn].window = window
+    sim_run(mut s)?
+    conn
+}
+
+/// What a lite-07 peer says that announces `total` broadcasts below one long name, of which the last `live` stay. Each
+/// takes a few bytes here, and thousands between workers.
+priv fn wire_churn(name: str, total: u64, live: u64) -> std.bytes.Bytes fails { PathError, CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_varint07(mut out, UniType07.Announce.to_u64())
+    Announce07.Ok.encode(mut out)?
+    let claim = Claim07 { epoch: 0, cost: 0, above: 0, priority: 0, chain: [] }
+    for i in 0..total {
+        if i >= live { Announce07.End { id: i - live, lost: false }.encode(mut out)? }
+        let suffix = if i == 0 { PathRef07 { rest: Path.parse("$name/0")? } } else { PathRef07 { base: 1, keep: 1, rest: Path.parse("$i")? } }
+        Announce07.Start { start: AnnounceStart07 { suffix: move suffix, identity: Identity07 { text: "i" }, claim: claim.clone() } }.encode(mut out)?
+    }
+    out
+}
+
+/// How much one worker holds back for another, in bytes and in broadcasts.
+priv fn sim_held(s: Sim, at: u64, to: u64) -> (u64, u64) {
+    let .Some(si) = s.nodes[at].index.get_cloned(std.u64.MAX - to) else { return (0, 0) }
+    for b in s.nodes[at].sessions[si].bidis {
+        if b.kind == .SendAnnounce { return (b.out.len(), s.nodes[at].sessions[si].ann.late.len()) }
+    }
+    (0, 0)
+}
+
+/// Writes it all as the worker reads. At no time does that worker hold much back for worker `to`.
+priv fn sim_pour(mut s: Sim, conn: u64, id: u64, data: [u8], at: u64, to: u64, live: u64) fails { LinkError } {
+    let sent = 0u64
+    while sent < data.len() {
+        s.link.at = RAW
+        sent += s.link.write(conn, id, data[sent..])?
+        for _ in 0..3 {
+            let _ = sim_step(mut s)
+            let (bytes, late) = sim_held(s, at, to)
+            assert bytes <= MOST_HELD && late <= 2 * live + 65
+        }
+    }
+}
+
+priv fn sim_paths(s: Sim, node: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in s.nodes[node].origin().announcements(Path.empty(), .None) {
+        if s.nodes[node].origin().broadcast(id) is .Some(b) { out.push(b.path.as_str().to_owned()) }
+    }
+    out.sort()
+    out
+}
+
+/// Every connection between workers lives, and nobody asked to end it.
+priv fn sim_mesh_is_well(s: Sim) -> bool {
+    for c in s.link.conns { if c.workers && (c.closed || c.code.is_some()) { return false } }
+    true
+}
+
+priv fn check_churn(relay: NodeConfig, window: u64, total: u64) fails { PathError, CodecError, LinkError, NotFound } {
+    let s = sim_workers(relay, 2, [])
+    let conn = sim_raw(mut s, 0, window)?
+    let name = "x".repeat(4000)
+    s.link.at = RAW
+    let id = s.link.open(conn, .Uni)?
+    sim_pour(mut s, conn, id, wire_churn(name, total, 50)?, 0, 1, 50)?
+    sim_run(mut s)?
+    assert !s.link.conns[conn].closed && sim_mesh_is_well(s)
+    let want: Vec<str> = ["$name/$i" for i in total - 50..total]
+    want.sort()
+    assert sim_paths(s, 0) == want && sim_paths(s, 1) == want
+    assert sim_held(s, 0, 1) == (0, 0)
+}
+
+test "a peer that announces faster than workers hear of it costs no worker another" { check_churn(RELAY, 65_536, 4_000)? }
+
+// This too would be more than 64 MiB.
+test "nor does it with large turns" {
+    check_churn(NodeConfig { peer_tick_budget: 4_194_304, write_chunk_bytes: 1_048_576, ..RELAY }, 1_048_576, 20_000)?
+}
+
+test "nor with small turns" { check_churn(NodeConfig { peer_tick_budget: 700, write_chunk_bytes: 300, ..RELAY }, 65_536, 1_000)? }
+
+test "nor with little room for a peer" {
+    let limits = ResourceLimits { max_control_bytes: 4_100, max_buffered_bytes: 1_000, max_announcements: 60, max_subscriptions: 1, max_streams: 8 }
+    check_churn(NodeConfig { limits, ..RELAY }, 65_536, 2_000)?
+}
+
+test "what a lite-04 peer may announce fits between workers, whatever it takes there" {
+    let limits = ResourceLimits { max_control_bytes: 100 }
+    let s = sim_workers(NodeConfig { limits, ..RELAY }, 2, [(0, .Lite04)])
+    let _ = s.nodes[2].publish_broadcast(Path.parse(long_path(1, 90))?)?
+    sim_run(mut s)?
+    assert sim_mesh_is_well(s)
+    assert sim_paths(s, 1) == [long_path(1, 90)]
+}
+
+test "workers tell each other of as many broadcasts as an origin holds, with the longest paths" {
+    for version in [Version.Lite04, .Lite07] {
+        let s = sim_workers(NodeConfig { origin_limits: OriginLimits { max_broadcasts: 200 }, limits: ResourceLimits { max_buffered_bytes: 1_000 }, ..RELAY }, 2, [(0, version)])
+        for i in 0..200u64 { let _ = s.nodes[2].publish_broadcast(Path.parse(long_path(i, 4096))?)? }
+        sim_run(mut s)?
+        for i in 0..5u64 {
+            sim_unpublish(mut s, 2, long_path(i, 4096))?
+            let _ = s.nodes[2].publish_broadcast(Path.parse(long_path(900 + i, 4096))?)?
+        }
+        sim_run(mut s)?
+        assert sim_mesh_is_well(s)
+        assert sim_paths(s, 0).len() == 200 && sim_paths(s, 1) == sim_paths(s, 0)
+    }
+}
+
+test "while one worker hears nothing, others and requests go on, and it catches up" {
+    // Worker 1 reads neither announcements nor groups of worker 0, whose own it still gets.
+    let s = sim_workers(RELAY, 3, [(0, .Lite04), (0, .Lite04), (1, .Lite04), (2, .Lite07)])
+    let track = sim_publish(mut s, 3, "live/a")?
+    let conn = sim_raw(mut s, 0, 65_536)?
+    s.link.conns[0].paused = true
+    let name = "x".repeat(4000)
+    s.link.at = RAW
+    let id = s.link.open(conn, .Uni)?
+    let data = wire_churn(name, 3_000, 50)?
+    let half = data.len() / 2
+    sim_pour(mut s, conn, id, data.view_of()[..half], 0, 1, 50)?
+    // Nothing is left to do, and no worker spins until there is.
+    sim_run(mut s)?
+    let (held, late) = sim_held(s, 0, 1)
+    assert held > 0 && late > 0
+    // A request and its answer pass, and groups reach everyone but worker 1.
+    for node in [4u64, 5, 6] { let _ = sim_ask(mut s, node, "live/a")? }
+    sim_run(mut s)?
+    for node in [4u64, 5] { assert sim_count(s, node, is_ok) == 1 }
+    let _ = sim_group(mut s, 3, track, 0, ["a", "b"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 4, 0) == ["0:a", "0:b"] && sim_frames(s, 6, 0) == ["0:a", "0:b"]
+    assert sim_frames(s, 5, 0).is_empty() && sim_count(s, 6, is_ok) == 1
+    // The peer's stream went on as well.
+    sim_pour(mut s, conn, id, data.view_of()[half..], 0, 1, 50)?
+    sim_run(mut s)?
+    assert sim_paths(s, 2) == sim_paths(s, 0) && sim_paths(s, 1) != sim_paths(s, 0)
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_paths(s, 0).len() == 51 && sim_paths(s, 1) == sim_paths(s, 0)
+    assert sim_frames(s, 5, 0) == ["0:a", "0:b"]
+    assert sim_held(s, 0, 1) == (0, 0) && sim_mesh_is_well(s)
+}
+
+test "two workers that are both behind don't wait for each other" {
+    let s = sim_workers(RELAY, 2, [])
+    let conns = [sim_raw(mut s, 0, 65_536)?, sim_raw(mut s, 1, 65_536)?]
+    s.link.conns[0].paused = true
+    for i in 0..2u64 {
+        s.link.at = RAW
+        let id = s.link.open(conns[i], .Uni)?
+        sim_pour(mut s, conns[i], id, wire_churn("$i${"x".repeat(4000)}", 2_000, 50)?, i, 1 - i, 50)?
+    }
+    sim_run(mut s)?
+    assert sim_held(s, 0, 1).1 > 0 && sim_held(s, 1, 0).1 > 0
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_paths(s, 0).len() == 100 && sim_paths(s, 1) == sim_paths(s, 0)
+    assert sim_mesh_is_well(s)
+}
+
+test "a claim that changes while it waits arrives as it is in the end" {
+    let s = sim_workers(RELAY, 2, [])
+    let conn = sim_raw(mut s, 0, 65_536)?
+    s.link.at = RAW
+    let id = s.link.open(conn, .Uni)?
+    // The first ones arrive, and the last is among them. Then others fill the way there.
+    let name = "x".repeat(4000)
+    sim_add(mut s, RAW, conn, id, wire_churn(name, 1, 1)?, false)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = true
+    let more = std.bytes.Bytes.new()
+    let claim = Claim07 { epoch: 0, cost: 0, above: 0, priority: 0, chain: [] }
+    for i in 1..101u64 {
+        let start = AnnounceStart07 { suffix: PathRef07 { base: 1, keep: 1, rest: Path.parse("$i")? }, identity: Identity07 { text: "i" }, claim: claim.clone() }
+        Announce07.Start { start: move start }.encode(mut more)?
+    }
+    // One that was told, and one that wasn't.
+    for cost in 1..2_000u64 {
+        for told in [0u64, 100] { Announce07.Update { id: told, claim: Claim07 { cost, ..claim.clone() } }.encode(mut more)? }
+    }
+    sim_pour(mut s, conn, id, more, 0, 1, 101)?
+    sim_run(mut s)?
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_mesh_is_well(s) && sim_paths(s, 1).len() == 101
+    let .Some(si) = s.nodes[1].index.get_cloned(std.u64.MAX) else { fail NotFound {} }
+    for i in [0u64, 50, 100] {
+        let .Some(f) = s.nodes[1].sessions[si].ann.fronts.get_view_str("$name/$i") else { fail NotFound {} }
+        assert f.claim.cost == (if i == 50 { 1 } else { 2_000 })
+    }
+}
+
+// Written out, what it announces would be more than the 64 MiB that one worker may have waiting for another.
+test "who leaves with much unsaid takes all of it along" {
+    for worker_leaves in [false, true] {
+        let s = sim_workers(RELAY, 2, [])
+        let conn = sim_raw(mut s, 0, 1_048_576)?
+        s.link.conns[0].paused = true
+        let data = wire_churn("x".repeat(4000), 17_000, 50)?
+        let _ = sim_say(mut s, RAW, conn, .Uni, data, false)?
+        if worker_leaves {
+            sim_run(mut s)?
+            assert sim_held(s, 0, 1).1 > 0
+            s.link.conns[0].closed = true
+            sim_run(mut s)?
+            assert sim_paths(s, 0).len() == 50 && s.nodes[0].sessions.len() == 1
+        } else {
+            // All of it is read at once, as nothing can be later.
+            s.link.conns[conn].closed = true
+            sim_run(mut s)?
+            assert sim_held(s, 0, 1).0 <= MOST_HELD
+            s.link.conns[0].paused = false
+            sim_run(mut s)?
+            assert sim_mesh_is_well(s) && sim_paths(s, 0).is_empty()
+        }
+        assert sim_paths(s, 1).is_empty()
+    }
+}
+
+priv fn worker_cap(limits: ResourceLimits, origin_limits: OriginLimits) -> u64 {
+    node_worker_config(NodeConfig { limits, origin_limits, ..RELAY }).limits.max_buffered_bytes
+}
+
+test "what may wait for another worker is 64 MiB, and less only if all announcements still fit" {
+    assert worker_cap(ResourceLimits {}, OriginLimits {}) == 67_108_864
+    // Neither more subscriptions nor more broadcasts raise it.
+    assert worker_cap(ResourceLimits { max_subscriptions: 10_000 }, OriginLimits { max_broadcasts: 100_000 }) == 67_108_864
+    assert worker_cap(ResourceLimits { max_buffered_bytes: 1_000_000 }, OriginLimits {}) == 8_000_000
+    assert worker_cap(ResourceLimits { max_buffered_bytes: 1 }, OriginLimits {}) == 2 * (65_536 + 8_192 + 1024 * 12)
+    assert worker_cap(ResourceLimits { max_buffered_bytes: std.u64.MAX }, OriginLimits { max_broadcasts: std.u64.MAX }) == std.u64.MAX
+}
+
+test "no claim is longer than workers leave room for" {
+    let claim = Claim07 { epoch: std.u64.MAX, cost: MAX_VARINT, above: std.u64.MAX, priority: 0, chain: [MAX_VARINT - i for i in 0..31u64] }
+    let identity = Identity07 { text: "i".repeat(MAX_IDENTITY_BYTES) }
+    let out = std.bytes.Bytes.new()
+    Announce07.Start { start: AnnounceStart07 { suffix: PathRef07 { rest: Path.parse("p".repeat(4096))? }, identity: move identity, claim: move claim } }.encode(mut out)?
+    assert out.len() > 4_096 && out.len() <= MAX_START07_BYTES
+    out.clear()
+    Announce07.End { id: std.u64.MAX, lost: true }.encode(mut out)?
+    assert out.len() <= MAX_END07_BYTES
+}
+
+test "with the least room, all that was told can end while nobody reads" {
+    let relay = NodeConfig { limits: ResourceLimits { max_buffered_bytes: 100 }, ..RELAY }
+    let s = sim_workers(relay, 2, [])
+    let conn = sim_raw(mut s, 0, 1_048_576)?
+    s.link.at = RAW
+    let id = s.link.open(conn, .Uni)?
+    // The other worker knows of 1000. Then it stops reading, many come and go, and in the end all do.
+    sim_add(mut s, RAW, conn, id, wire_churn("x".repeat(4000), 1_000, 1_000)?, false)?
+    sim_run(mut s)?
+    assert sim_paths(s, 1).len() == 1_000
+    s.link.conns[0].paused = true
+    let more = std.bytes.Bytes.new()
+    for i in 1_000..3_000u64 {
+        Announce07.End { id: i - 1_000, lost: false }.encode(mut more)?
+        let start = AnnounceStart07 {
+            suffix: PathRef07 { base: 1, keep: 1, rest: Path.parse("$i")? }
+            identity: Identity07 { text: "i" }
+            claim: Claim07 { epoch: 0, cost: 0, above: 0, priority: 0, chain: [] }
+        }
+        Announce07.Start { start: move start }.encode(mut more)?
+    }
+    sim_add(mut s, RAW, conn, id, more, false)?
+    sim_run(mut s)?
+    s.link.conns[conn].closed = true
+    sim_run(mut s)?
+    let (held, _) = sim_held(s, 0, 1)
+    assert held > LATE_BYTES && held <= l7_most_announced(1024)
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_mesh_is_well(s) && sim_paths(s, 1).is_empty()
+    assert sim_held(s, 0, 1) == (0, 0)
+}

@@ -1,0 +1,55 @@
+/// Announcements over the real bridge, whose events alone tell a node when to go on.
+namespace boq.io
+
+priv fn count_paths(n: boq.Node) -> u64 { n.origin().announcements(boq.Path.empty(), .None).len() }
+
+test "a worker that lags behind hears of all broadcasts once it reads, and only its events wake the other" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let (a, b) = (worker_node(0), worker_node(1))
+    let now = std.time.Instant { ns: 1_000_000_000 }
+    for _ in 0..5 {
+        let _ = turn(mut a, mut p.a, now)
+        let _ = turn(mut b, mut p.b, now)
+    }
+    let long = "x".repeat(4000)
+    let ids: Vec<boq.BroadcastId> = []
+    for i in 0..300u64 { ids.push(a.publish_broadcast(boq.Path.parse("$long/$i")?)?) }
+    // It stops by itself while nobody reads.
+    let turns = 0u64
+    while a.pump(mut p.a, now) {
+        turns += 1
+        assert turns < 100
+    }
+    assert p.a.conn_send_buffered(TO_1) < 200_000
+    for i in 0..100u64 { a.unpublish_broadcast(ids[i * 3])? }
+    while a.pump(mut p.a, now) {}
+    // From here on, a node is pumped only when it has an event or said that there is more.
+    let (more_a, more_b) = (false, false)
+    for _ in 0..2_000 {
+        let heard = hear_all(mut b, mut p.b, now)
+        if heard || more_b { more_b = b.pump(mut p.b, now) }
+        let heard_a = hear_all(mut a, mut p.a, now)
+        if heard_a || more_a { more_a = a.pump(mut p.a, now) }
+        if !heard && !heard_a && !more_a && !more_b { break }
+    }
+    assert !more_a && !more_b
+    assert count_paths(a) == 200 && count_paths(b) == 200
+}
+
+/// Tells a node what its worker hears, without letting it work.
+priv fn hear_all(mut n: boq.Node, mut p: WorkerPort, now: std.time.Instant) -> bool {
+    let found = false
+    for e in hear(mut p) {
+        found = true
+        match e {
+            .Opened { conn, id, dir } => n.on_opened(conn, id, dir, now)
+            .Readable { conn, id } => n.on_readable(conn, id, now)
+            .Writable { conn, id } => n.on_writable(conn, id, now)
+            .StreamsAvailable { conn, dir } => n.on_streams_available(conn, dir, now)
+            .Closed { .. } => { assert false }
+            _ => {}
+        }
+    }
+    found
+}

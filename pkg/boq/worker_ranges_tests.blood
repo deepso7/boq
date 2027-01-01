@@ -5,7 +5,13 @@ namespace boq
 /// Workers, the first with a publisher of "a", and a peer of each that the test plays.
 /// Returns the peers' connections: the i-th is of peer 1000 + i to worker i.
 priv fn sim_ranges07(count: u64) -> (Sim, TrackId, Vec<u64>) fails { PathError, OriginError, LinkError, CodecError, NotFound } {
+    sim_ranges_limited07(count, 64)?
+}
+
+/// With a publisher that takes no more than subs subscriptions.
+priv fn sim_ranges_limited07(count: u64, subs: u64) -> (Sim, TrackId, Vec<u64>) fails { PathError, OriginError, LinkError, CodecError, NotFound } {
     let s = sim_workers(RELAY, count, [(0, .Lite07)])
+    s.nodes[count].config.limits.max_subscriptions = subs
     let conns: Vec<u64> = []
     for i in 0..count {
         conns.push(sim_connect_as(mut s, i, 1000 + i, .Lite07))
@@ -45,9 +51,27 @@ priv fn sim_kinds07(s: Sim, count: u64) -> (u64, u64, u64, u64) {
     (times, history, latest, recent)
 }
 
-/// Every worker's peers ask for all the times they may, and then for each shared kind.
-priv fn check_ranges07(count: u64, share: u64) fails { PathError, OriginError, LinkError, CodecError, NotFound } {
-    let (s, track, conns) = sim_ranges07(count)?
+/// Publishes a group, and returns which subscriptions of each worker's peer get it, in order.
+priv fn sim_spread07(mut s: Sim, conns: Vec<u64>, track: TrackId, key: u64) -> Vec<Vec<u64>> fails { OriginError, LinkError, CodecError, NotFound } {
+    let _ = sim_group(mut s, conns.len(), track, key, ["x"])?
+    sim_run(mut s)?
+    let out: Vec<Vec<u64>> = []
+    for i in 0..conns.len() {
+        let got: Vec<u64> = []
+        for id in sim_streams(s, conns[i], 0, .Uni) {
+            let (data, _) = sim_hear(mut s, 1000 + i, conns[i], id)?
+            for sub in 0..8 { if data.view_of() == wire07_group(sub, key, ["x"], true)?.view_of() { got.push(sub) } }
+        }
+        got.sort()
+        out.push(move got)
+    }
+    out
+}
+
+/// Every worker's peers ask for all the times they may, and then for each shared kind, of
+/// a publisher that takes no more than subs subscriptions.
+priv fn check_ranges07(count: u64, share: u64, subs: u64) fails { PathError, OriginError, LinkError, CodecError, NotFound } {
+    let (s, track, conns) = sim_ranges_limited07(count, subs)?
     let _ = sim_ranges_all07(mut s, conns, 0, { i => times07(1_000 * (i + 1), share) })?
     assert sim_kinds07(s, count) == (share * count, 0, 0, 0)
     // One time more is too many on any worker, but one that it has already is not.
@@ -66,22 +90,37 @@ priv fn check_ranges07(count: u64, share: u64) fails { PathError, OriginError, L
     assert s.nodes[count].sessions[0].serves[0].ranges.len() <= MAX_RANGES07
     assert s.nodes[count].sessions[0].serves.len() == 1 && sim_mesh_lives(s)
     // All of them but the one without ranges get what follows.
-    let _ = sim_group(mut s, count, track, 2_000_000, ["x"])?
-    sim_run(mut s)?
-    for i in 0..count {
-        let live = false
-        for g in hear07_groups(mut s, conns[i], 1000 + i, 0)? {
-            if g.1.view_of() == wire07_group(3, 2_000_000, ["x"], true)?.view_of() { live = true }
-        }
-        assert live
-    }
+    for got in sim_spread07(mut s, conns, track, 2_000_000)? { assert got == [0, 2, 3, 4, 5] }
 }
 
-test "two workers set room aside for live joins and history beside 30 times each" { check_ranges07(2, 30)? }
+test "two workers set room aside for live joins and history beside 30 times each" { for subs in [1u64, 32, 64] { check_ranges07(2, 30, subs)? } }
 
-test "three workers set room aside for live joins and history beside 20 times each" { check_ranges07(3, 20)? }
+test "three workers set room aside for live joins and history beside 20 times each" { for subs in [1u64, 32, 64] { check_ranges07(3, 20, subs)? } }
 
-test "32 workers set room aside for live joins and history beside a time each" { check_ranges07(32, 1)? }
+test "32 workers set room aside for live joins and history beside a time each" { for subs in [1u64, 32, 64] { check_ranges07(32, 1, subs)? } }
+
+test "a live join past a publisher's subscription limit leaves the shared subscription be" {
+    let (s, track, conns) = sim_ranges_limited07(2, 32)?
+    // One worker has 32 starts at the publisher: 30 times, History and Recent.
+    let _ = sim_range07(mut s, 0, conns[0], 0, times07(1_000, 30))?
+    let _ = sim_range07(mut s, 0, conns[0], 1, [SubRange07 { start: position07(0, 0) }])?
+    let _ = sim_range07(mut s, 0, conns[0], 2, [RECENT07])?
+    sim_run(mut s)?
+    assert sim_kinds07(s, 2) == (30, 1, 0, 1)
+    assert sim_spread07(mut s, conns, track, 2_000_000)? == [[0, 1, 2], []]
+    // The other worker's is the 33rd.
+    let _ = sim_range07(mut s, 1, conns[1], 0, [SubRange07 { start: .Some(LIVE07) }])?
+    sim_run(mut s)?
+    assert sim_resets(s, 2, sim_peer(s, 2)).is_empty() && sim_kinds07(s, 2) == (30, 1, 1, 1)
+    assert sim_spread07(mut s, conns, track, 2_000_001)? == [[0, 1, 2], [0]]
+    // Its own times make that 63, the most that two workers ask for.
+    let _ = sim_range07(mut s, 1, conns[1], 1, times07(3_000, 30))?
+    sim_run(mut s)?
+    assert sim_kinds07(s, 2) == (60, 1, 1, 1)
+    assert sim_spread07(mut s, conns, track, 2_000_002)? == [[0, 1, 2], [0, 1]]
+    for i in 0..2 { assert sim_resets(s, i, conns[i]).is_empty() }
+    assert s.nodes[2].sessions[0].serves.len() == 1 && sim_resets(s, 2, sim_peer(s, 2)).is_empty() && sim_mesh_lives(s)
+}
 
 test "a live join on any of 32 workers fits however many times were asked for before" {
     let (s, _, conns) = sim_ranges07(32)?

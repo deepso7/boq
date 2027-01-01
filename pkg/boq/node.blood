@@ -176,7 +176,12 @@ priv fn node_worker_config(config: NodeConfig) -> NodeConfig {
     c.peer_tick_budget = config.peer_tick_budget.saturating_mul(4)
     c.limits.max_subscriptions = subs
     c.limits.max_announcements = std.num.max(own.max_announcements, origin.max_broadcasts)
-    c.limits.max_buffered_bytes = own.max_buffered_bytes.saturating_mul(WORKER_BYTES)
+    // What a peer may say can take more bytes between workers, as with a lite-04 announcement.
+    c.limits.max_control_bytes = MAX_MESSAGE_BYTES
+    // Past this the relay ends. However little a peer gets, there is room for all announcements that l7_put_off
+    // lets through, and as much again for requests.
+    let least = l7_most_announced(origin.max_broadcasts).saturating_mul(2)
+    c.limits.max_buffered_bytes = std.num.max(own.max_buffered_bytes.saturating_mul(WORKER_BYTES), least)
     // Both ways, a subscription and its track's info, and then the groups.
     c.limits.max_streams = own.max_streams.saturating_add(subs.saturating_mul(4)).saturating_add(c.max_active_writers).saturating_add(c.stale_window)
     c
@@ -283,11 +288,11 @@ pub fn Node.on_opened(mut n: Node, conn: u64, stream: u64, dir: Dir, _now: std.t
         .Uni => {
             if sess_rx(n.sessions[si], stream).is_some() { return }
             let dec = GroupStreamDecoder.new(n.sessions[si].version, n.config.limits.max_frame_bytes)
-            n.sessions[si].rxs.push(Rx { stream, typ: StreamTypeDecoder.new(), dec, l7: l7_new_rx(n) })
+            n.sessions[si].rxs.push(Rx { stream, typ: StreamTypeDecoder.new(), dec, l7: l7_new_rx(n, si) })
         },
         .Bidi => {
             if sess_bidi_of_stream(n.sessions[si], stream).is_some() { return }
-            let b = node_bidi(mut n, .Typing)
+            let b = node_bidi(mut n, si, .Typing)
             b.stream = .Some(stream)
             b.readable = true
             n.sessions[si].bidis.push(move b)
@@ -421,6 +426,7 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         node_act(mut n, mut l, si)
         node_check(mut n, mut l, si)
         node_open(mut n, mut l, si)
+        if n.sessions[si].worker.is_some() { l7_tell_late(mut n, si) }
         node_flush(mut n, mut l, si)
         node_send(mut n, mut l, si, now, cap)
         if n.sessions[si].media_blocked { n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000) }
@@ -506,6 +512,7 @@ priv fn node_has_work(n: Node, s: Session) -> bool {
     if !s.acts.is_empty() { return true }
     if s.lost { return false }
     if !s.checks.is_empty() { return true }
+    if !s.ann.late.is_empty() && l7_takes_claims(s) { return true }
     for b in s.bidis {
         if b.readable || sess_can_flush(b) { return true }
         if b.stream.is_none() && !(if sess_is_uni(b) { s.uni_blocked } else { s.bidi_blocked }) { return true }
@@ -762,10 +769,10 @@ priv fn node_owner(n: Node, id: BroadcastId) -> Option<u64> {
 
 // Announcements
 
-priv fn node_bidi(mut n: Node, kind: BidiKind) -> Bidi {
+priv fn node_bidi(mut n: Node, si: u64, kind: BidiKind) -> Bidi {
     let key = n.next_key
     n.next_key += 1
-    let max = n.config.limits.max_control_bytes
+    let max = node_config(n, n.sessions[si]).limits.max_control_bytes
     Bidi {
         key,
         stream: .None,
@@ -788,7 +795,7 @@ priv fn node_watch(mut n: Node, si: u64, prefix: Path, relays: bool) -> u64 fail
         l7_watch(mut n, si, if relays { .None } else { .Some(key) }, prefix)
         return key
     }
-    let b = node_bidi(mut n, .Watch)
+    let b = node_bidi(mut n, si, .Watch)
     b.relays = relays
     b.prefix = prefix.clone()
     encode_varint(mut b.out, BidiType.Announce.to_u64())?
@@ -1121,7 +1128,7 @@ priv fn node_subscribe(
         start: opts.start,
         end: opts.end,
     }
-    let b = node_bidi(mut n, .RecvSub)
+    let b = node_bidi(mut n, si, .RecvSub)
     b.sub = id
     let asks: Vec<Asked07> = []
     if n.sessions[si].version == .Lite07 {
