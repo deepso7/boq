@@ -138,9 +138,10 @@ threads. Table shows 3-round arithmetic means (decimal MB/s / peak RSS in MiB):
 | 64 subscribers (`T64`) | 902.4 / 40.4 | 920.3 / 40.4 | 1,564.8 / 47.9 | 1,948.6 / 70.4 | 2,123.2 / 64.3 |
 
 On paced workloads, 4-worker `boq` had lower p99 latency and RSS than `moq-relay` on `H64` (5.38 vs 10.03 ms; 44.1 vs
-63.7 MiB), `L64` (2.06 vs 3.23 ms; 20.5 vs 46.0 MiB), and `P8x4` (1.69 vs 2.27 ms; 151.8 vs 237.2 MiB), while
-`moq-relay` edged 512 KiB keyframes (`K32`: 13.97 vs 14.85 ms; 54.6 vs 46.6 MiB) and had much lower unpaced tail
-latency on `T32` (26.21 vs 158.81 ms) and `T64` (39.43 vs 182.43 ms).
+63.7 MiB), `L64` (2.06 vs 3.23 ms; 20.5 vs 46.0 MiB), and `P8x4` (1.69 vs 2.27 ms; 151.8 vs 237.2 MiB). On 512 KiB
+keyframes (`K32`), `moq-relay` had lower p99 latency (13.97 vs 14.85 ms) while 4-worker `boq` had lower mean peak RSS
+(46.6 vs 54.6 MiB); `moq-relay` also had much lower unpaced tail latency on `T32` (26.21 vs 158.81 ms) and `T64`
+(39.43 vs 182.43 ms).
 
 Caveats: the host was not isolated (**27/105** noisy trials retained), **2/105** trials failed in unpaced `T8` (one
 2-worker and one `moq-relay` run lost frames), and higher worker counts used more relay CPU per byte. In a separate,

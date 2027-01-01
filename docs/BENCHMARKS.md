@@ -183,7 +183,7 @@ round 1 (lost `921/30,720` frames). All other 103 trials delivered 100% of expec
 | T64 | `mc4@c4` | 3/3 | 1,948.6 | 1,818.0–2,069.5 | 2.16× | 182.43 | 70.4 | 1.46 |
 | T64 | `rust@c4` | 3/3 | 2,123.2 | 1,976.2–2,262.0 | 2.35× | 39.43 | 64.3 | 1.42 |
 
-#### Paced latency and peak RSS (3-round arithmetic means, all 3/3 clean)
+#### Paced latency and peak RSS (3-round arithmetic means; all 60/60 paced trials passed delivery, including 12 noisy trials retained)
 
 `P8x4`: 8 pubs × 4 subs, 50 × 16 × 32 KiB @ 2 ms (~525 MB/s). `L64`: 64 subs, 50 × 20 × 8 KiB @ 2 ms (~262 MB/s).
 `H64`: 64 subs, 100 × 25 × 8 KiB @ 600 µs (~871 MB/s, near 1-worker limit). `K32`: 32 subs, 40 × 1 × 512 KiB @ 50 ms
