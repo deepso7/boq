@@ -208,6 +208,7 @@ impl Link for FakeLink {
     }
     // Nothing here is ever in flight.
     fn conn_unsent(l: Self, called: u64) -> u64 { l.conn_send_buffered(called) }
+    fn awaits_reader(_l: Self, _called: u64) -> bool { false }
     fn send_buffered(l: Self, called: u64, id: u64) -> Option<u64> {
         let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return .None }

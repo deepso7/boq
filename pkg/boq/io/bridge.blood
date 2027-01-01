@@ -22,10 +22,10 @@ priv const PIPE_MEDIA_WINDOW: u64 = 1_048_576
 priv const PIPE_CONTROL_WINDOW: u64 = 65_536
 /// Groups that ended, or were given up, and that the other worker hasn't heard the end of. Past that a node keeps the
 /// next ones to itself, where the most urgent goes first, until any of these is read.
-priv const PIPE_ENDING_STREAMS: u64 = boq.WORKER_ENDING_STREAMS
+priv const PIPE_ENDING_STREAMS: u64 = 512
 /// Streams of each kind that a worker may have open towards another. A track can stay in one group for good, and each
 /// subscription has two streams for as long as it lasts, so these are far more than a client gets.
-priv const PIPE_OPEN_STREAMS: u64 = boq.WORKER_OPEN_STREAMS
+priv const PIPE_OPEN_STREAMS: u64 = 8192
 /// Who waits for room is told of it as long as each could have this much.
 priv const PIPE_OFFER: u64 = 65_536
 /// Small writes share buffers of this size.
@@ -396,6 +396,14 @@ priv fn pipe_buffered(mut p: Pipe, end: u64) -> u64 {
     total
 }
 
+// Whether a reset gets this end no other stream before the peer reads. It stays one that the peer hasn't heard the end
+// of, so it must not be the last of those. It counts as a wish to hear when any is read.
+priv fn pipe_awaits_reader(mut p: Pipe, end: u64) -> bool {
+    if p.closed.is_some() || p.sides[end].ending + 1 < PIPE_ENDING_STREAMS { return false }
+    p.sides[end].refused[dir_index(.Uni)] = true
+    true
+}
+
 priv fn pipe_send_buffered(p: Pipe, end: u64, id: u64) -> Option<u64> {
     let i = (try pipe_find(p, end, id)).ok()?
     let h = p.streams[i].halves[end]
@@ -705,6 +713,9 @@ impl boq.Link for WorkerPort {
     }
     // Nothing waits to be sent: what is written is there at once.
     fn conn_unsent(_p: Self, _conn: u64) -> u64 { 0 }
+    fn awaits_reader(p: Self, conn: u64) -> bool {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_awaits_reader(mut q, end_of(p, conn)) }
+    }
     fn send_buffered(p: Self, conn: u64, id: u64) -> Option<u64> {
         p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_send_buffered(q, end_of(p, conn), id) }
     }

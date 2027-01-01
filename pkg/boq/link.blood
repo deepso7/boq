@@ -39,11 +39,14 @@ pub trait Link {
     /// How many bytes `write` would take now. Call it when the stream is reported writable, even with nothing to
     /// write: this is how to learn that the peer stopped reading, which fails with `StreamStopped`, once.
     fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError }
-    /// Bytes held across all streams, including control.
+    /// Bytes held across all streams. Control counts too, unless it has room of its own.
     fn conn_send_buffered(l: Self, conn: u64) -> u64
     /// About how many of those the transport has yet to send. Bytes that arrived behind a lost packet can count
     /// too, so don't wait on this for long.
     fn conn_unsent(l: Self, conn: u64) -> u64
+    /// Whether the peer has to read something before a reset can get this end another unidirectional stream. If so,
+    /// the driver reports when to ask again, as it does after `StreamLimit`.
+    fn awaits_reader(l: Self, conn: u64) -> bool
     /// None for terminal or unknown streams. Some(0) can still await FIN acknowledgement.
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64>
     /// Higher priorities send first.

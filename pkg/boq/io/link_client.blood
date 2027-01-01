@@ -186,6 +186,8 @@ impl boq.Link for ClientLink {
         let stats = l.client.stats()
         stats.send_buffered.saturating_sub(stats.in_flight)
     }
+    // QUIC counts a stream that was reset as closed once the peer knows, read or not.
+    fn awaits_reader(_l: Self, _conn: u64) -> bool { false }
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
         let .Ok(s) = try client_stream(l, conn, id) else { return .None }
         l.client.send_buffered(s)

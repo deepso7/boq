@@ -615,22 +615,86 @@ test "a pipe that is full of bytes and of groups that ended gives up none for on
     assert sizes.contains(7) && sizes.contains(100_000)
 }
 
-test "with every stream taken by groups that go on, one gives way though others ended unread" {
-    let s = serve([0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 10])?
+test "a full pipe gives up no group whose reset would be the last that may wait to be read" {
+    let s = serve([0, 5, 10])?
     defer end_served(move s)
-    publish(mut s, 9, 0, 5)?
+    let g = s.a.begin_group(s.tracks[0], 0, s.now)?
+    let _ = s.a.publish_frame(g, std.bytes.of_str("one"))?
+    settle(mut s)
+    for key in 0..PIPE_ENDING_STREAMS - 1 { publish(mut s, 1, key, 6_100)? }
     turn_a(mut s)
-    for key in 0..1_000u64 {
-        for track in 0..9u64 { let _ = s.a.begin_group(s.tracks[track], key, s.now)? }
+    let data: Vec<u8> = [9u8 for _ in 0..100_000u64]
+    let _ = s.a.publish_frame(g, data)?
+    turn_a(mut s)
+    publish(mut s, 2, 0, 7)?
+    turn_a(mut s)
+    s.now.ns += 300_000_000
+    turn_a(mut s)
+    assert unread(s) == (PIPE_MEDIA_BYTES, PIPE_ENDING_STREAMS - 1)
+    s.a.finish_group(g)?
+    settle(mut s)
+    let sizes = frame_sizes(mut s)
+    assert sizes.len() == PIPE_ENDING_STREAMS + 2
+    assert sizes.contains(7) && sizes.contains(100_000)
+}
+
+test "a wait for the reader ends with the first stream that it reads" {
+    let p = new_pair()
+    defer close_pair(move p)
+    let ids: Vec<u64> = []
+    for _ in 0..PIPE_ENDING_STREAMS - 2 {
+        let id = open_with(mut p.a, TO_1, .Uni, "x")?
+        p.a.finish(TO_1, id)
+        ids.push(id)
     }
-    for _ in 0..50 { turn_a(mut s) }
-    assert s.pair.a.pipes.view_linear()[0].with_mutex { mut q => q.sides[0].open[1] } == PIPE_OPEN_STREAMS
-    let (_, before) = unread(s)
-    publish(mut s, 10, 0, 7)?
+    assert !p.a.awaits_reader(TO_1)
+    let last = open_with(mut p.a, TO_1, .Uni, "x")?
+    p.a.reset(TO_1, last, .Old)
+    assert p.a.awaits_reader(TO_1)
+    assert hear(mut p.a).is_empty()
+    let _ = read_all(mut p.b, TO_0, ids[0])?
+    assert hear(mut p.a) == [.StreamsAvailable { conn: TO_1, dir: .Uni }]
+    assert !p.a.awaits_reader(TO_1)
+    // Nobody asked since, so nobody hears.
+    let _ = read_all(mut p.b, TO_0, ids[1])?
+    assert hear(mut p.a).is_empty()
+}
+
+/// Has `ended` groups end unread and one go on, takes every stream that is left, and then has an urgent group come.
+priv fn crowd(ended: u64) -> Served fails { boq.PathError, boq.OriginError, boq.NodeError, boq.LinkError } {
+    let s = serve([0, 5, 10])?
+    errdefer end_served(move s)
+    let _ = s.a.begin_group(s.tracks[0], 0, s.now)?
+    settle(mut s)
+    for key in 0..ended { publish(mut s, 1, key, 5)? }
     turn_a(mut s)
-    // Only one, however often it tries.
+    while open_streams(s) < PIPE_OPEN_STREAMS { let _ = s.pair.a.open(TO_1, .Uni)? }
+    publish(mut s, 2, 0, 7)?
+    // However often it tries.
     turn_a(mut s)
-    assert unread(s).1 == before + 1
+    turn_a(mut s)
+    s
+}
+
+priv fn open_streams(s: Served) -> u64 { s.pair.a.pipes.view_linear()[0].with_mutex { mut q => q.sides[0].open[1] } }
+
+test "with every stream taken, none gives way if its reset would be the last that may wait to be read" {
+    let s = crowd(PIPE_ENDING_STREAMS - 1)?
+    defer end_served(move s)
+    assert open_streams(s) == PIPE_OPEN_STREAMS
+    assert unread(s).1 == PIPE_ENDING_STREAMS - 1
+    // What is read makes room enough.
+    turn_b(mut s)
+    turn_a(mut s)
+    turn_b(mut s)
+    assert frame_sizes(mut s).contains(7)
+}
+
+test "with every stream taken by groups that go on, one gives way though others ended unread" {
+    let s = crowd(1)?
+    defer end_served(move s)
+    assert open_streams(s) == PIPE_OPEN_STREAMS
+    assert unread(s).1 == 2
 }
 
 /// The byte at a place in a stream.

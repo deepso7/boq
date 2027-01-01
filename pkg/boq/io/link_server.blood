@@ -257,6 +257,7 @@ impl boq.Link for ServerLink {
         let .Some(stats) = l.server.stats(c.id) else { return 0 }
         stats.send_buffered.saturating_sub(stats.in_flight)
     }
+    fn awaits_reader(l: Self, conn: u64) -> bool { is_worker(l, conn) && l.ports[0].awaits_reader(conn) }
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64> {
         if is_worker(l, conn) { return l.ports[0].send_buffered(conn, id) }
         let .Ok(s) = try server_stream(l, conn, id) else { return .None }
