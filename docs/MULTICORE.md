@@ -37,12 +37,20 @@ single-threaded builds prior to multi-worker support. Multi-worker benchmarks ar
   one upstream subscription per track per worker, break duplicate-publisher ties deterministically by lowest
   `worker_index`, and fail over to waiting publishers on other workers when an active publisher leaves.
 - **Per-worker memory and limits:** Unlike single-worker `07 ↔ 04` relaying (which shares one `Origin` without copying
-  payloads), cross-worker fanout copies serialized `moq-lite-07` frames through the bridge and mirrors cached groups in
-  each worker's `Origin`. All `RelayOptions.node` limits apply **per worker** (default 64 MiB `Origin` max with a
+  payloads), cross-worker fanout copies serialized `moq-lite-07` frames through the bridge, and each worker has its own
+  history in its `Origin`. All `RelayOptions.node` limits apply **per worker** (default 64 MiB `Origin` max with a
   32 MiB history target, 3 MiB client `media_send_cap`), except `fanout_send_budget` (default 16 MiB), which is shared
   loosely as `min(budget, max(2 * (budget / workers), media_send_cap))` (16, 8, and 4 MiB/worker at 2, 4, and 8
   workers, floored at 3 MiB/worker from 11 to 32 workers). `MoqServerConfig.max_connections` (default 10,000) is shared
   globally across all workers.
+- **Shared payloads (`pkg/boq/io/vault.blood`):** Under `RelayWorkers` (`> 1` worker), completed groups of at least
+  16 KiB share one immutable payload copy across workers with identical bytes, matched by hashed `(path, track, key)`
+  and full byte comparison. Each worker keeps its own frame metadata, counts full bytes against its `Origin` limits,
+  serves late joins, and evicts independently. Workers retaining a shared group still share it after others evict,
+  and the last frees it on eviction or close. Groups under 16 KiB, arriving, incomplete or aborted, with released
+  frames, or hash-colliding with different bytes stay private, so unshared groups and disjoint histories keep
+  worst-case memory at the sum of workers' `Origin` limits. Only `RelayWorkers` enables this, not
+  `ServerLink.from_worker` or direct `boq.Node`, since `Origin.frame_slice` returns `.None` for shared groups.
 - **Flow skew:** Linux assigns UDP flows to `SO_REUSEPORT` sockets by 4-tuple hash. Small client counts can cluster on
   a subset of workers. Each publisher's QUIC receive path lives on one worker, which serves local subscribers and up to
   `N - 1` bridge pipes.
@@ -95,3 +103,20 @@ compiled example, see `relay_workers` in [apps/boq/main.blood](../apps/boq/main.
   workers notice within one 200 ms poll turn and run `Relay.shutdown` with the remaining time. On failure, only the
   first failing worker returns `Start`, `NotStarted`, or `Relay` while siblings shut down cleanly (or return
   `Shutdown(.Timeout)` if clients miss final ACKs).
+
+## Testing cross-worker delivery on Linux
+
+`./scripts/multicore.sh` runs client-facing QUIC clients and proves tracks cross workers over the in-memory bridge.
+
+```sh
+./scripts/multicore.sh                         # Linux (builds apps/boq unless BOQ is set)
+BOQ=/path/to/linux-boq ./scripts/multicore.sh  # non-Linux (runs in an alpine:3 Docker container)
+```
+
+- **Prerequisites and env:** Linux needs `bash`, `strace` (`-D -f`), `openssl`, `/proc`, and `blood` if `BOQ` is unset.
+  Non-Linux needs `docker` (`alpine:3` with `apk` access) and a Linux `BOQ` binary. `WORKERS` defaults to `4`, and
+  `KEEP_LOGS=1` keeps logs on pass on Linux.
+- **Checks:** Traces `sendto`/`sendmsg`/`sendmmsg` under `strace` on `127.0.0.1:0`, confirms via `/proc` and `strace`
+  that each client maps to one worker thread and all four `lite-04`/`lite-07` pairs (4–24 subscribers each) cross
+  workers, verifies all 2,000 lines per track arrive intact and ordered within each group, checks `+`/`-` watcher
+  announcements, and verifies clean `SIGTERM` exit with watchers connected and no stderr beyond `listening <addr>`.
