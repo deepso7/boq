@@ -116,6 +116,9 @@ pub struct ResourceLimits {
     pub max_buffered_bytes: u64 = 8388608
     /// Incoming groups plus bidirectional streams in both directions.
     pub max_streams: u64 = 320
+    /// Maximum concurrent subscriptions per peer. The fixed 64-range limit per Lite-07
+    /// subscription is independent, and upstream aggregation is per track per worker
+    /// (see `docs/MULTICORE.md`).
     pub max_subscriptions: u64 = 64
     pub max_announcements: u64 = 1024
 }

@@ -1,0 +1,693 @@
+namespace boq
+
+// Several workers of one relay. Nodes 0 up to the number of workers are these, connected
+// to each other, and those after are peers: the i-th on worker peers[i].0, by the
+// connection that sim_peer names.
+
+/// Workers and a client for each of `peers`. Nothing has run yet.
+priv fn sim_workers(relay: NodeConfig, count: u64, peers: Vec<(u64, Version)>) -> Sim {
+    let configs: Vec<NodeConfig> = [NodeConfig { worker_index: i, ..relay } for i in 0..count]
+    for _ in peers { configs.push(NodeConfig {}) }
+    let s = sim_new(configs)
+    for a in 0..count {
+        for b in a + 1..count {
+            s.link.conns.push(FlConn { ends: [a, b], workers: true, max_uni: 10_000, max_bidi: 10_000 })
+            let now = sim_time(s)
+            s.nodes[a].on_worker_connected(std.u64.MAX - b, now)
+            s.nodes[b].on_worker_connected(std.u64.MAX - a, now)
+        }
+    }
+    for i in 0..peers.len() { let _ = sim_connect_as(mut s, count + i, peers[i].0, peers[i].1) }
+    s
+}
+
+/// The connection of a peer's node.
+priv fn sim_peer(s: Sim, node: u64) -> u64 { s.nodes[node].sessions[0].conn }
+
+priv fn sim_watch_all(mut s: Sim, node: u64) fails { NodeError } {
+    let conn = sim_peer(s, node)
+    let _ = s.nodes[node].watch_announcements(conn, Path.empty())?
+}
+
+priv fn sim_ask(mut s: Sim, node: u64, path: str) -> u64 fails { PathError, NodeError } {
+    let conn = sim_peer(s, node)
+    sim_subscribe(mut s, node, conn, path, VIDEO)?
+}
+
+priv fn sim_unpublish(mut s: Sim, node: u64, path: str) fails { PathError, OriginError, NotFound } {
+    let id = s.nodes[node].origin().find_broadcast(Path.parse(path)?) ?? fail NotFound {}
+    s.nodes[node].unpublish_broadcast(id)?
+}
+
+/// The workers that have a broadcast from a peer of their own.
+priv fn sim_homes(s: Sim, workers: u64, path: str) -> Vec<u64> fails { PathError } {
+    let out: Vec<u64> = []
+    for i in 0..workers {
+        let .Some(id) = s.nodes[i].origin().find_broadcast(Path.parse(path)?) else { continue }
+        if s.nodes[i].origin().broadcast(id) is .Some(b) && !node_from_worker(s.nodes[i], b) { out.push(i) }
+    }
+    out
+}
+
+/// The worker that each one gets a broadcast from: itself, or none.
+priv fn sim_sources(s: Sim, workers: u64, path: str) -> Vec<Option<u64>> fails { PathError } {
+    let out: Vec<Option<u64>> = []
+    for i in 0..workers {
+        let from: Option<u64> = .None
+        if s.nodes[i].origin().find_broadcast(Path.parse(path)?) is .Some(id) && s.nodes[i].origin().broadcast(id) is .Some(b) {
+            from = .Some(i)
+            if node_from_worker(s.nodes[i], b) { from = .Some(std.u64.MAX - (b.owner_conn ?? 0)) }
+        }
+        out.push(from)
+    }
+    out
+}
+
+/// The connections between workers all live, whatever happened.
+priv fn sim_mesh_lives(s: Sim) -> bool {
+    for c in s.link.conns { if c.workers && c.closed { return false } }
+    true
+}
+
+/// How many subscriptions a worker serves another.
+priv fn sim_worker_serves(s: Sim, at: u64, to: u64) -> u64 {
+    let .Some(si) = s.nodes[at].index.get_cloned(std.u64.MAX - to) else { return 0 }
+    s.nodes[at].sessions[si].serves.len()
+}
+
+priv fn is_ok(e: NodeEvent) -> bool { e is .SubscribeOk { .. } }
+priv fn is_active(e: NodeEvent) -> bool { e is .Announced { active: true, .. } }
+priv fn is_inactive(e: NodeEvent) -> bool { e is .Announced { active: false, .. } }
+priv fn is_cancelled(e: NodeEvent) -> bool { e is .SubCancelled { .. } }
+
+/// One publisher on worker 0, one subscriber there and two on each of the others.
+priv fn check_workers(publisher: Version, subscriber: Version) fails { PathError, OriginError, NodeError, NotFound } {
+    let s = sim_workers(RELAY, 3, [(0, publisher), (0, subscriber), (1, subscriber), (1, subscriber), (2, subscriber), (2, subscriber)])
+    for node in 4..9 { sim_watch_all(mut s, node)? }
+    let track = sim_publish(mut s, 3, "live/a")?
+    sim_run(mut s)?
+    // To each of them it came through one relay.
+    for node in 4..9 {
+        assert s.logs[node] == [.Announced { conn: sim_peer(s, node), path: Path.parse("live/a")?, active: true, hops: [77] }]
+        let _ = sim_ask(mut s, node, "live/a")?
+    }
+    sim_run(mut s)?
+    for key in [3u64, 4, 70_000] {
+        let g = s.nodes[3].begin_group(track, key, sim_time(s))?
+        for text in ["", "a", "bc".repeat(3_000)] {
+            let _ = s.nodes[3].publish_frame(g, std.bytes.of_str(text))?
+            sim_run(mut s)?
+        }
+        s.nodes[3].finish_group(g)?
+        sim_run(mut s)?
+    }
+    for node in 4..9 {
+        let want: Vec<str> = []
+        for key in [3u64, 4, 70_000] { for text in ["", "a", "bc".repeat(3_000)] { want.push("$key:$text") } }
+        assert sim_frames(s, node, 0) == want
+        assert sim_count(s, node, is_ok) == 1
+        assert sim_count(s, node, { e => e is .GroupEnded { .. } }) == 3
+    }
+    // One subscription each, however many want it, and none between those that only receive.
+    assert s.nodes[3].sessions[0].serves.len() == 1
+    assert [sim_worker_serves(s, 0, 1), sim_worker_serves(s, 0, 2)] == [1, 1]
+    assert [sim_worker_serves(s, 1, 0), sim_worker_serves(s, 1, 2), sim_worker_serves(s, 2, 0), sim_worker_serves(s, 2, 1)] == [0, 0, 0, 0]
+    // It lasts until the last of them leaves.
+    for (node, left) in [(5u64, 1u64), (6, 0)] {
+        let conn = sim_peer(s, node)
+        s.nodes[node].unsubscribe(conn, 0)
+        sim_run(mut s)?
+        assert sim_worker_serves(s, 0, 1) == left && sim_worker_serves(s, 0, 2) == 1
+    }
+    s.nodes[3].end_track(track)?
+    for _ in 0..6 { sim_wait(mut s, 250)? }
+    for node in [4u64, 7, 8] { assert sim_count(s, node, { e => e is .TrackEnded { .. } }) == 1 }
+    sim_unpublish(mut s, 3, "live/a")?
+    sim_run(mut s)?
+    for node in 4..9 { assert sim_count(s, node, is_active) == 1 && sim_count(s, node, is_inactive) == 1 }
+    for i in 0..3 { assert s.nodes[i].origin().total_bytes() == 0 }
+    assert sim_mesh_lives(s)
+}
+
+test "workers carry a lite-04 track to lite-04 subscribers" { check_workers(.Lite04, .Lite04)? }
+
+test "workers carry a lite-04 track to lite-07 subscribers" { check_workers(.Lite04, .Lite07)? }
+
+test "workers carry a lite-07 track to lite-04 subscribers" { check_workers(.Lite07, .Lite04)? }
+
+test "workers carry a lite-07 track to lite-07 subscribers" { check_workers(.Lite07, .Lite07)? }
+
+test "all workers make the same claim of a broadcast" {
+    for publisher in [Version.Lite04, .Lite07] {
+        // Another relay between the publisher, on node 7, and worker 1.
+        let s = sim_workers(RELAY, 3, [(0, .Lite07), (1, .Lite07), (2, .Lite07)])
+        s.nodes.push(Node.new(NodeConfig { hop_id: 55, ..RELAY }, [90; 32]))
+        s.nodes.push(Node.new(NodeConfig {}, [91; 32]))
+        for _ in 0..2 { s.logs.push([]) }
+        let _ = sim_connect_as(mut s, 7, 6, publisher)
+        let _ = sim_connect_as(mut s, 6, 1, publisher)
+        for node in 3..6 { sim_watch_all(mut s, node)? }
+        let _ = sim_publish(mut s, 7, "live/a")?
+        sim_run(mut s)?
+        let heard: Vec<Heard07> = []
+        for node in 3..6 {
+            let .Some(f) = s.nodes[node].sessions[0].ann.fronts.get_view_str("live/a") else { fail NotFound {} }
+            heard.push(f.to_owned())
+        }
+        assert heard[0].claim.chain == [55, 77]
+        for h in heard { assert h.identity == heard[0].identity && h.claim == heard[0].claim }
+    }
+}
+
+test "workers pass on that a lite-04 publisher refused, and no OK before" {
+    for subscriber in [Version.Lite04, .Lite07] {
+        let s = sim_workers(RELAY, 3, [(2, subscriber)])
+        let up = sim_connect(mut s, 9, 0)
+        sim_run(mut s)?
+        let out = std.bytes.Bytes.new()
+        encode_message(mut out, Announce { active: true, suffix: Path.parse("b")?, hops: [] }, .Lite04)?
+        sim_add(mut s, 9, up, sim_streams(s, up, 1, .Bidi)[0], out, false)?
+        sim_run(mut s)?
+        let _ = sim_ask(mut s, 3, "b")?
+        for _ in 0..4 { sim_wait(mut s, 500)? }
+        assert s.logs[3].is_empty()
+        s.link.at = 9
+        s.link.abandon(up, sim_streams(s, up, 1, .Bidi)[1], .NotFound)
+        sim_run(mut s)?
+        assert s.logs[3] == [.SubCancelled { conn: sim_peer(s, 3), sub_id: 0, code: 0x33 }]
+        for i in [0u64, 2] {
+            let .Some(b) = s.nodes[i].origin().find_broadcast(Path.parse("b")?) else { fail NotFound {} }
+            assert s.nodes[i].origin().find_track(b, "video").is_none()
+        }
+        // It can be asked again, and this time the publisher agrees, before it has any group.
+        let _ = sim_ask(mut s, 3, "b")?
+        sim_run(mut s)?
+        assert s.logs[3].len() == 1
+        let again = sim_streams(s, up, 1, .Bidi)[2]
+        sim_add(mut s, 9, up, again, wire_reply(.Ok { priority: 0, max_age_ms: 0, start: .None, end: .None })?, false)?
+        sim_run(mut s)?
+        // Lite-07 has no word for this. Its answer says where groups start.
+        assert sim_count(s, 3, is_ok) == if subscriber == .Lite04 { 1 } else { 0 }
+        assert sim_mesh_lives(s)
+    }
+}
+
+test "workers pass on that a lite-07 publisher has no such track" {
+    let s = sim_workers(RELAY, 2, [(1, .Lite04)])
+    let up = sim_connect_as(mut s, 0, 9, .Lite07)
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let _ = sim_say(mut s, 9, up, .Uni, wire07_announce(true, [.Ok, claim_start07("a", "x", [])?, .Synced { prefix_id: 0 }])?, false)?
+    sim_run(mut s)?
+    let _ = sim_ask(mut s, 2, "a")?
+    sim_run(mut s)?
+    assert s.logs[2].is_empty()
+    let info: Option<u64> = .None
+    for ses in s.nodes[0].sessions { for b in ses.bidis { if ses.conn == up && b.kind == .AskTrack { info = b.stream } } }
+    s.link.at = 9
+    s.link.abandon(up, info ?? fail NotFound {}, .NotFound)
+    sim_run(mut s)?
+    assert s.logs[2] == [.SubCancelled { conn: sim_peer(s, 2), sub_id: 0, code: 0x33 }]
+    assert sim_mesh_lives(s)
+}
+
+test "workers keep the publisher they have, and fall back to another worker's" {
+    for version in [Version.Lite04, .Lite07] {
+        // The first is on the worker that would win if they were new.
+        let s = sim_workers(RELAY, 3, [(1, version), (0, version), (2, version), (2, version)])
+        sim_watch_all(mut s, 6)?
+        let first = sim_publish(mut s, 3, "a")?
+        sim_run(mut s)?
+        let _ = sim_ask(mut s, 6, "a")?
+        let second = sim_publish(mut s, 4, "a")?
+        sim_run(mut s)?
+        let _ = sim_group(mut s, 3, first, 1, ["first"])?
+        let _ = sim_group(mut s, 4, second, 1, ["second"])?
+        sim_run(mut s)?
+        assert sim_sources(s, 3, "a")? == [.Some(1), .Some(1), .Some(1)]
+        assert sim_frames(s, 6, 0) == ["1:first"] && s.logs[6].len() > 0 && sim_count(s, 6, is_active) == 1
+        s.link.conns[sim_peer(s, 3)].closed = true
+        sim_run(mut s)?
+        assert sim_sources(s, 3, "a")? == [.Some(0), .Some(0), .Some(0)]
+        assert sim_count(s, 6, is_active) == 2 && sim_count(s, 6, is_inactive) == 1 && sim_count(s, 6, is_cancelled) == 1
+        let _ = sim_ask(mut s, 6, "a")?
+        let _ = sim_group(mut s, 4, second, 2, ["second"])?
+        sim_run(mut s)?
+        assert sim_frames(s, 6, 1).contains("2:second")
+        assert sim_mesh_lives(s)
+    }
+}
+
+test "workers agree on one of several publishers that start at once, and again when it leaves" {
+    for version in [Version.Lite04, .Lite07] {
+        let s = sim_workers(RELAY, 3, [(2, version), (1, version), (0, version), (0, .Lite04), (1, .Lite04), (2, .Lite04)])
+        for node in 6..9 { sim_watch_all(mut s, node)? }
+        // The workers know each other and their peers, but not of the broadcasts.
+        sim_run(mut s)?
+        for node in 3..6 { let _ = sim_publish(mut s, node, "a")? }
+        for home in 0..3u64 {
+            sim_run(mut s)?
+            assert sim_homes(s, 3, "a")? == [home]
+            assert sim_sources(s, 3, "a")? == [.Some(home), .Some(home), .Some(home)]
+            for node in 6..9 { assert sim_count(s, node, is_active) == sim_count(s, node, is_inactive) + 1 }
+            // Whoever publishes, all subscribers get the same.
+            let track = s.nodes[5 - home].origin().find_track(s.nodes[5 - home].origin().find_broadcast(Path.parse("a")?) ?? fail NotFound {}, "video") ?? fail NotFound {}
+            for node in 6..9 { let _ = sim_ask(mut s, node, "a")? }
+            sim_run(mut s)?
+            let _ = sim_group(mut s, 5 - home, track, 10 + home, ["from $home"])?
+            sim_run(mut s)?
+            for node in 6..9 { assert sim_frames(s, node, home).contains("${10 + home}:from $home") }
+            // Both that are left were waiting, and take over at the same time.
+            sim_unpublish(mut s, 5 - home, "a")?
+        }
+        sim_run(mut s)?
+        assert sim_homes(s, 3, "a")?.is_empty() && sim_sources(s, 3, "a")? == [.None, .None, .None]
+        assert sim_mesh_lives(s)
+    }
+}
+
+test "workers agree on a publisher however news of them crosses" (seed: u64) {
+    let state = (seed + 1) * 0x9e37_79b9
+    for _ in 0..6 {
+        let peers: Vec<(u64, Version)> = [(i % 3, if next_random(mut state) % 2 == 0 { Version.Lite04 } else { .Lite07 }) for i in 0..6]
+        let s = sim_workers(NodeConfig { hop_id: 77, ..RELAY }, 3, peers)
+        let live: [bool; 6] = [false; 6]
+        for _ in 0..40 {
+            let i = next_random(mut state) % 6
+            if live[i] { sim_unpublish(mut s, 3 + i, "a")? } else { let _ = sim_publish(mut s, 3 + i, "a")? }
+            live[i] = !live[i]
+            // Each connection between workers stalls and goes on by itself.
+            for c in mut s.link.conns { if c.workers { c.paused = next_random(mut state) % 2 == 0 } }
+            for _ in 0..next_random(mut state) % 5 { let _ = sim_step(mut s) }
+        }
+        for c in mut s.link.conns { c.paused = false }
+        sim_run(mut s)?
+        let homes = sim_homes(s, 3, "a")?
+        let sources = sim_sources(s, 3, "a")?
+        let any = false
+        for i in 0..6 {
+            if !live[i] { continue }
+            any = true
+        }
+        if any {
+            assert homes.len() == 1 && sources == [.Some(homes[0]), .Some(homes[0]), .Some(homes[0])]
+            assert live[homes[0]] || live[homes[0] + 3]
+        } else {
+            assert homes.is_empty() && sources == [.None, .None, .None]
+        }
+        assert sim_mesh_lives(s)
+    }
+}
+
+test "a connection between workers carries more than one peer may ask for" {
+    let limits = ResourceLimits { max_subscriptions: 2, max_announcements: 2, max_streams: 12 }
+    let relay = NodeConfig { limits, max_active_writers: 1, stale_window: 1, max_incomplete_frame_bytes: 1, ..RELAY }
+    let peers: Vec<(u64, Version)> = [(i / 6, .Lite07) for i in 0..12]
+    let s = sim_workers(relay, 2, peers)
+    let tracks: Vec<TrackId> = []
+    for i in 0..12 { tracks.push(sim_publish(mut s, 2 + i / 2, "p$i")?) }
+    sim_run(mut s)?
+    for i in 0..12 { let _ = sim_ask(mut s, 8 + i / 2, "p$i")? }
+    sim_run(mut s)?
+    assert sim_worker_serves(s, 0, 1) == 12
+    // None of the groups ends, so each keeps its stream.
+    for i in 0..12 {
+        let g = s.nodes[2 + i / 2].begin_group(tracks[i], 1, sim_time(s))?
+        let _ = s.nodes[2 + i / 2].publish_frame(g, std.bytes.of_str("p$i"))?
+        sim_run(mut s)?
+    }
+    let held = 0u64
+    for v in s.nodes[0].sessions[s.nodes[0].index.get_cloned(std.u64.MAX - 1) ?? 9].serves { held += v.writers.len() }
+    assert held == 12
+    // Each peer may still only have one writer at a time.
+    for node in 8..14 { assert sim_frames(s, node, 0).len() + sim_frames(s, node, 1).len() == 1 }
+    for c in s.link.conns { assert !c.closed }
+    let c = s.nodes[0].worker_config
+    assert c.limits.max_subscriptions == 128 && c.limits.max_announcements == 1024
+}
+
+test "a worker writes no more groups to another than the bridge holds, and less if told so" {
+    let cases: Vec<(Option<u64>, u64)> = [
+        (.None, WORKER_MEDIA_BYTES), (.Some(3_145_728), WORKER_MEDIA_BYTES), (.Some(std.u64.MAX), WORKER_MEDIA_BYTES),
+        (.Some(100_000), 800_000), (.Some(1), 8),
+    ]
+    for (cap, want) in cases {
+        let n = Node.new(NodeConfig { media_send_cap: cap, ..RELAY }, [1; 32])
+        assert n.worker_config.media_send_cap == .Some(want)
+        // Peers have what was asked for.
+        assert n.config.media_send_cap == cap
+    }
+}
+
+test "workers share the starts that a publisher takes, and turn away only who exceeds them" {
+    let s = sim_workers(RELAY, 3, [(0, .Lite07)])
+    let conns: Vec<u64> = []
+    for i in 0..3 {
+        conns.push(sim_connect_as(mut s, i, 20 + i, .Lite07))
+        let _ = sim_say(mut s, 20 + i, conns[i], .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    }
+    let _ = sim_publish(mut s, 3, "a")?
+    sim_run(mut s)?
+    // 64 less the three shared kinds, by three workers.
+    for i in 0..3 {
+        let ranges = [SubRange07 { start: .Some(.Time { time: 100 * i + time }) } for time in 0..20]
+        let _ = sim_say(mut s, 20 + i, conns[i], .Bidi, wire07_subscribe(0, "a", ranges)?, false)?
+    }
+    sim_run(mut s)?
+    assert s.nodes[3].sessions[0].serves[0].ranges.len() == 60
+    for i in 0..3 {
+        let _ = sim_say(mut s, 20 + i, conns[i], .Bidi, wire07_subscribe(1, "a", [SubRange07 { start: .Some(.Time { time: 999 }) }])?, false)?
+        sim_run(mut s)?
+        assert sim_resets(s, i, conns[i]) == [0x30]
+    }
+    assert s.nodes[3].sessions[0].serves[0].ranges.len() == 60 && sim_mesh_lives(s)
+}
+
+test "a worker that goes away takes its broadcasts along" {
+    let s = sim_workers(RELAY, 2, [(0, .Lite07), (1, .Lite04), (1, .Lite04)])
+    sim_watch_all(mut s, 4)?
+    let _ = sim_publish(mut s, 2, "a")?
+    sim_run(mut s)?
+    let track = sim_publish(mut s, 3, "a")?
+    sim_run(mut s)?
+    assert sim_sources(s, 2, "a")? == [.Some(0), .Some(0)]
+    s.link.conns[0].closed = true
+    sim_run(mut s)?
+    assert sim_sources(s, 2, "a")? == [.Some(0), .Some(1)]
+    let _ = sim_ask(mut s, 4, "a")?
+    let _ = sim_group(mut s, 3, track, 1, ["x"])?
+    sim_run(mut s)?
+    assert sim_frames(s, 4, 0) == ["1:x"]
+}
+
+test "only relays connect to workers, and not to themselves" {
+    let now = std.time.Instant { ns: 0 }
+    let relay = Node.new(NodeConfig { worker_index: 3, ..RELAY }, [1; 32])
+    let client = Node.new(NodeConfig {}, [2; 32])
+    relay.on_worker_connected(std.u64.MAX - 3, now)
+    client.on_worker_connected(std.u64.MAX, now)
+    assert relay.sessions.is_empty() && client.sessions.is_empty()
+    relay.on_worker_connected(std.u64.MAX, now)
+    assert relay.sessions.len() == 1 && relay.sessions[0].worker == .Some(0)
+}
+
+test "workers and a relay that two of them know pass nothing in circles" {
+    for version in [Version.Lite04, .Lite07] {
+        let s = sim_workers(RELAY, 3, [(1, version), (2, version)])
+        // Relay 5 is on workers 0 and 2, and has a publisher and a subscriber of its own.
+        s.nodes.push(Node.new(NodeConfig { hop_id: 55, ..RELAY }, [90; 32]))
+        for i in 0..2u8 { s.nodes.push(Node.new(NodeConfig {}, [91 + i; 32])) }
+        for _ in 0..3 { s.logs.push([]) }
+        let _ = sim_connect_as(mut s, 5, 0, version)
+        let _ = sim_connect_as(mut s, 5, 2, version)
+        for node in 6..8 { let _ = sim_connect_as(mut s, node, 5, version) }
+        for node in [4u64, 7] { sim_watch_all(mut s, node)? }
+        let ours = sim_publish(mut s, 3, "ours")?
+        let theirs = sim_publish(mut s, 6, "theirs")?
+        sim_run(mut s)?
+        assert s.logs[4].contains(.Announced { conn: sim_peer(s, 4), path: Path.parse("ours")?, active: true, hops: [77] })
+        assert s.logs[4].contains(.Announced { conn: sim_peer(s, 4), path: Path.parse("theirs")?, active: true, hops: [55, 77] })
+        assert s.logs[7].contains(.Announced { conn: sim_peer(s, 7), path: Path.parse("ours")?, active: true, hops: [77, 55] })
+        assert sim_homes(s, 3, "ours")? == [1] && sim_homes(s, 3, "theirs")?.len() == 1
+        let _ = sim_ask(mut s, 4, "theirs")?
+        let _ = sim_ask(mut s, 7, "ours")?
+        let _ = sim_group(mut s, 3, ours, 1, ["ours"])?
+        let _ = sim_group(mut s, 6, theirs, 1, ["theirs"])?
+        sim_run(mut s)?
+        assert sim_frames(s, 4, 0) == ["1:theirs"] && sim_frames(s, 7, 0) == ["1:ours"]
+        // No echo keeps either alive.
+        sim_unpublish(mut s, 3, "ours")?
+        sim_unpublish(mut s, 6, "theirs")?
+        sim_run(mut s)?
+        for path in ["ours", "theirs"] {
+            assert sim_sources(s, 3, path)? == [.None, .None, .None]
+            assert s.nodes[5].origin().find_broadcast(Path.parse(path)?).is_none()
+        }
+        for node in [4u64, 7] { assert sim_count(s, node, is_active) == sim_count(s, node, is_inactive) }
+        assert sim_mesh_lives(s)
+    }
+}
+
+test "a worker takes what another already has rather than its own waiting publisher" {
+    let s = sim_workers(RELAY, 3, [(1, .Lite04), (0, .Lite07), (2, .Lite04)])
+    sim_watch_all(mut s, 5)?
+    for node in 3..5 {
+        let _ = sim_publish(mut s, node, "a")?
+        sim_run(mut s)?
+    }
+    // Worker 2's comes a longer way than that of worker 0.
+    let far = sim_connect(mut s, 9, 2)
+    sim_run(mut s)?
+    let out = std.bytes.Bytes.new()
+    encode_message(mut out, Announce { active: true, suffix: Path.parse("a")?, hops: [5, 6] }, .Lite04)?
+    sim_add(mut s, 9, far, sim_streams(s, far, 1, .Bidi)[0], out, false)?
+    sim_run(mut s)?
+    assert sim_homes(s, 3, "a")? == [1]
+    // Worker 0 hears late that the first is gone, when worker 2 has replaced it.
+    s.link.conns[0].paused = true
+    sim_unpublish(mut s, 3, "a")?
+    for _ in 0..50 { let _ = sim_step(mut s) }
+    assert sim_sources(s, 3, "a")? == [.Some(1), .Some(2), .Some(2)]
+    s.link.conns[0].paused = false
+    sim_run(mut s)?
+    assert sim_sources(s, 3, "a")? == [.Some(2), .Some(2), .Some(2)]
+    assert sim_count(s, 5, is_active) == 2 && sim_count(s, 5, is_inactive) == 1
+}
+
+// Payloads that workers share. What a node sends may not depend on it.
+
+priv fn sim_share(mut s: Sim) { s.link.shares = true }
+
+test "the fake link refuses payloads and ranges that it doesn't have, as the real one does" {
+    let l = fl_new()
+    l.conns.push(FlConn { ends: [0, 1] })
+    let id = l.open(0, .Uni)?
+    let data = std.bytes.Bytes.new()
+    data.push_str("abcd")
+    let kept = l.keep("x", mut data) ?? fail NotFound {}
+    assert (try l.write_kept(0, id, kept + 1, 0, 1)) == .Err(.Unknown)
+    assert (try l.write_kept(0, id, std.u64.MAX, 0, 1)) == .Err(.Unknown)
+    for (start, len) in [(4u64, 1u64), (5, 0), (0, 5), (std.u64.MAX, 1), (1, std.u64.MAX)] {
+        assert (try l.write_kept(0, id, kept, start, len)) == .Err(.Unknown)
+    }
+    assert l.conn_send_buffered(0) == 0
+    assert l.write_kept(0, id, kept, 1, 3)? == 3 && l.write_kept(0, id, kept, 4, 0)? == 0
+    let _ = l.release_kept(kept)
+    assert (try l.write_kept(0, id, kept, 0, 1)) == .Err(.Unknown)
+    l.at = 1
+    let out = std.bytes.Bytes.new()
+    let _ = l.read(0, id, mut out, 10)?
+    assert out.to_str()? == "bcd"
+}
+
+/// A group of three frames, large enough to share: 18,000 bytes or more.
+priv fn sim_large_group(mut s: Sim, node: u64, track: TrackId, key: u64) fails { OriginError } {
+    let g = s.nodes[node].begin_group(track, key, sim_time(s))?
+    for part in ["x", "y", "z"] { let _ = s.nodes[node].publish_frame(g, std.bytes.of_str("$key$part".repeat(6_000 / "$key$part".len() + 1)))? }
+    s.nodes[node].finish_group(g)?
+}
+
+/// Checks that the link has as many users of each payload as there are groups with it, and returns how many payloads
+/// are in use.
+priv fn sim_check_kept(s: Sim, workers: u64) -> u64 {
+    let users: Vec<u64> = [0u64 for _ in s.link.kept]
+    for i in 0..workers {
+        assert s.nodes[i].origin.unkept.is_empty() && s.nodes[i].whole.is_empty()
+        for g in s.nodes[i].origin.groups.data {
+            let .Some(kept) = g.kept else { continue }
+            assert g.bytes.is_empty() && g.kept_len == s.link.kept[kept].data.len()
+            users[kept] += 1
+        }
+    }
+    let live = 0u64
+    for i in 0..users.len() {
+        assert users[i] == s.link.kept[i].users
+        if users[i] > 0 { live += 1 }
+    }
+    live
+}
+
+priv fn late_join(mut s: Sim, at: u64, peer: u64, start: Option<Anchor07>) -> (u64, u64) fails { PathError, LinkError, CodecError, NotFound } {
+    let conn = sim_connect_as(mut s, at, peer, .Lite07)
+    let _ = sim_say(mut s, peer, conn, .Uni, wire07_uni(.Setup, Setup07 {})?, true)?
+    let id = sim_say(mut s, peer, conn, .Bidi, wire07_subscribe(0, "a", [SubRange07 { start }])?, false)?
+    sim_run(mut s)?
+    (conn, id)
+}
+
+/// What a late reader hears: replies, and the bytes of every group.
+priv struct Joined { said: Vec<SubscribeReply07>, groups: Vec<(u64, std.bytes.Bytes)> }
+
+/// Of two workers, readers that start in seven ways, first all of the publisher's worker. Also how often a payload was
+/// there already, and how many groups the other worker has.
+priv fn late_joins(shares: bool, target: Option<u64>) -> (Vec<Joined>, u64, u64) fails { PathError, OriginError, LinkError, CodecError, NotFound } {
+    let s = sim_workers(RELAY, 2, [(0, .Lite07)])
+    s.link.shares = shares
+    for i in 0..2 { s.nodes[i].config.track_history_target = target }
+    let track = sim_publish(mut s, 2, "a")?
+    sim_run(mut s)?
+    for at in 0..2 { let _ = late_join(mut s, at, 20 + at, position07(0, 0))? }
+    for i in 1..13u64 {
+        sim_large_group(mut s, 2, track, i * 10)?
+        sim_run(mut s)?
+        // The first readers take it all, or it would have to stay.
+        for at in 0..2 { let _ = hear07_groups(mut s, 2 + at, 20 + at, i - 1)? }
+        sim_wait(mut s, 100)?
+    }
+    let starts: Vec<Option<Anchor07>> = [
+        position07(0, 0), position07(30, 0), position07(100, 1), .Some(.Time { time: 55 }), .Some(.Time { time: 105 }),
+        .Some(.Live { latest: false, max_age_ms: .Some(250) }), .Some(LIVE07),
+    ]
+    let out: Vec<Joined> = []
+    for at in 0..2 {
+        for i in 0..starts.len() {
+            let peer = 30 + at * 10 + i
+            let (conn, id) = late_join(mut s, at, peer, starts[i])?
+            let (said, _) = sim_hear(mut s, peer, conn, id)?
+            let groups = hear07_groups(mut s, conn, peer, 0)?
+            groups.sort_by { a, b => a.0.cmp(b.0) }
+            out.push(Joined { said: read07_replies(said.view_of())?, groups: move groups })
+        }
+    }
+    let _ = sim_check_kept(s, 2)
+    let held = s.nodes[1].origin().groups_in_range(s.nodes[1].sessions[0].recvs[0].track, .None, .None).len()
+    (move out, s.link.hits, held)
+}
+
+test "late readers of any worker hear the same whether groups are shared or not" {
+    for target in [Option<u64>.None, .Some(100_000)] {
+        let (alone, none, held) = late_joins(false, target)?
+        let (shared, hits, still) = late_joins(true, target)?
+        assert none == 0 && hits == 12 && held == still
+        assert if target.is_none() { held == 12 } else { held < 12 }
+        for i in 0..14 {
+            assert alone[i].said == shared[i].said && !alone[i].groups.is_empty()
+            assert [g.0 for g in alone[i].groups] == [g.0 for g in shared[i].groups]
+            for j in 0..alone[i].groups.len() { assert alone[i].groups[j].1.view_of() == shared[i].groups[j].1.view_of() }
+        }
+        for i in 0..7 { assert alone[i].said == alone[i + 7].said && [g.0 for g in alone[i].groups] == [g.0 for g in alone[i + 7].groups] }
+    }
+}
+
+test "workers give up shared payloads as each evicts them, and all with the broadcast" {
+    let s = sim_workers(RELAY, 3, [(0, .Lite07), (0, .Lite07), (1, .Lite04), (2, .Lite07)])
+    sim_share(mut s)
+    // Each worker keeps another length of history.
+    for i in 0..3 { s.nodes[i].config.track_history_target = .Some(40_000 * (i + 1)) }
+    for node in 4..7 { sim_watch_all(mut s, node)? }
+    let track = sim_publish(mut s, 3, "a")?
+    sim_run(mut s)?
+    for node in 4..7 { let _ = sim_ask(mut s, node, "a")? }
+    sim_run(mut s)?
+    for key in 1..61u64 {
+        sim_large_group(mut s, 3, track, key)?
+        sim_run(mut s)?
+        // Few more than the longest history has, however many there were.
+        assert sim_check_kept(s, 3) <= 10
+        if key == 30 {
+            let conn = sim_peer(s, 5)
+            s.nodes[5].unsubscribe(conn, 0)
+        }
+    }
+    assert s.link.kept.len() == 60 && s.link.hits >= 60
+    assert sim_count(s, 4, { e => e is .GroupEnded { .. } }) == 60 && sim_count(s, 6, { e => e is .GroupEnded { .. } }) == 60
+    sim_unpublish(mut s, 3, "a")?
+    for _ in 0..40 { sim_wait(mut s, 250)? }
+    assert sim_check_kept(s, 3) == 0
+    for k in s.link.kept { assert k.users == 0 && k.data.cap() == 0 }
+}
+
+test "a group whose name has other bytes stays with its worker, and is served from there" {
+    let s = sim_workers(RELAY, 2, [(0, .Lite07), (1, .Lite07)])
+    sim_share(mut s)
+    sim_watch_all(mut s, 3)?
+    let track = sim_publish(mut s, 2, "a")?
+    sim_run(mut s)?
+    let _ = sim_ask(mut s, 3, "a")?
+    sim_run(mut s)?
+    sim_large_group(mut s, 2, track, 1)?
+    sim_run(mut s)?
+    assert sim_check_kept(s, 2) == 1
+    // What the next group will be called, for something else.
+    let t = s.nodes[0].origin().groups_in_range(s.nodes[0].sessions[1].recvs[0].track, .None, .None)[0]
+    let name = node_group_name(s.nodes[0], t, 2) ?? fail NotFound {}
+    let first = node_group_name(s.nodes[0], t, 1) ?? fail NotFound {}
+    assert first.view_of() == s.link.kept[0].name.view_of()
+    let other = std.bytes.Bytes.new()
+    other.push_str("other".repeat(4_000))
+    s.link.kept.push(FlKept { name, users: 1, data: move other })
+    sim_large_group(mut s, 2, track, 2)?
+    sim_run(mut s)?
+    assert s.link.kept.len() == 2 && s.link.kept[1].users == 1
+    for i in 0..2 {
+        let whole = 0u64
+        for g in s.nodes[i].origin.groups.data { if g.key == 2 && g.kept.is_none() && g.bytes.len() > MIN_KEPT_BYTES { whole += 1 } }
+        assert whole == 1
+    }
+    let got = sim_frames(s, 3, 0)
+    assert got.len() == 6 && got[3].starts_with("2:2x2x") && got[5].starts_with("2:2z2z")
+}
+
+test "groups of different tracks never have the same name" {
+    let names: Vec<std.bytes.Bytes> = []
+    for (path, track) in [("a", "bc"), ("ab", "c"), ("a/b", "c"), ("a", "b/c"), ("abc", "")] {
+        let n = Node.new(RELAY, [1; 32])
+        let b = n.publish_broadcast(Path.parse(path)?)?
+        let t = n.ensure_track(b, track)?
+        let g = n.begin_group(t, 1, std.time.Instant { ns: 1 })?
+        for key in [1u64, 2, 256] { names.push(node_group_name(n, g, key) ?? fail NotFound {}) }
+    }
+    for i in 0..names.len() { for j in 0..i { assert names[i].view_of() != names[j].view_of() } }
+}
+
+test "only whole groups of some size are shared" {
+    let s = sim_workers(RELAY, 2, [(0, .Lite07), (1, .Lite07)])
+    sim_share(mut s)
+    sim_watch_all(mut s, 3)?
+    let track = sim_publish(mut s, 2, "a")?
+    sim_run(mut s)?
+    let _ = sim_ask(mut s, 3, "a")?
+    sim_run(mut s)?
+    for (key, size, is_whole, want) in [(1u64, 16_383u64, true, 0u64), (2, 16_384, false, 0), (3, 16_384, true, 1)] {
+        let g = s.nodes[2].begin_group(track, key, sim_time(s))?
+        let _ = s.nodes[2].publish_frame(g, std.bytes.of_str("x".repeat(size)))?
+        if is_whole { s.nodes[2].finish_group(g)? }
+        sim_run(mut s)?
+        assert sim_check_kept(s, 2) == want
+    }
+    assert sim_frames(s, 3, 0).len() == 3
+}
+
+/// An application on the second worker that subscribes early, or late to what the workers have already. Nothing is said
+/// of events that nobody took, so their frames have to stay readable.
+priv fn check_app(shares: bool, is_late: bool) fails { PathError, OriginError, NodeError, NotFound } {
+    let s = sim_workers(RELAY, 2, [(0, .Lite07), (1, .Lite07)])
+    s.link.shares = shares
+    sim_watch_all(mut s, 3)?
+    let track = sim_publish(mut s, 2, "a")?
+    sim_run(mut s)?
+    if !is_late { let _ = sim_subscribe(mut s, 1, std.u64.MAX, "a", SubscribeUpdate { start: .Some(0), ..VIDEO })? }
+    let _ = sim_ask(mut s, 3, "a")?
+    sim_run(mut s)?
+    for key in 1..5u64 {
+        sim_large_group(mut s, 2, track, key)?
+        sim_run(mut s)?
+    }
+    if is_late { let _ = sim_subscribe(mut s, 1, std.u64.MAX, "a", SubscribeUpdate { start: .Some(0), ..VIDEO })? }
+    sim_run(mut s)?
+    let keys: Vec<u64> = []
+    for e in s.logs[1] {
+        let .FrameReceived { group_id, frame_idx, size, .. } = e else { continue }
+        let data = s.nodes[1].origin().frame_slice(group_id, frame_idx, 0, size) ?? fail NotFound {}
+        assert data.len() == size
+        if frame_idx == 0 { keys.push(if s.nodes[1].origin().group(group_id) is .Some(g) { g.key } else { 0 }) }
+    }
+    keys.sort()
+    assert keys == [1, 2, 3, 4]
+}
+
+test "an application of a relay can read every frame it is told of, early or late" {
+    check_app(false, false)?
+    check_app(false, true)?
+    // Its own tracks aren't given away even if the link would take them.
+    check_app(true, false)?
+}

@@ -4,6 +4,7 @@
 #
 #   BOQ_INTEROP_DIR  where binaries, the certificate and builds live (/tmp/boq-interop)
 #   MOQ_REPO         a checkout of moq-dev/moq to build from, if there are no binaries yet
+#   BOQ_RELAY_WORKERS  run the boq relay with this many workers (default: its own), and fail if it falls back to fewer
 #   KEEP_LOGS=1      keep the logs even if everything passes
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -145,10 +146,17 @@ boq_listening() { boq_port=$(sed -n 's/^listening 127\.0\.0\.1:\([0-9]*\)$/\1/p'
 "$relay_bin" --listen 127.0.0.1:0 --listen-tls-cert "$ca" --listen-tls-key "$dir/key.pem" --auth-public "" --web-ws=false \
     >"$logs/moq-relay.log" 2>&1 &
 moq_pid=$!
-"$boq" relay --version auto --listen 127.0.0.1:0 --cert "$ca" --key "$dir/key.pem" 2>"$logs/boq-relay.log" &
+"$boq" relay --version auto --listen 127.0.0.1:0 --cert "$ca" --key "$dir/key.pem" \
+    ${BOQ_RELAY_WORKERS:+--workers "$BOQ_RELAY_WORKERS"} 2>"$logs/boq-relay.log" &
 boq_pid=$!
 until_true 10 moq_listening || { echo "moq-relay didn't start"; cat "$logs/moq-relay.log"; exit; }
 until_true 10 boq_listening || { echo "boq relay didn't start"; cat "$logs/boq-relay.log"; exit; }
+# The relay says so before it listens. Without this, a run with fewer workers would pass as one with all of them.
+if grep -q '; falling back to [0-9]* worker' "$logs/boq-relay.log"; then
+    echo "FAIL boq relay didn't run with BOQ_RELAY_WORKERS=$BOQ_RELAY_WORKERS:"
+    cat "$logs/boq-relay.log"
+    exit
+fi
 
 names=()
 titles=()

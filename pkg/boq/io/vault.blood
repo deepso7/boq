@@ -1,0 +1,155 @@
+/// Payloads of whole groups that the workers of a relay have in common.
+///
+/// Each worker has its own history, limits and readers. Only the bytes are shared: they never change, and the last
+/// worker to give them up frees them. So there is never more here than all their
+/// histories count together. The lock is held to look a payload up, never to copy or compare it.
+namespace boq.io
+
+priv struct Vault {
+    /// By handle. Empty ones are in `free`.
+    data: Vec<Option<std.sync.Shared<std.bytes.Bytes>>>
+    names: Vec<u64> = []
+    /// How many workers use it.
+    users: Vec<u64> = []
+    free: Vec<u64> = []
+    /// Which handle a name has.
+    index: Map<u64, u64>
+}
+
+priv fn new_vault() -> Vault { Vault { data: Vec.new_linear(), index: Map.new() } }
+
+priv fn release_vault(move vault: std.sync.Shared<std.sync.Mutex<Vault>>) {
+    std.sync.Shared.release_mutex_with(move vault) { move v =>
+        let Vault { data, .. } = v
+        data.drain_with { move one => if move one is .Some(d) { std.sync.Shared.release(move d) } }
+    }
+}
+
+/// One more user of a payload, with a reference of its own.
+priv linear struct Kept {
+    at: u64
+    data: std.sync.Shared<std.bytes.Bytes>
+    is_new: bool
+}
+
+/// Keeps a payload for this worker. It holds a reference of its own, so that writing takes no lock.
+priv fn port_keep(mut p: WorkerPort, name: u64, mut data: std.bytes.Bytes) -> Option<u64> {
+    let .Some(kept) = move vault_keep(p.vault, name, mut data) else { return .None }
+    let Kept { at, data: one, .. } = kept
+    if (try p.held_free.pop()) is .Ok(i) {
+        // The place is empty, or it wouldn't be free.
+        let old = std.mem.replace(mut p.held[i], .Some(move one))
+        if move old is .Some(d) { std.sync.Shared.release(move d) }
+        p.held_as[i] = at
+        return .Some(i)
+    }
+    p.held.push_linear(.Some(move one))
+    p.held_as.push(at)
+    .Some(p.held_as.len() - 1)
+}
+
+/// Whether a payload has `len` bytes from `start` on.
+priv fn has_range(data: std.bytes.Bytes, start: u64, len: u64) -> bool { start <= data.len() && len <= data.len() - start }
+
+priv fn port_release(mut p: WorkerPort, i: u64) -> std.bytes.Bytes {
+    if i >= p.held.len_linear() { return std.bytes.Bytes.new() }
+    let old = std.mem.take(mut p.held[i])
+    if move old is .Some(d) { std.sync.Shared.release(move d) } else { return std.bytes.Bytes.new() }
+    p.held_free.push(i)
+    vault_release(p.vault, p.held_as[i])
+}
+
+/// Writes to another worker. The pipe copies under its own lock, as for any write.
+priv fn port_write_kept(mut p: WorkerPort, conn: u64, id: u64, kept: u64, start: u64, len: u64) -> u64 fails { boq.LinkError } {
+    if kept >= p.held.len_linear() { fail .Unknown }
+    let one: std.sync.Shared<std.bytes.Bytes> = if p.held[kept] is .Some(d) { d.share() } else { fail .Unknown }
+    let result: Result<u64, boq.LinkError> = one.with { b =>
+        if has_range(b, start, len) { try p.write(conn, id, b.view_of()[start..start + len]) } else { Result.Err(.Unknown) }
+    }
+    std.sync.Shared.release(move one)
+    result?
+}
+
+/// Gives up all that a worker still uses.
+priv fn leave_vault(vault: std.sync.Shared<std.sync.Mutex<Vault>>, move held: Vec<Option<std.sync.Shared<std.bytes.Bytes>>>, held_as: Vec<u64>) {
+    let i = held_as.len()
+    while i > 0 {
+        i -= 1
+        let .Ok(one) = move (try held.pop_linear()) else { break }
+        if move one is .Some(d) {
+            std.sync.Shared.release(move d)
+            let _ = vault_release(vault, held_as[i])
+        }
+    }
+    held.drain_with { move one => if move one is .Some(d) { std.sync.Shared.release(move d) } }
+}
+
+/// Keeps `data`, or finds the same bytes under that name. Either way what is left in `data` is only good for its storage.
+/// `.None` if the name has other bytes, and then `data` is as it was.
+priv fn vault_keep(vault: std.sync.Shared<std.sync.Mutex<Vault>>, name: u64, mut data: std.bytes.Bytes) -> Option<Kept> {
+    // A group can have the storage of a far larger one, which must not stay with it here.
+    let is_wasteful = data.cap() > data.len().saturating_mul(2)
+    let found: Option<Kept> = if is_wasteful { vault.with_mutex { mut v => vault_join(mut v, name) } } else { .None }
+    let kept = if move found is .Some(k) { k } else {
+        let own = if is_wasteful { exact_copy(data) } else { std.mem.replace(mut data, std.bytes.Bytes.new()) }
+        let k = vault.with_mutex { mut v => vault_join_or_add(mut v, name, mut own) }
+        if !is_wasteful { data = move own }
+        k
+    }
+    let is_same = kept.is_new || (kept.data.with { b => b.view_of() == data.view_of() })
+    if is_same { return .Some(move kept) }
+    let Kept { at, data: other, .. } = kept
+    std.sync.Shared.release(move other)
+    let _ = vault_release(vault, at)
+    .None
+}
+
+priv fn exact_copy(data: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data.view_of())
+    out
+}
+
+/// Joins who uses what has this name, if anything.
+priv fn vault_join(mut v: Vault, name: u64) -> Option<Kept> {
+    let .Some(at) = v.index.get_cloned(name) else { return .None }
+    let data = if v.data[at] is .Some(d) { d.share() } else { return .None }
+    v.users[at] += 1
+    .Some(Kept { at, data, is_new: false })
+}
+
+/// The same, or else takes `bytes`.
+priv fn vault_join_or_add(mut v: Vault, name: u64, mut bytes: std.bytes.Bytes) -> Kept {
+    if move vault_join(mut v, name) is .Some(k) { return k }
+    let one = std.sync.Shared.new(std.mem.replace(mut bytes, std.bytes.Bytes.new()))
+    let data = one.share()
+    let at = v.free.pop() ?? v.data.len_linear()
+    v.index.insert(name, at)
+    if at == v.names.len() {
+        v.data.push_linear(.Some(move one))
+        v.names.push(name)
+        v.users.push(1)
+        return Kept { at, data, is_new: true }
+    }
+    // The place is empty, or it wouldn't be free.
+    let old = std.mem.replace(mut v.data[at], .Some(move one))
+    if move old is .Some(d) { std.sync.Shared.release(move d) }
+    v.names[at] = name
+    v.users[at] = 1
+    Kept { at, data, is_new: true }
+}
+
+/// One user less. The last gets the storage, unless another still reads it.
+priv fn vault_release(vault: std.sync.Shared<std.sync.Mutex<Vault>>, kept: u64) -> std.bytes.Bytes {
+    let spare = std.bytes.Bytes.new()
+    let last: Option<std.sync.Shared<std.bytes.Bytes>> = vault.with_mutex { mut v =>
+        v.users[kept] -= 1
+        if v.users[kept] > 0 { .None } else {
+            let _ = v.index.remove(v.names[kept])
+            v.free.push(kept)
+            std.mem.take(mut v.data[kept])
+        }
+    }
+    if move last is .Some(d) { std.sync.Shared.release_with(move d) { move b => spare = move b } }
+    spare
+}

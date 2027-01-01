@@ -46,6 +46,9 @@ pub struct NodeConfig {
     /// Maximum incomplete-frame bytes kept concurrently in flight per connection
     /// so peers that hold receive-window credit until frame completion never deadlock.
     pub max_incomplete_frame_bytes: u64 = 1_572_864
+    /// Which worker of a relay this node is, from 0: see on_worker_connected. All of them
+    /// share hop_id, and nothing else.
+    pub worker_index: u64 = 0
 }
 
 @derive(Copy, Eq, Show)
@@ -87,6 +90,8 @@ pub enum NodeEvent {
 /// The protocol engine: one origin, and a session for every connection.
 pub struct Node {
     priv config: NodeConfig
+    /// The same for connections to other workers: see node_worker_config.
+    priv worker_config: NodeConfig
     priv origin: Origin
     priv heard_key: std.crypto.SipKey
     priv sessions: Vec<Session>
@@ -103,6 +108,8 @@ pub struct Node {
     priv setups: Map<u64, Given07>
     /// Tells our broadcasts from those of the same name that others publish.
     priv mint: u64
+    /// Groups that became whole since the link was last asked to keep any.
+    priv whole: Vec<GroupId> = []
     /// Read buffer, kept for its capacity.
     priv scratch: std.bytes.Bytes
     /// Whether node_read_turn reads beyond the budget, where a frame waits rather than evict anything.
@@ -122,6 +129,7 @@ pub fn Node.new(config: NodeConfig, seed: [u8; 32]) -> Node {
     c.peer_tick_budget = std.num.max<u64>(c.peer_tick_budget, 1)
     c.max_incomplete_frame_bytes = std.num.max<u64>(c.max_incomplete_frame_bytes, 1)
     Node {
+        worker_config: node_worker_config(c),
         config: c,
         origin: Origin.new(config.origin_limits, seed),
         heard_key,
@@ -135,6 +143,52 @@ pub fn Node.new(config: NodeConfig, seed: [u8; 32]) -> Node {
         scratch: std.bytes.Bytes.new(),
     }
 }
+
+/// How many external connections' worth of requests one between workers may carry.
+priv const WORKER_PEERS: u64 = 64
+
+/// How many external connections' worth of bytes one between workers may hold.
+priv const WORKER_BYTES: u64 = 8
+
+/// The most bytes of groups that one direction between workers holds, whatever node_worker_config
+/// would allow. The bridge holds no more either: only a node that sees it full gives up less
+/// urgent groups for others.
+pub const WORKER_MEDIA_BYTES: u64 = 3_145_728
+
+/// The limits of a connection between workers. It carries what all peers of one ask of
+/// the other, so what suits a single peer would cut some of them off.
+priv fn node_worker_config(config: NodeConfig) -> NodeConfig {
+    let c = config.clone()
+    let (own, origin) = (config.limits, config.origin_limits)
+    // Every track that the origin has room for, each asked for once.
+    let tracks = origin.max_broadcasts.saturating_mul(origin.max_tracks_per_broadcast)
+    let subs = std.num.max(own.max_subscriptions, std.num.min(tracks, own.max_subscriptions.saturating_mul(WORKER_PEERS)))
+    // A track may stay in one group for good, which must not keep others waiting.
+    c.max_active_writers = std.num.max(config.max_active_writers, subs.saturating_mul(2))
+    c.stale_window = config.stale_window.saturating_mul(WORKER_BYTES)
+    c.max_finished_bytes = config.max_finished_bytes.saturating_mul(WORKER_BYTES)
+    let media = (config.media_send_cap ?? config.max_finished_bytes).saturating_mul(WORKER_BYTES)
+    c.media_send_cap = .Some(std.num.min(media, WORKER_MEDIA_BYTES))
+    c.fanout_send_budget = .None
+    // Nothing is encrypted, and a worker takes frames in as they come.
+    c.unsent_target = .None
+    c.max_incomplete_frame_bytes = std.u64.MAX
+    c.peer_tick_budget = config.peer_tick_budget.saturating_mul(4)
+    c.limits.max_subscriptions = subs
+    c.limits.max_announcements = std.num.max(own.max_announcements, origin.max_broadcasts)
+    // What a peer may say can take more bytes between workers, as with a lite-04 announcement.
+    c.limits.max_control_bytes = MAX_MESSAGE_BYTES
+    // Past this the relay ends. However little a peer gets, there is room for all announcements that l7_put_off
+    // lets through, and as much again for requests.
+    let least = l7_most_announced(origin.max_broadcasts).saturating_mul(2)
+    c.limits.max_buffered_bytes = std.num.max(own.max_buffered_bytes.saturating_mul(WORKER_BYTES), least)
+    // Both ways, a subscription and its track's info, and then the groups.
+    c.limits.max_streams = own.max_streams.saturating_add(subs.saturating_mul(4)).saturating_add(c.max_active_writers).saturating_add(c.stale_window)
+    c
+}
+
+/// The configuration that applies to a session.
+priv fn node_config(n: Node, s: Session) -> view NodeConfig { if s.worker.is_some() { n.worker_config } else { n.config } }
 
 /// The groups themselves. Read received frames with frame_slice.
 pub fn Node.origin(n: Node) -> view Origin { n.origin }
@@ -171,10 +225,24 @@ pub fn Node.is_drained(n: Node) -> bool {
 
 // Transport events
 
-pub fn Node.on_connected(mut n: Node, conn: u64, version: Version, _now: std.time.Instant) {
+pub fn Node.on_connected(mut n: Node, conn: u64, version: Version, _now: std.time.Instant) { node_connect(mut n, conn, version, .None) }
+
+/// Connects a relay to another worker of the same relay. Each has a Node of its own, with
+/// the same hop_id, and a connection to every other one. conn is std.u64.MAX minus the
+/// other's worker_index. It speaks lite-07, with extras that only workers know.
+///
+/// To their peers the workers are one relay. Each tells the others only of broadcasts that
+/// its own peers publish, so whatever crosses does so once.
+pub fn Node.on_worker_connected(mut n: Node, conn: u64, _now: std.time.Instant) {
+    let worker = std.u64.MAX - conn
+    if n.config.role != .Relay || worker == n.config.worker_index { return }
+    node_connect(mut n, conn, .Lite07, .Some(worker))
+}
+
+priv fn node_connect(mut n: Node, conn: u64, version: Version, worker: Option<u64>) {
     if n.index.contains(conn) { return }
     n.index.insert(conn, n.sessions.len())
-    n.sessions.push(Session { conn, version, ann: l7_new_ann(n.heard_key) })
+    n.sessions.push(Session { conn, version, worker, ann: l7_new_ann(n.heard_key) })
     if version == .Lite07 { l7_connected(mut n, n.sessions.len() - 1) }
     if n.config.role == .Relay {
         let si = n.sessions.len() - 1
@@ -204,7 +272,7 @@ pub fn Node.at_stream_limit(n: Node, conn: u64) -> bool {
 }
 
 priv fn node_stream_limit(n: Node, si: u64) -> bool {
-    n.sessions[si].bidis.len() + n.sessions[si].rxs.len() >= n.config.limits.max_streams
+    n.sessions[si].bidis.len() + n.sessions[si].rxs.len() >= node_config(n, n.sessions[si]).limits.max_streams
 }
 
 /// The peer opened a stream.
@@ -220,11 +288,11 @@ pub fn Node.on_opened(mut n: Node, conn: u64, stream: u64, dir: Dir, _now: std.t
         .Uni => {
             if sess_rx(n.sessions[si], stream).is_some() { return }
             let dec = GroupStreamDecoder.new(n.sessions[si].version, n.config.limits.max_frame_bytes)
-            n.sessions[si].rxs.push(Rx { stream, typ: StreamTypeDecoder.new(), dec, l7: l7_new_rx(n) })
+            n.sessions[si].rxs.push(Rx { stream, typ: StreamTypeDecoder.new(), dec, l7: l7_new_rx(n, si) })
         },
         .Bidi => {
             if sess_bidi_of_stream(n.sessions[si], stream).is_some() { return }
-            let b = node_bidi(mut n, .Typing)
+            let b = node_bidi(mut n, si, .Typing)
             b.stream = .Some(stream)
             b.readable = true
             n.sessions[si].bidis.push(move b)
@@ -325,6 +393,7 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
     for r in removed { node_tell_ended(mut n, r) }
     for r in removed { node_promote(mut n, r.path) }
     n.events.push(.SessionClosed(conn))
+    node_release_kept(mut n, mut l)
 }
 
 /// Does all work there is, up to the budget of each connection. True means that
@@ -340,18 +409,24 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
     }
     for id in trimmed { node_trim_retired_group(mut n, id) }
     node_evictions(mut n)
+    // First, as the next groups can use the storage.
+    node_release_kept(mut n, mut l)
+    node_keep_groups(mut n, mut l)
     node_reclaim_inbox(mut n)
     // Give caught-up subscribers their end before erasing expired tracks.
     // Cancel any remaining receives and serves before admitting more media.
     node_sweep(mut n, now)
     if node_sweep_retired(mut n, now) { node_sweep(mut n, now) }
-    let cap = node_send_cap(n)
+    let shared_cap = node_send_cap(n)
     for si in 0..n.sessions.len() {
+        let cap = if n.sessions[si].worker.is_some() { n.worker_config.media_send_cap } else { shared_cap }
+        let writers = node_config(n, n.sessions[si]).max_active_writers
         // Expired work must not displace a live writer.
-        if !n.sessions[si].lost { sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false) }
+        if !n.sessions[si].lost { sess_share_credit(mut n.sessions[si], mut n.origin, mut l, writers, false) }
         node_act(mut n, mut l, si)
         node_check(mut n, mut l, si)
         node_open(mut n, mut l, si)
+        if n.sessions[si].worker.is_some() { l7_tell_late(mut n, si) }
         node_flush(mut n, mut l, si)
         node_send(mut n, mut l, si, now, cap)
         if n.sessions[si].media_blocked { n.sessions[si].ack_retry = now.ns.saturating_add(1_000_000) }
@@ -359,10 +434,66 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         node_act(mut n, mut l, si)
     }
     node_evictions(mut n)
+    node_release_kept(mut n, mut l)
     for s in n.sessions {
         if node_has_work(n, s) { return true }
     }
     false
+}
+
+/// Smaller groups aren't worth the bookkeeping.
+priv const MIN_KEPT_BYTES: u64 = 16_384
+
+/// Has the link keep the payload of groups that are whole. Workers of one relay then share a copy, while each goes
+/// on counting it in full, and decides by itself how long it needs it.
+priv fn node_keep_groups<L: Link + ?Discard>(mut n: Node, mut l: L) {
+    if n.whole.is_empty() { return }
+    let whole = std.mem.take(mut n.whole)
+    if !l.keeps() { return }
+    for id in whole {
+        let .Some(name) = node_kept_name(n, id) else { continue }
+        let bytes = origin_lift_payload(mut n.origin, id)
+        let len = bytes.len()
+        let kept = l.keep(name, mut bytes)
+        origin_set_payload(mut n.origin, id, move bytes, kept, len)
+    }
+}
+
+/// What workers call a group among each other, if it is one to share. Publishers of the same broadcast may still have
+/// different groups by that name.
+priv fn node_kept_name(n: Node, id: GroupId) -> Option<std.bytes.Bytes> {
+    let g = n.origin.group(id)?
+    if g.state != .Complete || g.kept.is_some() || g.released_frames != 0 || g.bytes.len() < MIN_KEPT_BYTES { return .None }
+    // The application reads frames where they arrived.
+    for s in n.sessions { for r in s.recvs { if r.app && r.track == g.track { return .None } } }
+    node_group_name(n, id, g.key)
+}
+
+/// The name of the group with that key on the track of `id`.
+priv fn node_group_name(n: Node, id: GroupId, key: u64) -> Option<std.bytes.Bytes> {
+    let t = n.origin.track(n.origin.group(id)?.track)?
+    let b = n.origin.broadcast(t.broadcast)?
+    let text = std.bytes.Bytes.new()
+    for part in [b.path.as_str(), t.name] {
+        text.push_u64_le(part.len())
+        text.push_str(part)
+    }
+    text.push_u64_le(key)
+    .Some(text)
+}
+
+/// Writes a part of a frame that was received, from wherever it is.
+priv fn node_write_payload<L: Link + ?Discard>(n: Node, mut l: L, conn: u64, stream: u64, group: GroupId, frame: u64, offset: u64, size: u64) -> u64 fails { LinkError } {
+    if n.origin.group(group) is .Some(g) && g.kept is .Some(kept) {
+        return l.write_kept(conn, stream, kept, g.frames[frame].start + offset, size)?
+    }
+    let .Some(data) = n.origin.frame_slice(group, frame, offset, size) else { return 0 }
+    l.write(conn, stream, data)?
+}
+
+priv fn node_release_kept<L: Link + ?Discard>(mut n: Node, mut l: L) {
+    if n.origin.unkept.is_empty() { return }
+    for kept in std.mem.take(mut n.origin.unkept) { origin_spare(mut n.origin, l.release_kept(kept)) }
 }
 
 /// Origin reports each eviction once. Only visit the transport backlog when
@@ -381,6 +512,7 @@ priv fn node_has_work(n: Node, s: Session) -> bool {
     if !s.acts.is_empty() { return true }
     if s.lost { return false }
     if !s.checks.is_empty() { return true }
+    if !s.ann.late.is_empty() && l7_takes_claims(s) { return true }
     for b in s.bidis {
         if b.readable || sess_can_flush(b) { return true }
         if b.stream.is_none() && !(if sess_is_uni(b) { s.uni_blocked } else { s.bidi_blocked }) { return true }
@@ -391,7 +523,22 @@ priv fn node_has_work(n: Node, s: Session) -> bool {
     for v in s.serves {
         if (s.ack_retry == std.u64.MAX && v.quiet.is_none() && node_finish_pending(n, v)) || node_is_served(s, v) { return true }
     }
-    !s.media_blocked && sess_pick(s, n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_some()
+    !s.media_blocked && node_pick(n, s).is_some()
+}
+
+priv fn node_pick(n: Node, s: Session) -> Option<Pick> {
+    let c = node_config(n, s)
+    sess_pick(s, n.origin, c.max_active_writers, c.max_incomplete_frame_bytes)
+}
+
+/// Any waiting work at all, whatever its incomplete frames take.
+priv fn node_pick_any(n: Node, s: Session) -> Option<Pick> {
+    sess_pick(s, n.origin, node_config(n, s).max_active_writers, std.u64.MAX)
+}
+
+priv fn node_pick_write(n: Node, s: Session) -> Option<Pick> {
+    let c = node_config(n, s)
+    sess_pick_write(s, n.origin, c.max_active_writers, c.max_incomplete_frame_bytes)
 }
 
 /// When to pump next even if nothing happens, for groups that get too old and
@@ -622,10 +769,10 @@ priv fn node_owner(n: Node, id: BroadcastId) -> Option<u64> {
 
 // Announcements
 
-priv fn node_bidi(mut n: Node, kind: BidiKind) -> Bidi {
+priv fn node_bidi(mut n: Node, si: u64, kind: BidiKind) -> Bidi {
     let key = n.next_key
     n.next_key += 1
-    let max = n.config.limits.max_control_bytes
+    let max = node_config(n, n.sessions[si]).limits.max_control_bytes
     Bidi {
         key,
         stream: .None,
@@ -648,7 +795,7 @@ priv fn node_watch(mut n: Node, si: u64, prefix: Path, relays: bool) -> u64 fail
         l7_watch(mut n, si, if relays { .None } else { .Some(key) }, prefix)
         return key
     }
-    let b = node_bidi(mut n, .Watch)
+    let b = node_bidi(mut n, si, .Watch)
     b.relays = relays
     b.prefix = prefix.clone()
     encode_varint(mut b.out, BidiType.Announce.to_u64())?
@@ -684,7 +831,7 @@ priv fn node_tell(mut n: Node, si: u64, bi: u64, message: Announce) {
 priv fn node_limit_unsent(mut n: Node, si: u64) {
     let total: u64 = 0
     for b in n.sessions[si].bidis { total += sess_unsent(b) }
-    if total > n.config.limits.max_buffered_bytes { sess_refuse(mut n.sessions[si], .TooManyRequests) }
+    if total > node_config(n, n.sessions[si]).limits.max_buffered_bytes { sess_refuse(mut n.sessions[si], .TooManyRequests) }
 }
 
 priv fn node_serves_announcements(n: Node, si: u64, bi: u64) -> bool {
@@ -719,10 +866,35 @@ priv fn node_unannounce(mut n: Node, id: BroadcastId) {
     node_promote(mut n, gone.path)
 }
 
+/// Whether a broadcast comes from another worker.
+priv fn node_from_worker(n: Node, b: Broadcast) -> bool {
+    b.owner_conn is .Some(conn) && n.index.get_cloned(conn) is .Some(si) && n.sessions[si].worker.is_some()
+}
+
+/// The worker with the lowest index that has a broadcast from a peer of its own.
+priv fn node_worker_with(n: Node, path: Path) -> Option<u64> {
+    let best: Option<u64> = .None
+    let lowest = std.u64.MAX
+    for si in 0..n.sessions.len() {
+        let .Some(worker) = n.sessions[si].worker else { continue }
+        if n.sessions[si].lost || worker >= lowest || !n.sessions[si].ann.fronts.contains_str(path.as_str()) { continue }
+        lowest = worker
+        best = .Some(si)
+    }
+    best
+}
+
 /// Falls back to another peer that has the broadcast too, by the shortest way.
 /// Without a hop ID that could be our own echo, so then the broadcast is over.
+/// Another worker's is in use already, so it comes before any of our own peers'.
 priv fn node_promote(mut n: Node, path: Path) {
-    if n.config.role == .Client || n.config.hop_id == 0 { return }
+    if n.config.role == .Client { return }
+    if node_worker_with(n, path) is .Some(si) {
+        let hops = if n.sessions[si].ann.fronts.get_view_str(path.as_str()) is .Some(f) { f.claim.chain.clone() } else { [] }
+        node_adopt(mut n, si, path, hops)
+        return
+    }
+    if n.config.hop_id == 0 { return }
     let best: Option<(u64, Vec<u64>)> = .None
     let shortest = std.u64.MAX
     for si in 0..n.sessions.len() {
@@ -740,11 +912,31 @@ priv fn node_promote(mut n: Node, path: Path) {
         }
     }
     let .Some((si, hops)) = best else { return }
-    node_register(mut n, si, path, hops)
+    node_adopt(mut n, si, path, hops)
 }
 
 /// A second peer with the same broadcast stays in heard, for node_promote.
+///
+/// Peers of several workers can announce it before these hear of each other. Then all
+/// but the lowest worker let go of theirs. As only that depends on nothing that changes, no
+/// two of them ever give way to each other.
 priv fn node_register(mut n: Node, si: u64, path: Path, hops: [u64]) {
+    let known = n.origin.find_broadcast(path)
+    let remote = n.sessions[si].worker
+    if remote is .Some(worker) && known is .Some(id) {
+        let yields = worker < n.config.worker_index && n.origin.broadcast(id) is .Some(b) && b.owner_conn.is_some() && !node_from_worker(n, b)
+        // Its publisher goes on, so unlike a withdrawn one it has no last groups to wait for.
+        if yields { node_replace(mut n, id, false) }
+        return
+    }
+    if remote.is_none() && node_worker_with(n, path).is_some() {
+        node_promote(mut n, path)
+        return
+    }
+    node_adopt(mut n, si, path, hops)
+}
+
+priv fn node_adopt(mut n: Node, si: u64, path: Path, hops: [u64]) {
     let added = try n.origin.announce(path, .Some(n.sessions[si].conn), hops)
     if added is .Ok(id) { node_tell_active(mut n, id) }
 }
@@ -865,8 +1057,12 @@ priv fn node_retire_broadcast(mut n: Node, id: BroadcastId, until: Option<u64>, 
 priv fn node_withdraw(mut n: Node, conn: u64, path: Path) {
     let .Some(id) = n.origin.find_broadcast(path) else { return }
     let ours = n.origin.broadcast(id) is .Some(b) && b.owner_conn == .Some(conn)
-    if !ours { return }
-    let .Some(gone) = node_retire_broadcast(mut n, id, .None, true) else { return }
+    if ours { node_replace(mut n, id, true) }
+}
+
+/// Ends a peer's broadcast here, and falls back to whoever else has it.
+priv fn node_replace(mut n: Node, id: BroadcastId, allow_active_recv: bool) {
+    let .Some(gone) = node_retire_broadcast(mut n, id, .None, allow_active_recv) else { return }
     node_evictions(mut n)
     node_tell_ended(mut n, gone)
     node_promote(mut n, gone.path)
@@ -932,7 +1128,7 @@ priv fn node_subscribe(
         start: opts.start,
         end: opts.end,
     }
-    let b = node_bidi(mut n, .RecvSub)
+    let b = node_bidi(mut n, si, .RecvSub)
     b.sub = id
     let asks: Vec<Asked07> = []
     if n.sessions[si].version == .Lite07 {
@@ -1454,6 +1650,7 @@ priv fn node_sweep_serve(mut n: Node, si: u64, key: u64, now: std.time.Instant) 
     }
     sess_expire(mut n.sessions[si], mut n.origin, vi, now.ns)
     if lite07 {
+        if local || demand == .Live || demand == .Ended { l7_accept(mut n, si, vi) }
         l7_answer(mut n, si, vi, now)
     } else if !n.sessions[si].serves[vi].ok_sent && !l7_awaits_floor(n, n.sessions[si].serves[vi]) && (local || demand == .Live || demand == .Ended) {
         node_acknowledge(mut n, si, vi)
@@ -1556,7 +1753,8 @@ priv fn node_read_ahead(n: Node) -> u64 {
 /// The run never starts another group, which could evict or supersede one that subscribers had no turn to send.
 /// Newest first, little waits and the next group may be urgent, so there each turn reads its own share.
 priv fn node_read_turn<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, ahead: u64) -> u64 {
-    let left = node_read_control(mut n, mut l, si, now, n.config.peer_tick_budget)
+    let budget = node_config(n, n.sessions[si]).peer_tick_budget
+    let left = node_read_control(mut n, mut l, si, now, budget)
     // Control may have changed the order. Only what it left of the budget pays for groups read before.
     let oldest_first = !sess_read_newest_first(n.sessions[si])
     if oldest_first { left = sess_repay_read(mut n.sessions[si], left) }
@@ -2113,6 +2311,7 @@ priv fn node_rx_complete(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
     if n.sessions[si].rxs[ri].frame != g.frames.len() { fail .WrongSize }
     if g.state == .Receiving {
         n.origin.finish_group(id) catch { error => fail node_group_code(error) }
+        if n.config.role == .Relay { n.whole.push(id) }
     }
     if node_is_app(n, si, ri) {
         n.events.push(.GroupEnded { conn: n.sessions[si].conn, sub_id: n.sessions[si].rxs[ri].sub ?? 0, group_id: id })
@@ -2330,7 +2529,8 @@ priv fn node_send_cap(n: Node) -> Option<u64> {
     let .Some(budget) = n.config.fanout_send_budget else { return n.config.media_send_cap }
     let peers = 0u64
     for s in n.sessions {
-        if s.lost { continue }
+        // Workers have a cap of their own.
+        if s.lost || s.worker.is_some() { continue }
         if !s.finished.is_empty() {
             peers += 1
             continue
@@ -2351,7 +2551,8 @@ priv fn node_send_cap(n: Node) -> Option<u64> {
 priv fn node_media_room<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, limit: Option<u64>) -> u64 {
     let .Some(cap) = limit else { return std.u64.MAX }
     let buffered = l.conn_send_buffered(n.sessions[si].conn)
-    n.sessions[si].media_full_since = if n.config.media_send_cap is .Some(hard) && buffered >= hard {
+    let hard_cap = node_config(n, n.sessions[si]).media_send_cap
+    n.sessions[si].media_full_since = if hard_cap is .Some(hard) && buffered >= hard {
         .Some(n.sessions[si].media_full_since ?? now.ns)
     } else { .None }
     cap.saturating_sub(buffered)
@@ -2428,7 +2629,12 @@ priv fn node_pick_id(s: Session, pick: Pick) -> (u64, GroupId) {
 /// Resets one stream of a subscription less urgent than the next group to write:
 /// of the least urgent, the oldest group that holds transport bytes.
 priv fn node_reclaim_media<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64) -> bool {
-    let .Some(pick) = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers, std.u64.MAX) else { return false }
+    let .Some(pick) = node_pick_any(n, n.sessions[si]) else { return false }
+    if pick.queued && l.awaits_reader(n.sessions[si].conn) {
+        // No room would get this group a stream, so only groups that have one count.
+        n.sessions[si].uni_blocked = true
+        return node_reclaim_media(mut n, mut l, si)
+    }
     let conn = n.sessions[si].conn
     let lowest = n.sessions[si].serves[pick.serve].opts.priority
     let oldest = std.u64.MAX
@@ -2599,9 +2805,9 @@ priv fn node_sync_mid_stall(mut n: Node, si: u64, now_ns: u64) -> bool {
         if has_armed { node_clear_mid_stall(mut n.sessions[si]) }
         return false
     }
-    let unblockable = node_mid_blocked(n.sessions[si], n.origin, n.config, true, .None)
+    let unblockable = node_mid_blocked(n.sessions[si], n.origin, node_config(n, n.sessions[si]), true, .None)
     let preserve = if has_runnable_mid && has_armed {
-        node_mid_blocked(n.sessions[si], n.origin, n.config, false, .None)
+        node_mid_blocked(n.sessions[si], n.origin, node_config(n, n.sessions[si]), false, .None)
     } else {
         unblockable
     }
@@ -2640,7 +2846,7 @@ priv fn node_sync_mid_stall(mut n: Node, si: u64, now_ns: u64) -> bool {
 /// Resets one stalled mid-frame writer holding incomplete-frame credit needed
 /// by ready work blocked by max_incomplete_frame_bytes.
 priv fn node_reclaim_mid<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now_ns: u64) -> bool {
-    let .Some((vi, wi)) = node_mid_victim(n.sessions[si], n.origin, n.config, .Some(now_ns)) else { return false }
+    let .Some((vi, wi)) = node_mid_victim(n.sessions[si], n.origin, node_config(n, n.sessions[si]), .Some(now_ns)) else { return false }
     sess_drop_writer(mut n.sessions[si], mut n.origin, vi, wi, .Old)
     node_act(mut n, mut l, si)
     true
@@ -2657,6 +2863,10 @@ priv fn node_maintain_mid_stall<L: Link + ?Discard>(mut n: Node, mut l: L, si: u
 priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.time.Instant, cap: Option<u64>) {
     n.sessions[si].media_blocked = false
     if n.sessions[si].lost { return }
+    let (writers, hard, target, budget) = {
+        let c = node_config(n, n.sessions[si])
+        (c.max_active_writers, c.media_send_cap, c.unsent_target, c.peer_tick_budget)
+    }
     let room = node_media_room(mut n, mut l, si, now, cap)
     if room == 0 {
         node_clear_mid_stall(mut n.sessions[si])
@@ -2667,7 +2877,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
         if stalled {
             // A trailer can hold the final writer slot. After the stall grace
             // it too may yield to a higher-priority subscription.
-            sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, true)
+            sess_share_credit(mut n.sessions[si], mut n.origin, mut l, writers, true)
             node_act(mut n, mut l, si)
             room = node_media_room(mut n, mut l, si, now, cap)
         }
@@ -2681,22 +2891,21 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     if room > 0 {
         n.sessions[si].reclaimed_for = .None
     } else if n.sessions[si].reclaimed_for.is_some() && n.sessions[si].media_full_since.is_none() {
-        if sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes) is .Some(pick)
+        if node_pick_write(n, n.sessions[si]) is .Some(pick)
             && n.sessions[si].reclaimed_for == .Some(node_pick_id(n.sessions[si], pick)) {
-            let hard = n.config.media_send_cap
             room = node_media_room(mut n, mut l, si, now, hard)
             borrowing = true
         }
     }
     if room > 0 { node_maintain_mid_stall(mut n, mut l, si, now.ns) }
-    if room > 0 && node_holds_media(mut n.sessions[si], mut l, n.config.unsent_target, now) {
+    if room > 0 && node_holds_media(mut n.sessions[si], mut l, target, now) {
         node_settle_writers(mut n, mut l, si)
-        n.sessions[si].media_blocked = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes).is_some()
+        n.sessions[si].media_blocked = node_pick(n, n.sessions[si]).is_some()
         return
     }
-    let left = std.num.min(n.config.peer_tick_budget, room)
+    let left = std.num.min(budget, room)
     while left > 0 && !n.sessions[si].lost {
-        let .Some(pick) = sess_pick_write(n.sessions[si], n.origin, n.config.max_active_writers, n.config.max_incomplete_frame_bytes) else { break }
+        let .Some(pick) = node_pick_write(n, n.sessions[si]) else { break }
         if borrowing && n.sessions[si].reclaimed_for != .Some(node_pick_id(n.sessions[si], pick)) { break }
         n.turn += 1
         n.sessions[si].serves[pick.serve].turn = n.turn
@@ -2717,7 +2926,7 @@ priv fn node_send<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, now: std.t
     node_settle_writers(mut n, mut l, si)
     // Retry for any pending work, including a frame also blocked by the
     // incomplete-frame limit. Transport reclamation can release both limits.
-    n.sessions[si].media_blocked = sess_pick(n.sessions[si], n.origin, n.config.max_active_writers, std.u64.MAX).is_some()
+    n.sessions[si].media_blocked = node_pick_any(n, n.sessions[si]).is_some()
 }
 
 /// Priority offset within a subscription's band so streams already partially
@@ -2773,7 +2982,8 @@ priv fn node_open_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi: 
     let stream = l.open(n.sessions[si].conn, .Uni) catch {
         LinkError.StreamLimit => {
             n.sessions[si].uni_blocked = true
-            sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false)
+            let writers = node_config(n, n.sessions[si]).max_active_writers
+            sess_share_credit(mut n.sessions[si], mut n.origin, mut l, writers, false)
             return .None
         },
         error => {
@@ -2852,7 +3062,8 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
                 n.sessions[si].serves[vi].writers[wi].blocked = true
                 // A blocked trailer can no longer free the slot this turn.
                 if n.sessions[si].serves[vi].writers[wi].ended {
-                    sess_share_credit(mut n.sessions[si], mut n.origin, n.config.max_active_writers, false)
+                    let writers = node_config(n, n.sessions[si]).max_active_writers
+                    sess_share_credit(mut n.sessions[si], mut n.origin, mut l, writers, false)
                 }
                 return total
             }
@@ -2886,7 +3097,7 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
         let span = g.frames[frame]
         if !n.sessions[si].serves[vi].writers[wi].sized {
             let mid = sess_incomplete_bytes(n.sessions[si], n.origin)
-            if !sess_can_start_frame(mid, span.declared_size, n.config.max_incomplete_frame_bytes) { return total }
+            if !sess_can_start_frame(mid, span.declared_size, node_config(n, n.sessions[si]).max_incomplete_frame_bytes) { return total }
             let timestamp = l7_frame_time(g, n.sessions[si].serves[vi].writers[wi])
             n.sessions[si].serves[vi].writers[wi].sized = true
             n.sessions[si].serves[vi].writers[wi].head.clear()
@@ -2904,10 +3115,9 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .None
             continue
         }
-        let .Some(data) = n.origin.frame_slice(group, frame, offset, max - total) else { return total }
-        let size = data.len()
+        let size = std.num.min(span.received - offset, max - total)
         if size == 0 { return total }
-        let took = l.write(conn, stream, data) catch {
+        let took = node_write_payload(n, mut l, conn, stream, group, frame, offset, size) catch {
             error => {
                 node_write_failed(mut n, si, stream, error)
                 return total
@@ -2981,8 +3191,12 @@ priv fn node_finish_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi
     let finished = Finished { stream, bidi, item, limit, charge, written, started, retired }
     n.sessions[si].finished_deadline = std.num.min(n.sessions[si].finished_deadline, sess_finished_expiry(finished))
     n.sessions[si].finished.push(finished)
-    while n.sessions[si].finished.len() > n.config.stale_window
-        || (n.sessions[si].finished.len() > 1 && n.sessions[si].finished_bytes > n.config.max_finished_bytes) {
+    let (window, most) = {
+        let c = node_config(n, n.sessions[si])
+        (c.stale_window, c.max_finished_bytes)
+    }
+    while n.sessions[si].finished.len() > window
+        || (n.sessions[si].finished.len() > 1 && n.sessions[si].finished_bytes > most) {
         let old = n.sessions[si].finished[0].item.group
         sess_drop_finished(mut n.sessions[si], 0, .Old)
         if n.config.role == .Relay { node_trim_history(mut n, old) }

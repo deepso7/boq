@@ -86,6 +86,8 @@ pub linear struct Relay {
     priv node: boq.Node
     priv runnable: bool = false
     priv stopped: bool = false
+    /// Whether other workers' connections come over the in-process bridge.
+    priv is_worker: bool = false
 }
 
 pub linear struct Client {
@@ -106,12 +108,16 @@ priv fn new_node(config: boq.NodeConfig, role: boq.NodeRole) -> boq.Node needs {
     for i in 0..32 { seed[i] = bytes[i] }
     let settings = config
     settings.role = role
-    if role == .Relay && (settings.hop_id & boq.MAX_VARINT) == 0 {
-        let id: u64 = 0
-        for i in 32..40 { id = (id << 8) | bytes[i].to_u64() }
-        settings.hop_id = std.num.max<u64>(1, id & boq.MAX_VARINT)
-    }
+    if role == .Relay { settings.hop_id = hop_or(settings.hop_id, bytes[32..40]) }
     boq.Node.new(settings, seed)
+}
+
+/// `hop_id`, or one made from random bytes if that names nobody.
+priv fn hop_or(hop_id: u64, random: [u8]) -> u64 {
+    if (hop_id & boq.MAX_VARINT) != 0 { return hop_id }
+    let id: u64 = 0
+    for b in random { id = (id << 8) | b.to_u64() }
+    std.num.max<u64>(1, id & boq.MAX_VARINT)
 }
 
 priv fn poll_wait(node: boq.Node, runnable: bool, until: u64) -> std.time.Duration needs { std.sys.Clock } {
@@ -127,12 +133,18 @@ priv fn drain_reads<L: boq.Link + ?Discard>(mut node: boq.Node, mut link: L, now
     false
 }
 
-pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerConfig, options: RelayOptions) -> Relay
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
+/// What a relay's node gets, with the defaults that depend on the transport.
+priv fn relay_config(options: RelayOptions, limits: bquic.Limits) -> boq.NodeConfig {
     let config = options.node
     if options.hop_id != 0 { config.hop_id = options.hop_id }
-    config.media_send_cap = .Some(media_cap(config, server_config.limits, .Relay))
+    config.media_send_cap = .Some(media_cap(config, limits, .Relay))
     config.track_history_target = history_target(config)
+    config
+}
+
+pub fn Relay.listen(address: std.sys.SocketAddr, move server_config: MoqServerConfig, options: RelayOptions) -> Relay
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
+    let config = relay_config(options, server_config.limits)
     let link = ServerLink.listen(address, move server_config)?
     errdefer link.close()
     let node = new_node(config, .Relay)?
@@ -151,33 +163,28 @@ pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bquic.io.Native } fails { bquic.io.Error } {
     if r.stopped { return false }
     let until = time_limit(max_wait)
+    let batch = ReadBatch {}
+    // The bridge comes first. A worker that writes to it wakes this one, so what arrives after this look ends the
+    // wait below. What was found has to be pumped, so then there is no wait.
+    if r.is_worker && drain_bridge(mut r, mut batch)? { r.runnable = true }
     // The last turn ended with a pump. Another before the transport has sent
     // what that wrote would only pile up more.
     let wait = poll_wait(r.node, r.runnable, until)
-    let batch = ReadBatch {}
     for _ in 0..EVENT_BATCH {
         let event = r.link.next_within(wait) catch {
             bquic.io.Error.Timeout => break
             e => fail e
         }
-        let now = instant()
         match event {
             .None => {
                 r.stopped = true
                 break
             }
-            .Some(.Connected { conn, version }) => r.node.on_connected(conn, version, now)
-            .Some(.Opened { conn, id, dir }) => batch.opened(mut r.node, mut r.link, conn, id, dir, now)
-            .Some(.Readable { conn, id }) => batch.readable(mut r.node, mut r.link, conn, id, now)
-            .Some(.Writable { conn, id }) => r.node.on_writable(conn, id, now)
-            .Some(.StreamsAvailable { conn, dir }) => r.node.on_streams_available(conn, dir, now)
-            .Some(.Closed { conn, .. }) => {
-                let _ = drain_reads(mut r.node, mut r.link, now)
-                r.node.on_closed(mut r.link, conn, now)
-                r.link.cleanup_conn(conn)
+            .Some(.Wake) => {
+                if r.is_worker { let _ = drain_bridge(mut r, mut batch)? }
                 break
             }
-            .Some(.Wake) => break
+            .Some(e) => if relay_event(mut r, mut batch, e, instant()) { break }
         }
         r.runnable = true
         wait = std.time.nanos(0)
@@ -185,6 +192,40 @@ pub fn Relay.step(mut r: Relay, max_wait: std.time.Duration) -> bool
     let now = instant()
     r.runnable = r.node.pump(mut r.link, now)
     !r.stopped
+}
+
+/// Tells the node of an event. Returns whether the turn has to end with it.
+priv fn relay_event(mut r: Relay, mut batch: ReadBatch, event: ServerEvent, now: std.time.Instant) -> bool {
+    match event {
+        .Connected { conn, version } => r.node.on_connected(conn, version, now)
+        .Opened { conn, id, dir } => batch.opened(mut r.node, mut r.link, conn, id, dir, now)
+        .Readable { conn, id } => batch.readable(mut r.node, mut r.link, conn, id, now)
+        .Writable { conn, id } => r.node.on_writable(conn, id, now)
+        .StreamsAvailable { conn, dir } => r.node.on_streams_available(conn, dir, now)
+        .Closed { conn, .. } => {
+            let _ = drain_reads(mut r.node, mut r.link, now)
+            r.node.on_closed(mut r.link, conn, now)
+            r.link.cleanup_conn(conn)
+            return true
+        }
+        .Wake => return true
+    }
+    false
+}
+
+/// Handles what other workers sent, as much as one turn may take, so that a busy worker can't keep this one from its
+/// clients. The rest needs no wake: the next turn looks here again before it waits, and doesn't wait after a find.
+/// Returns whether there was anything. A bridge never closes while its relay runs, so if it does, the relay fails.
+priv fn drain_bridge(mut r: Relay, mut batch: ReadBatch) -> bool needs { std.sys.Clock } fails { bquic.io.Error } {
+    let found = false
+    for _ in 0..EVENT_BATCH {
+        let .Some(event) = r.link.bridge_event() else { break }
+        if event is .Closed { .. } { fail .Gone }
+        found = true
+        // Wake says that there is room to send again, which the pump finds out by itself.
+        let _ = relay_event(mut r, mut batch, event, instant())
+    }
+    found
 }
 
 /// Set stop with notify_all, then wake the relay. This discards application

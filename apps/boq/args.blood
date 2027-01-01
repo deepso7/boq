@@ -9,6 +9,8 @@ pub struct RelayArgs {
     pub cert: str
     @cli.Command(value_name: "PEM", help: "Private key of the certificate")
     pub key: str
+    @cli.Command(value_name: "N", help: "Worker threads, 1 to 32 (Linux only, falls back to 1, default: 1)")
+    pub workers: Option<u64>
     @cli.Command(value_name: "ID", help: "Relay ID for loop detection, 1 to 2^62-1 (default: random)")
     pub hop_id: Option<u64>
     @cli.Command(value_name: "VERSION", help: "MoQ protocol (auto prefers lite-07)")
@@ -105,6 +107,8 @@ pub fn parse_args(words: Vec<str>) -> Command fails { cli.Usage } {
     match command {
         .Relay(a) => {
             if (try std.sys.SocketAddr.parse(a.listen)).is_err() { fail cli.refuse("error: --listen takes ip:port, not '${a.listen}'\n") }
+            check_positive("--workers", a.workers)?
+            if (a.workers ?? 1) > boq.io.MAX_WORKERS { fail cli.refuse("error: --workers can be at most ${boq.io.MAX_WORKERS}\n") }
             if a.hop_id is .Some(id) && (id == 0 || id > boq.MAX_VARINT) { fail cli.refuse("error: --hop-id must be from 1 to ${boq.MAX_VARINT}\n") }
         }
         .Publish(a) => {

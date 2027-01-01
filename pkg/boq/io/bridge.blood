@@ -1,0 +1,843 @@
+/// How the workers of a relay reach each other: a connection in memory between every two of them.
+///
+/// To a `Node` it looks like a lite-07 connection over QUIC. `ServerLink` numbers it `std.u64.MAX` less the other
+/// worker's index, and passes calls on to here. No call waits for the other side, only for its turn at the lock.
+///
+/// **Limits.** Each direction holds at most `PIPE_MEDIA_BYTES` of groups that weren't read, and besides that
+/// `PIPE_CONTROL_BYTES` of everything else. So a reader that leaves groups alone until it knows their track still gets
+/// the answer it waits for. Events aren't queued: a stream knows what its ends have yet to hear, so there are never more
+/// than a few for each open stream.
+///
+/// **Reading is what acknowledges.** Bytes count as buffered until the other worker has read them, and the end of a
+/// stream until it has read that. Nothing is ever in flight, or lost.
+namespace boq.io
+
+/// What a direction holds of groups. A node writes no more than that to another worker, so a full pipe looks full to it
+/// too, and it may then give up less urgent groups.
+priv const PIPE_MEDIA_BYTES: u64 = boq.WORKER_MEDIA_BYTES
+/// What a direction holds of requests, answers and announcements, on top of the groups.
+priv const PIPE_CONTROL_BYTES: u64 = 1_048_576
+/// The most of these that one stream holds.
+priv const PIPE_MEDIA_WINDOW: u64 = 1_048_576
+priv const PIPE_CONTROL_WINDOW: u64 = 65_536
+/// Groups that ended, or were given up, and that the other worker hasn't heard the end of. Past that a node keeps the
+/// next ones to itself, where the most urgent goes first, until any of these is read.
+priv const PIPE_ENDING_STREAMS: u64 = 512
+/// Streams of each kind that a worker may have open towards another. A track can stay in one group for good, and each
+/// subscription has two streams for as long as it lasts, so these are far more than a client gets.
+priv const PIPE_OPEN_STREAMS: u64 = 8192
+/// Who waits for room is told of it as long as each could have this much.
+priv const PIPE_OFFER: u64 = 65_536
+/// Small writes share buffers of this size.
+priv const PIPE_CHUNK: u64 = 1024
+/// From here on, a writer that asked how much is buffered hears when half of it is gone.
+priv const PIPE_CREDIT_MIN: u64 = 65_536
+/// What a node gives streams that aren't groups, before it writes to them.
+priv const CONTROL_PRIORITY: i64 = std.i64.MAX
+
+// One direction of a stream.
+priv struct PipeHalf {
+    chunks: std.VecDeque<std.bytes.Bytes>
+    /// How much of the first chunk was read.
+    at: u64 = 0
+    /// Bytes that weren't read.
+    len: u64 = 0
+    is_control: bool
+    fin: bool = false
+    reset: Option<u64> = .None
+    /// The reader gave up, and the writer hasn't heard of it.
+    stop: Option<u64> = .None
+    /// The reader knows how it ended, or gave up. Nothing is kept for it after that.
+    is_over: bool = false
+    /// Whether the writer is in `PipeSide.waiting`.
+    is_waiting: bool = false
+}
+
+// What one end of a stream has yet to hear.
+@derive(Copy)
+priv struct PipeNews {
+    /// Whether it has the stream: from `open` or the first thing that arrives, until `forget`.
+    is_known: bool = false
+    /// Whether the stream is in `PipeSide.news`.
+    is_queued: bool = false
+    opened: bool = false
+    readable: bool = false
+    writable: bool = false
+}
+
+priv struct PipeStream {
+    id: u64
+    dir: boq.Dir
+    opener: u64
+    /// By the end that writes.
+    halves: Vec<PipeHalf>
+    /// By the end that hears.
+    news: Vec<PipeNews>
+    /// Whether the other end was told of it, or will be.
+    is_shown: bool = false
+    /// Whether it counts in `PipeSide.ending`.
+    is_ending: bool = false
+    /// Whether the opener may open another in its place.
+    is_over: bool = false
+}
+
+// One worker's side of a pipe.
+priv struct PipeSide {
+    /// How many streams it ever opened, how many of those are open, and whether it was refused another. By kind.
+    opened: [u64; 2] = [0; 2]
+    open: [u64; 2] = [0; 2]
+    refused: [bool; 2] = [false; 2]
+    available: [bool; 2] = [false; 2]
+    /// Of the open unidirectional ones, those that it finished or reset.
+    ending: u64 = 0
+    /// Streams with something to say to it, each only once.
+    news: std.VecDeque<u64>
+    /// What it wrote and the other hasn't read.
+    media: u64 = 0
+    control: u64 = 0
+    /// Its streams that wait for room, longest first.
+    waiting: Vec<u64> = []
+    /// It hears once no more than this is buffered of groups. 0 if it doesn't care.
+    low_mark: u64 = 0
+    has_credit: bool = false
+    /// Whether it heard that the pipe is closed, and whether it is done with it.
+    is_told: bool = false
+    has_left: bool = false
+    /// Whether to wake it once the lock is free.
+    wake: bool = false
+}
+
+priv struct PipeClose {
+    by: u64
+    code: u64
+    reason: str
+}
+
+/// Everything between two workers. End 0 is the one with the lower index.
+priv struct Pipe {
+    streams: Vec<PipeStream> = []
+    index: Map<u64, u64>
+    sides: Vec<PipeSide>
+    closed: Option<PipeClose> = .None
+}
+
+priv struct PipeEvent {
+    event: Option<ServerEvent>
+    /// Whether what it wrote was read, so that it may go on, though no stream waits for that.
+    has_credit: bool
+}
+
+/// What `pipe_read` took out. The copying can wait until the lock is free.
+priv struct PipeTaken {
+    chunks: Vec<std.bytes.Bytes> = []
+    /// How much of the first chunk was read before.
+    skip: u64 = 0
+    len: u64 = 0
+    fin: bool = false
+}
+
+priv fn new_pipe() -> Pipe {
+    let sides: Vec<PipeSide> = [PipeSide { news: std.VecDeque.new() }, PipeSide { news: std.VecDeque.new() }]
+    Pipe { index: Map.new(), sides: move sides }
+}
+
+priv fn dir_index(dir: boq.Dir) -> u64 { if dir is .Bidi { 0 } else { 1 } }
+
+priv fn index_dir(i: u64) -> boq.Dir { if i == 0 { .Bidi } else { .Uni } }
+
+// Whether an end can write to a stream at all.
+priv fn pipe_writes(s: PipeStream, end: u64) -> bool { s.dir == .Bidi || s.opener == end }
+
+// Where the stream is, if this end has it.
+priv fn pipe_find(p: Pipe, end: u64, id: u64) -> u64 fails { boq.LinkError } {
+    let i = p.index.get_cloned(id) ?? fail .Unknown
+    if !p.streams[i].news[end].is_known { fail .Unknown }
+    i
+}
+
+// Whether nothing more can be written.
+priv fn pipe_is_done(h: PipeHalf) -> bool { h.fin || h.is_over || h.reset.is_some() }
+
+priv fn pipe_room(p: Pipe, i: u64, end: u64) -> u64 {
+    let h = p.streams[i].halves[end]
+    if h.is_control {
+        return std.num.min(PIPE_CONTROL_WINDOW.saturating_sub(h.len), PIPE_CONTROL_BYTES.saturating_sub(p.sides[end].control))
+    }
+    std.num.min(PIPE_MEDIA_WINDOW.saturating_sub(h.len), PIPE_MEDIA_BYTES.saturating_sub(p.sides[end].media))
+}
+
+@derive(Copy, Eq)
+priv enum PipeSays { Readable, Writable }
+
+priv fn pipe_tell(mut p: Pipe, end: u64, i: u64, says: PipeSays) {
+    if !p.streams[i].news[end].is_known { return }
+    match says {
+        .Readable => { p.streams[i].news[end].readable = true }
+        .Writable => { p.streams[i].news[end].writable = true }
+    }
+    if !p.streams[i].news[end].is_queued {
+        p.streams[i].news[end].is_queued = true
+        p.sides[end].news.push_back(p.streams[i].id)
+    }
+    p.sides[end].wake = true
+}
+
+// Tells the reader of something that was written. The first time, that is also how it learns of the stream.
+priv fn pipe_arrived(mut p: Pipe, i: u64, writer: u64) {
+    let reader = 1 - writer
+    if !p.streams[i].is_shown {
+        p.streams[i].is_shown = true
+        p.streams[i].news[reader].is_known = true
+        p.streams[i].news[reader].opened = true
+    }
+    pipe_tell(mut p, reader, i, .Readable)
+}
+
+// Notes that `len` bytes were read or dropped, and tells those who wait for the room.
+priv fn pipe_release(mut p: Pipe, writer: u64, is_control: bool, len: u64) {
+    if len == 0 { return }
+    if is_control { p.sides[writer].control -= len } else { p.sides[writer].media -= len }
+    if !is_control && p.sides[writer].low_mark > 0 && p.sides[writer].media <= p.sides[writer].low_mark {
+        p.sides[writer].low_mark = 0
+        p.sides[writer].has_credit = true
+        p.sides[writer].wake = true
+    }
+    if p.sides[writer].waiting.is_empty() { return }
+    // Telling all of them each time would have most find it full again. Who is told may not use it, but what is still
+    // buffered brings us here again. Once nothing is, all have to hear.
+    let media = if p.sides[writer].media == 0 { std.u64.MAX } else { PIPE_MEDIA_BYTES.saturating_sub(p.sides[writer].media) }
+    let control = if p.sides[writer].control == 0 { std.u64.MAX } else { PIPE_CONTROL_BYTES.saturating_sub(p.sides[writer].control) }
+    for id in std.mem.take(mut p.sides[writer].waiting) {
+        let .Some(i) = p.index.get_cloned(id) else { continue }
+        let offer = if p.streams[i].halves[writer].is_control { control } else { media }
+        if offer == 0 || pipe_room(p, i, writer) == 0 {
+            p.sides[writer].waiting.push(id)
+            continue
+        }
+        if offer != std.u64.MAX {
+            let left = offer.saturating_sub(PIPE_OFFER)
+            if p.streams[i].halves[writer].is_control { control = left } else { media = left }
+        }
+        p.streams[i].halves[writer].is_waiting = false
+        pipe_tell(mut p, writer, i, .Writable)
+    }
+}
+
+// The writer has more, and hears once it fits.
+priv fn pipe_await_room(mut p: Pipe, i: u64, writer: u64) {
+    p.streams[i].news[writer].writable = false
+    if p.streams[i].halves[writer].is_waiting { return }
+    p.streams[i].halves[writer].is_waiting = true
+    p.sides[writer].waiting.push(p.streams[i].id)
+}
+
+// The writer has no more. Nobody may read for long, so this can't be left for `pipe_release` to find out.
+priv fn pipe_stop_waiting(mut p: Pipe, i: u64, writer: u64) {
+    if !p.streams[i].halves[writer].is_waiting { return }
+    p.streams[i].halves[writer].is_waiting = false
+    let id = p.streams[i].id
+    p.sides[writer].waiting.retain { other => other != id }
+}
+
+// Ends a direction for the reader, with what it holds.
+priv fn pipe_end_half(mut p: Pipe, i: u64, writer: u64) {
+    p.streams[i].halves[writer].is_over = true
+    pipe_drop_data(mut p, i, writer)
+}
+
+priv fn pipe_drop_data(mut p: Pipe, i: u64, writer: u64) {
+    pipe_stop_waiting(mut p, i, writer)
+    p.streams[i].halves[writer].chunks = std.VecDeque.new()
+    p.streams[i].halves[writer].at = 0
+    let len = std.mem.replace(mut p.streams[i].halves[writer].len, 0)
+    pipe_release(mut p, writer, p.streams[i].halves[writer].is_control, len)
+}
+
+priv fn pipe_may_open(s: PipeSide, kind: u64) -> bool {
+    s.open[kind] < PIPE_OPEN_STREAMS && (kind == 0 || s.ending < PIPE_ENDING_STREAMS)
+}
+
+priv fn pipe_mark_ending(mut p: Pipe, i: u64) {
+    if p.streams[i].dir == .Bidi || p.streams[i].is_ending { return }
+    p.streams[i].is_ending = true
+    p.sides[p.streams[i].opener].ending += 1
+}
+
+// Gives the opener its stream back once both directions are over, and drops what neither end has any more. After this
+// `i` may be another stream.
+priv fn pipe_settle(mut p: Pipe, i: u64) {
+    let opener = p.streams[i].opener
+    if !p.streams[i].halves[opener].is_over { return }
+    if p.streams[i].dir == .Bidi && !p.streams[i].halves[1 - opener].is_over { return }
+    if !p.streams[i].is_over {
+        p.streams[i].is_over = true
+        let kind = dir_index(p.streams[i].dir)
+        p.sides[opener].open[kind] -= 1
+        if p.streams[i].is_ending { p.sides[opener].ending -= 1 }
+        if p.sides[opener].refused[kind] && pipe_may_open(p.sides[opener], kind) {
+            p.sides[opener].refused[kind] = false
+            p.sides[opener].available[kind] = true
+            p.sides[opener].wake = true
+        }
+    }
+    if p.streams[i].news[0].is_known || p.streams[i].news[1].is_known { return }
+    let _ = p.index.remove(p.streams[i].id)
+    let removed = try p.streams.swap_remove(i)
+    assert removed.is_ok()
+    if i < p.streams.len() { p.index.insert(p.streams[i].id, i) }
+}
+
+priv fn pipe_open(mut p: Pipe, end: u64, dir: boq.Dir) -> u64 fails { boq.LinkError } {
+    if p.sides[end].has_left { fail .Unknown }
+    if p.closed.is_some() { fail .Closed }
+    let kind = dir_index(dir)
+    if !pipe_may_open(p.sides[end], kind) {
+        p.sides[end].refused[kind] = true
+        fail .StreamLimit
+    }
+    // As QUIC numbers them, with end 0 as the client.
+    let id = p.sides[end].opened[kind] * 4 + kind * 2 + end
+    p.sides[end].opened[kind] += 1
+    p.sides[end].open[kind] += 1
+    let is_control = dir is .Bidi
+    let halves: Vec<PipeHalf> = [
+        PipeHalf { chunks: std.VecDeque.new(), is_control },
+        PipeHalf { chunks: std.VecDeque.new(), is_control },
+    ]
+    let news: Vec<PipeNews> = [PipeNews { is_known: end == 0 }, PipeNews { is_known: end == 1 }]
+    p.index.insert(id, p.streams.len())
+    p.streams.push(PipeStream { id, dir, opener: end, halves: move halves, news: move news })
+    id
+}
+
+priv fn pipe_read(mut p: Pipe, end: u64, id: u64, max: u64) -> PipeTaken fails { boq.LinkError } {
+    let i = pipe_find(p, end, id)?
+    let writer = 1 - end
+    if !pipe_writes(p.streams[i], writer) || p.streams[i].halves[writer].is_over { return PipeTaken { fin: true } }
+    if p.streams[i].halves[writer].reset is .Some(code) {
+        pipe_end_half(mut p, i, writer)
+        pipe_settle(mut p, i)
+        fail .StreamReset(code)
+    }
+    let taken = PipeTaken { skip: p.streams[i].halves[writer].at }
+    while taken.len < max {
+        let at = p.streams[i].halves[writer].at
+        let left = max - taken.len
+        let rest = if p.streams[i].halves[writer].chunks.front() is .Some(c) { c.len() - at } else { break }
+        if rest <= left {
+            let .Some(c) = p.streams[i].halves[writer].chunks.pop_front() else { break }
+            taken.chunks.push(move c)
+            taken.len += rest
+            p.streams[i].halves[writer].at = 0
+            continue
+        }
+        // Only a part of this one, so it stays.
+        let part = std.bytes.Bytes.with_capacity(left)
+        if p.streams[i].halves[writer].chunks.front() is .Some(c) { part.push_bytes(c.view_of()[at..at + left]) }
+        if taken.chunks.is_empty() { taken.skip = 0 }
+        taken.chunks.push(move part)
+        taken.len += left
+        p.streams[i].halves[writer].at = at + left
+    }
+    p.streams[i].halves[writer].len -= taken.len
+    pipe_release(mut p, writer, p.streams[i].halves[writer].is_control, taken.len)
+    if p.streams[i].halves[writer].len > 0 { return taken }
+    p.streams[i].news[end].readable = false
+    if p.streams[i].halves[writer].fin {
+        taken.fin = true
+        p.streams[i].halves[writer].is_over = true
+        pipe_settle(mut p, i)
+    } else if taken.len == 0 && max > 0 && p.closed.is_some() { fail .Closed }
+    taken
+}
+
+priv fn pipe_writable(mut p: Pipe, end: u64, id: u64) -> u64 fails { boq.LinkError } {
+    let i = pipe_find(p, end, id)?
+    pipe_offer(mut p, i, end)?
+}
+
+// How much the writer may add. If that is nothing, it hears when it is more.
+priv fn pipe_offer(mut p: Pipe, i: u64, end: u64) -> u64 fails { boq.LinkError } {
+    if p.closed.is_some() { fail .Closed }
+    if std.mem.replace(mut p.streams[i].halves[end].stop, .None) is .Some(code) { fail .StreamStopped(code) }
+    if !pipe_writes(p.streams[i], end) || pipe_is_done(p.streams[i].halves[end]) { return 0 }
+    let room = pipe_room(p, i, end)
+    if room == 0 { pipe_await_room(mut p, i, end) }
+    room
+}
+
+priv fn pipe_write(mut p: Pipe, end: u64, id: u64, data: [u8]) -> u64 fails { boq.LinkError } {
+    let i = pipe_find(p, end, id)?
+    let len = std.num.min(pipe_offer(mut p, i, end)?, data.len())
+    if len == 0 { return 0 }
+    let fits = if p.streams[i].halves[end].chunks.back() is .Some(c) { c.cap() - c.len() >= len } else { false }
+    if fits && p.streams[i].halves[end].chunks.pop_back() is .Some(c) {
+        c.push_bytes(data[..len])
+        p.streams[i].halves[end].chunks.push_back(move c)
+    } else {
+        let c = std.bytes.Bytes.with_capacity(std.num.max(len, PIPE_CHUNK))
+        c.push_bytes(data[..len])
+        p.streams[i].halves[end].chunks.push_back(move c)
+    }
+    p.streams[i].halves[end].len += len
+    if p.streams[i].halves[end].is_control { p.sides[end].control += len } else { p.sides[end].media += len }
+    pipe_arrived(mut p, i, end)
+    if len < data.len() { pipe_await_room(mut p, i, end) }
+    len
+}
+
+// Bytes of groups that the other end hasn't read. It counts as a wish to hear when many of them are gone. A node holds
+// this against its limit for groups. Everything else has room of its own, so it would only make a pipe look full that
+// isn't, and cost groups their streams.
+priv fn pipe_buffered(mut p: Pipe, end: u64) -> u64 {
+    if p.closed.is_some() { return 0 }
+    let total = p.sides[end].media
+    p.sides[end].low_mark = if total >= PIPE_CREDIT_MIN { total / 2 } else { 0 }
+    total
+}
+
+// Whether a reset gets this end no other stream before the peer reads. It stays one that the peer hasn't heard the end
+// of, so it must not be the last of those. It counts as a wish to hear when any is read.
+priv fn pipe_awaits_reader(mut p: Pipe, end: u64) -> bool {
+    if p.closed.is_some() || p.sides[end].ending + 1 < PIPE_ENDING_STREAMS { return false }
+    p.sides[end].refused[dir_index(.Uni)] = true
+    true
+}
+
+priv fn pipe_send_buffered(p: Pipe, end: u64, id: u64) -> Option<u64> {
+    let i = (try pipe_find(p, end, id)).ok()?
+    let h = p.streams[i].halves[end]
+    if p.closed.is_some() || !pipe_writes(p.streams[i], end) || h.is_over || h.reset.is_some() { return .None }
+    .Some(h.len)
+}
+
+priv fn pipe_finish(mut p: Pipe, end: u64, id: u64) {
+    let .Ok(i) = try pipe_find(p, end, id) else { return }
+    p.streams[i].halves[end].stop = .None
+    if p.closed.is_some() || !pipe_writes(p.streams[i], end) || pipe_is_done(p.streams[i].halves[end]) { return }
+    p.streams[i].halves[end].fin = true
+    pipe_stop_waiting(mut p, i, end)
+    pipe_mark_ending(mut p, i)
+    pipe_arrived(mut p, i, end)
+}
+
+priv fn pipe_reset(mut p: Pipe, end: u64, id: u64, code: u64) {
+    let .Ok(i) = try pipe_find(p, end, id) else { return }
+    p.streams[i].halves[end].stop = .None
+    if !pipe_writes(p.streams[i], end) || p.streams[i].halves[end].is_over || p.streams[i].halves[end].reset.is_some() { return }
+    p.streams[i].halves[end].reset = .Some(code)
+    if !p.streams[i].is_shown {
+        // Nobody knows of it, so nobody has to hear.
+        pipe_end_half(mut p, i, end)
+        return pipe_settle(mut p, i)
+    }
+    pipe_mark_ending(mut p, i)
+    pipe_drop_data(mut p, i, end)
+    pipe_tell(mut p, 1 - end, i, .Readable)
+}
+
+priv fn pipe_stop(mut p: Pipe, end: u64, id: u64, code: u64) {
+    let .Ok(i) = try pipe_find(p, end, id) else { return }
+    let writer = 1 - end
+    if !pipe_writes(p.streams[i], writer) || p.streams[i].halves[writer].is_over { return }
+    // With the end or a reset here, there is nothing to stop.
+    let is_done = pipe_is_done(p.streams[i].halves[writer])
+    pipe_end_half(mut p, i, writer)
+    p.streams[i].news[end].readable = false
+    // A writer that hasn't heard of the stream yet finds this out once it writes.
+    if !is_done {
+        p.streams[i].halves[writer].stop = .Some(code)
+        pipe_tell(mut p, writer, i, .Writable)
+    }
+    pipe_settle(mut p, i)
+}
+
+// Whoever forgets a stream won't read it or end it, so what is still open ends here, or it would stay for ever.
+priv fn pipe_forget(mut p: Pipe, end: u64, id: u64) {
+    let code = stream_code(.Cancelled)
+    pipe_stop(mut p, end, id, code)
+    let .Ok(i) = try pipe_find(p, end, id) else { return }
+    if !p.streams[i].halves[end].fin { pipe_reset(mut p, end, id, code) }
+    let .Ok(i) = try pipe_find(p, end, id) else { return }
+    // `news` may still name it, which then says nothing.
+    p.streams[i].news[end] = PipeNews {}
+    pipe_settle(mut p, i)
+}
+
+priv fn pipe_abandon(mut p: Pipe, end: u64, id: u64, code: u64) {
+    pipe_reset(mut p, end, id, code)
+    pipe_stop(mut p, end, id, code)
+}
+
+priv fn pipe_mark_control(mut p: Pipe, end: u64, id: u64) {
+    let .Ok(i) = try pipe_find(p, end, id) else { return }
+    // What it holds is counted already.
+    if p.streams[i].halves[end].len == 0 { p.streams[i].halves[end].is_control = true }
+}
+
+priv fn pipe_stream_count(p: Pipe, end: u64) -> u64 {
+    let count: u64 = 0
+    for s in p.streams { if s.news[end].is_known { count += 1 } }
+    count
+}
+
+priv fn pipe_disconnect(mut p: Pipe, end: u64, code: u64, reason: str) {
+    if p.closed.is_some() { return }
+    p.closed = .Some(PipeClose { by: end, code, reason: reason.clone() })
+    p.sides[0].wake = true
+    p.sides[1].wake = true
+}
+
+// The end is done with the pipe, and with all that is there for it. The other can still read what was there before.
+priv fn pipe_leave(mut p: Pipe, end: u64) {
+    if p.sides[end].has_left { return }
+    pipe_disconnect(mut p, end, 0, "")
+    p.sides[end].has_left = true
+    p.sides[end].news = std.VecDeque.new()
+    if p.sides[1 - end].has_left {
+        p.streams = []
+        p.index = Map.new()
+        return
+    }
+    for i in 0..p.streams.len() {
+        p.streams[i].news[end] = PipeNews {}
+        if pipe_writes(p.streams[i], 1 - end) { pipe_end_half(mut p, i, 1 - end) }
+    }
+}
+
+// The next thing that an end has to hear, streams first and the end of the pipe last.
+priv fn pipe_next(mut p: Pipe, end: u64, conn: u64) -> PipeEvent {
+    if p.sides[end].has_left { return PipeEvent { event: .None, has_credit: false } }
+    while p.sides[end].news.pop_front() is .Some(id) {
+        let .Some(i) = p.index.get_cloned(id) else { continue }
+        let n = p.streams[i].news[end]
+        let event: Option<ServerEvent> = if !n.is_known { .None } else if n.opened {
+            p.streams[i].news[end].opened = false
+            .Some(.Opened { conn, id, dir: p.streams[i].dir })
+        } else if n.readable {
+            p.streams[i].news[end].readable = false
+            .Some(.Readable { conn, id })
+        } else if n.writable {
+            p.streams[i].news[end].writable = false
+            .Some(.Writable { conn, id })
+        } else { .None }
+        let more = p.streams[i].news[end].readable || p.streams[i].news[end].writable
+        p.streams[i].news[end].is_queued = more
+        // First again, so that nothing comes between the start of a stream and its data.
+        if more { p.sides[end].news.push_front(id) }
+        if event is .Some(e) { return PipeEvent { event: .Some(e), has_credit: false } }
+    }
+    for kind in 0..2 {
+        if std.mem.replace(mut p.sides[end].available[kind], false) {
+            return PipeEvent { event: .Some(.StreamsAvailable { conn, dir: index_dir(kind) }), has_credit: false }
+        }
+    }
+    if p.closed is .Some(c) && !p.sides[end].is_told {
+        let cause: bquic.CloseCause = if c.by == end { .Local } else { .Application { code: c.code, reason: c.reason.clone() } }
+        p.sides[end].is_told = true
+        return PipeEvent { event: .Some(.Closed { conn, cause }), has_credit: false }
+    }
+    PipeEvent { event: .None, has_credit: std.mem.replace(mut p.sides[end].has_credit, false) }
+}
+
+// How a worker is interrupted.
+priv struct WorkerBell {
+    /// Whether it was woken and hasn't looked since. More wakes would tell it nothing.
+    is_rung: std.sync.Atomic<bool>
+    /// One, once the worker has started.
+    waker: std.sync.Mutex<Vec<bquic.io.Waker>>
+}
+
+/// None of these is declared `linear`, or tasks couldn't share it. The compiler refuses to drop them all the same, for
+/// what they hold.
+priv struct WorkerBells { all: Vec<WorkerBell> }
+
+/// What connects the workers of a relay. Make it before they start and lend it to them. Get rid of it with `close`,
+/// after they ended.
+pub struct WorkerHub {
+    /// One for each two workers a < b, at b * (b - 1) / 2 + a.
+    priv pipes: Vec<std.sync.Shared<std.sync.Mutex<Pipe>>>
+    priv bells: std.sync.Shared<WorkerBells>
+    priv vault: std.sync.Shared<std.sync.Mutex<Vault>>
+    /// What workers hash the names of groups with. It has to be random before any of them shares groups.
+    priv key: std.crypto.SipKey
+}
+
+/// For workers 0 to `count` - 1. With one there is nothing to connect, and it costs nothing.
+pub fn WorkerHub.new(count: u64) -> WorkerHub {
+    let pipes: Vec<std.sync.Shared<std.sync.Mutex<Pipe>>> = Vec.new_linear()
+    let all: Vec<WorkerBell> = Vec.new_linear()
+    for i in 0..count {
+        for _ in 0..i { pipes.push_linear(std.sync.Shared.new_mutex(new_pipe())) }
+        all.push_linear(WorkerBell { is_rung: std.sync.Atomic.new(false), waker: std.sync.Mutex.new(Vec.new_linear()) })
+    }
+    WorkerHub { pipes, bells: std.sync.Shared.new(WorkerBells { all }), vault: std.sync.Shared.new_mutex(new_vault()), key: std.crypto.SipKey.from_bytes([0u8; 16]) }
+}
+
+pub fn WorkerHub.close(move h: WorkerHub) {
+    let WorkerHub { pipes, bells, vault, .. } = h
+    release_vault(move vault)
+    pipes.drain_with { move p => std.sync.Shared.release_mutex(move p) }
+    release_bells(move bells)
+}
+
+priv fn release_bells(move bells: std.sync.Shared<WorkerBells>) {
+    std.sync.Shared.release_with(move bells) { move b =>
+        let WorkerBells { all } = b
+        all.drain_with { move one =>
+            let WorkerBell { waker, .. } = one
+            std.sync.Mutex.into_inner(move waker).drain_with { move w => w.release() }
+        }
+    }
+}
+
+/// Interrupts a worker. One that hasn't started hears when it does.
+priv fn ring(b: WorkerBells, worker: u64) {
+    let bells = b.all.view_linear()
+    if bells[worker].is_rung.swap(true, .AcqRel) { return }
+    wake_worker(b, worker)
+}
+
+// Takes the waker out of `spare`, unless there is one already.
+priv fn fill_bell(b: WorkerBells, worker: u64, mut spare: Vec<bquic.io.Waker>) {
+    let bells = b.all.view_linear()
+    bells[worker].waker.with { mut w =>
+        if w.is_empty_linear() && move (try spare.pop_linear()) is .Ok(one) { w.push_linear(move one) }
+    }
+}
+
+priv fn wake_worker(b: WorkerBells, worker: u64) {
+    let bells = b.all.view_linear()
+    bells[worker].waker.with { mut w => for one in w.view_linear() { one.wake() } }
+}
+
+/// A worker's way to the others.
+priv linear struct WorkerPort {
+    /// By the other worker, without a gap for this one.
+    priv pipes: Vec<std.sync.Shared<std.sync.Mutex<Pipe>>>
+    priv bells: std.sync.Shared<WorkerBells>
+    priv vault: std.sync.Shared<std.sync.Mutex<Vault>>
+    /// Whether groups go there at all: see `share_groups`.
+    priv shares: bool = false
+    priv key: std.crypto.SipKey
+    /// What this worker uses of it, and under which handle the vault has each.
+    priv held: Vec<Option<std.sync.Shared<std.bytes.Bytes>>>
+    priv held_as: Vec<u64> = []
+    priv held_free: Vec<u64> = []
+    priv index: u64
+    priv count: u64
+    /// Which worker to hear next.
+    priv turn: u64 = 0
+    /// Whether there may be more to hear since the last event.
+    priv is_hearing: bool = false
+    /// Whether what this one wrote was read, which it hasn't heard.
+    priv has_credit: bool = false
+}
+
+/// Takes the worker's place, once. From now on `waker` interrupts it when others have something for it, and at once if
+/// they already do.
+priv fn join_workers(h: WorkerHub, index: u64, move waker: bquic.io.Waker) -> WorkerPort fails { bquic.io.Error } {
+    let count = h.bells.with { b => b.all.len_linear() }
+    let spare: Vec<bquic.io.Waker> = Vec.new_linear()
+    spare.push_linear(move waker)
+    if index < count {
+        h.bells.with { b => fill_bell(b, index, mut spare) }
+    }
+    let is_taken = !spare.is_empty_linear()
+    spare.drain_with { move w => w.release() }
+    if is_taken { fail .NoCoreLeft }
+    // Someone who rang before found no waker.
+    h.bells.with { b => if bell_is_rung(b, index) { wake_worker(b, index) } }
+    port_of(h, index)
+}
+
+priv fn port_of(h: WorkerHub, index: u64) -> WorkerPort {
+    let count = h.bells.with { b => b.all.len_linear() }
+    let pipes: Vec<std.sync.Shared<std.sync.Mutex<Pipe>>> = Vec.new_linear()
+    for other in 0..count {
+        if other == index { continue }
+        let (low, high) = (std.num.min(index, other), std.num.max(index, other))
+        pipes.push_linear(h.pipes.view_linear()[high * (high - 1) / 2 + low].share())
+    }
+    WorkerPort { pipes, bells: h.bells.share(), vault: h.vault.share(), key: h.key, held: Vec.new_linear(), index, count }
+}
+
+/// Ends the connections to all others, which hear of it.
+priv fn leave_workers(move p: WorkerPort) {
+    for other in 0..p.count { if other != p.index { leave_worker(p, worker_conn(other)) } }
+    let WorkerPort { pipes, bells, vault, held, held_as, .. } = p
+    leave_vault(vault, move held, held_as)
+    release_vault(move vault)
+    pipes.drain_with { move one => std.sync.Shared.release_mutex(move one) }
+    release_bells(move bells)
+}
+
+/// Which worker a connection leads to, and which connection leads to a worker.
+priv fn worker_conn(n: u64) -> u64 { std.u64.MAX - n }
+
+priv fn slot_of(p: WorkerPort, conn: u64) -> u64 {
+    let other = worker_conn(conn)
+    if other < p.index { other } else { other - 1 }
+}
+
+priv fn end_of(p: WorkerPort, conn: u64) -> u64 { if p.index < worker_conn(conn) { 0 } else { 1 } }
+
+// Wakes whom the last call concerns. They need the lock that is still held, but it is free again before they get to it.
+priv fn ring_ends(p: WorkerPort, conn: u64, mut q: Pipe) {
+    let end = end_of(p, conn)
+    if std.mem.replace(mut q.sides[1 - end].wake, false) { p.bells.with { b => ring(b, worker_conn(conn)) } }
+    if std.mem.replace(mut q.sides[end].wake, false) { p.bells.with { b => ring(b, p.index) } }
+}
+
+/// `conn` must be another worker's.
+impl boq.Link for WorkerPort {
+    fn open(mut p: Self, conn: u64, dir: boq.Dir) -> u64 fails { boq.LinkError } {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            let result = try pipe_open(mut q, end_of(p, conn), dir)
+            ring_ends(p, conn, mut q)
+            result
+        }?
+    }
+    fn read(mut p: Self, conn: u64, id: u64, mut out: std.bytes.Bytes, max: u64) -> boq.Got fails { boq.LinkError } {
+        let taken = take_from(p, conn, id, max)?
+        // The buffers changed hands as they are, so the lock is free again while this copies.
+        let skip = taken.skip
+        for c in taken.chunks {
+            out.push_bytes(c.view_of()[skip..])
+            skip = 0
+        }
+        boq.Got { len: taken.len, fin: taken.fin }
+    }
+    fn write(mut p: Self, conn: u64, id: u64, data: [u8]) -> u64 fails { boq.LinkError } {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            let result = try pipe_write(mut q, end_of(p, conn), id, data)
+            ring_ends(p, conn, mut q)
+            result
+        }?
+    }
+    fn writable(mut p: Self, conn: u64, id: u64) -> u64 fails { boq.LinkError } {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            let result = try pipe_writable(mut q, end_of(p, conn), id)
+            ring_ends(p, conn, mut q)
+            result
+        }?
+    }
+    fn conn_send_buffered(p: Self, conn: u64) -> u64 {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_buffered(mut q, end_of(p, conn)) }
+    }
+    // Nothing waits to be sent: what is written is there at once.
+    fn conn_unsent(_p: Self, _conn: u64) -> u64 { 0 }
+    fn awaits_reader(p: Self, conn: u64) -> bool {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_awaits_reader(mut q, end_of(p, conn)) }
+    }
+    fn send_buffered(p: Self, conn: u64, id: u64) -> Option<u64> {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_send_buffered(q, end_of(p, conn), id) }
+    }
+    fn set_priority(mut p: Self, conn: u64, id: u64, priority: i64) {
+        // For the same reason the order that priorities ask for changes nothing. But only they tell a lite-07 control
+        // stream from a group.
+        if priority != CONTROL_PRIORITY { return }
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_mark_control(mut q, end_of(p, conn), id) }
+    }
+    fn finish(mut p: Self, conn: u64, id: u64) {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            pipe_finish(mut q, end_of(p, conn), id)
+            ring_ends(p, conn, mut q)
+        }
+    }
+    fn reset(mut p: Self, conn: u64, id: u64, code: boq.StreamCode) {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            pipe_reset(mut q, end_of(p, conn), id, stream_code(code))
+            ring_ends(p, conn, mut q)
+        }
+    }
+    fn stop(mut p: Self, conn: u64, id: u64, code: boq.StreamCode) {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            pipe_stop(mut q, end_of(p, conn), id, stream_code(code))
+            ring_ends(p, conn, mut q)
+        }
+    }
+    fn abandon(mut p: Self, conn: u64, id: u64, code: boq.StreamCode) {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            pipe_abandon(mut q, end_of(p, conn), id, stream_code(code))
+            ring_ends(p, conn, mut q)
+        }
+    }
+    fn forget(mut p: Self, conn: u64, id: u64) {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            pipe_forget(mut q, end_of(p, conn), id)
+            ring_ends(p, conn, mut q)
+        }
+    }
+    fn disconnect(mut p: Self, conn: u64, code: boq.SessionCode, reason: str) {
+        p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+            pipe_disconnect(mut q, end_of(p, conn), session_code(code), reason)
+            ring_ends(p, conn, mut q)
+        }
+    }
+    fn keeps(p: Self) -> bool { p.shares }
+    fn keep(mut p: Self, name: [u8], mut data: std.bytes.Bytes) -> Option<u64> { if p.shares { port_keep(mut p, p.key.hash13(name), mut data) } else { .None } }
+    fn write_kept(mut p: Self, conn: u64, id: u64, kept: u64, start: u64, len: u64) -> u64 fails { boq.LinkError } {
+        port_write_kept(mut p, conn, id, kept, start, len)?
+    }
+    fn release_kept(mut p: Self, kept: u64) -> std.bytes.Bytes { port_release(mut p, kept) }
+}
+
+priv fn take_from(p: WorkerPort, conn: u64, id: u64, max: u64) -> PipeTaken fails { boq.LinkError } {
+    p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+        let result = try pipe_read(mut q, end_of(p, conn), id, max)
+        ring_ends(p, conn, mut q)
+        result
+    }?
+}
+
+/// Drops the connection for this worker, after its `Closed` or before. The other one hears of it.
+priv fn leave_worker(p: WorkerPort, conn: u64) {
+    p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q =>
+        pipe_leave(mut q, end_of(p, conn))
+        ring_ends(p, conn, mut q)
+    }
+}
+
+priv fn port_stream_count(p: WorkerPort, conn: u64) -> u64 {
+    p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_stream_count(q, end_of(p, conn)) }
+}
+
+priv fn next_from(p: WorkerPort, conn: u64) -> PipeEvent {
+    p.pipes.view_linear()[slot_of(p, conn)].with_mutex { mut q => pipe_next(mut q, end_of(p, conn), conn) }
+}
+
+priv fn is_rung(p: WorkerPort) -> bool { p.bells.with { b => bell_is_rung(b, p.index) } }
+
+priv fn bell_is_rung(b: WorkerBells, worker: u64) -> bool {
+    let bells = b.all.view_linear()
+    bells[worker].is_rung.load(.Acquire)
+}
+
+// Returns whether it rang.
+priv fn stop_ringing(p: WorkerPort) -> bool { p.bells.with { b => reset_bell(b, p.index) } }
+
+priv fn reset_bell(b: WorkerBells, worker: u64) -> bool {
+    let bells = b.all.view_linear()
+    bells[worker].is_rung.swap(false, .AcqRel)
+}
+
+/// The next event from any other worker, in turn. After `.None` the worker is woken for whatever comes.
+priv fn next_bridge_event(mut p: WorkerPort) -> Option<ServerEvent> {
+    let index = p.index
+    loop {
+        // Always first the bell, then the pipes. Whoever rings after this is looked for in the next round, or wakes us.
+        if !p.is_hearing && !(is_rung(p) && stop_ringing(p)) { return .None }
+        p.is_hearing = true
+        for _ in 0..p.count {
+            let other = p.turn
+            p.turn = if other + 1 == p.count { 0 } else { other + 1 }
+            if other == index { continue }
+            let PipeEvent { event, has_credit } = next_from(p, worker_conn(other))
+            p.has_credit = p.has_credit || has_credit
+            if event is .Some(e) { return .Some(e) }
+        }
+        if std.mem.replace(mut p.has_credit, false) { return .Some(.Wake) }
+        p.is_hearing = false
+    }
+}

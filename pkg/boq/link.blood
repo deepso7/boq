@@ -39,11 +39,14 @@ pub trait Link {
     /// How many bytes `write` would take now. Call it when the stream is reported writable, even with nothing to
     /// write: this is how to learn that the peer stopped reading, which fails with `StreamStopped`, once.
     fn writable(mut l: Self, conn: u64, id: u64) -> u64 fails { LinkError }
-    /// Bytes held across all streams, including control.
+    /// Bytes held across all streams. Control counts too, unless it has room of its own.
     fn conn_send_buffered(l: Self, conn: u64) -> u64
     /// About how many of those the transport has yet to send. Bytes that arrived behind a lost packet can count
     /// too, so don't wait on this for long.
     fn conn_unsent(l: Self, conn: u64) -> u64
+    /// Whether the peer has to read something before a reset can get this end another unidirectional stream. If so,
+    /// the driver reports when to ask again, as it does after `StreamLimit`.
+    fn awaits_reader(_l: Self, _conn: u64) -> bool { false }
     /// None for terminal or unknown streams. Some(0) can still await FIN acknowledgement.
     fn send_buffered(l: Self, conn: u64, id: u64) -> Option<u64>
     /// Higher priorities send first.
@@ -62,4 +65,15 @@ pub trait Link {
     fn forget(mut l: Self, conn: u64, id: u64)
     /// Queues the end of the connection, which the driver sends. Only the first call counts.
     fn disconnect(mut l: Self, conn: u64, code: SessionCode, reason: str)
+
+    /// Whether a relay may hand the payload of whole groups to `keep`. `Origin.frame_slice` has nothing for those any
+    /// more, so this is only for a node whose origin nobody else reads.
+    fn keeps(_l: Self) -> bool { false }
+    /// Takes the payload of a whole group, which never changes again. Who keeps the same bytes under the same name
+    /// shares one copy of them, and then `data` is left as it is, for its storage. `.None` if it can't be kept.
+    fn keep(mut _l: Self, _name: [u8], mut _data: std.bytes.Bytes) -> Option<u64> { .None }
+    /// Like `write`, with `len` bytes from `start` on of what was kept.
+    fn write_kept(mut _l: Self, _conn: u64, _id: u64, _kept: u64, _start: u64, _len: u64) -> u64 fails { LinkError } { fail .Unknown }
+    /// Gives up what `keep` returned, once. The storage comes back if nobody else uses it.
+    fn release_kept(mut _l: Self, _kept: u64) -> std.bytes.Bytes { std.bytes.Bytes.new() }
 }

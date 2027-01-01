@@ -13,7 +13,26 @@ test "relay takes its address, certificate and hop ID" {
     let .Relay(a) = parse_args(["relay", "--listen", "127.0.0.1:4443", "--cert", "c.pem", "--key", "k.pem", "--hop-id", "77"])? else { fail std.NotFound {} }
     assert a.listen == "127.0.0.1:4443" && a.cert == "c.pem" && a.key == "k.pem" && a.hop_id == .Some(77)
     let .Relay(b) = parse_args(["relay", "--listen", "[::1]:0", "--cert", "c", "--key", "k"])? else { fail std.NotFound {} }
-    assert b.hop_id == .None
+    assert b.hop_id == .None && b.workers == .None
+}
+
+test "relay takes from 1 to 32 workers" {
+    for n in [1u64, 4, 32] {
+        let .Relay(a) = parse_args("relay --listen 127.0.0.1:0 --cert c --key k --workers $n".split(" "))? else { fail std.NotFound {} }
+        assert a.workers == .Some(n)
+    }
+    let line = "relay --listen 127.0.0.1:0 --cert c --key k --workers"
+    assert refused("$line 0") == (2, "error: --workers must be at least 1\n")
+    assert refused("$line 33") == (2, "error: --workers can be at most 32\n")
+    for bad in ["-1", "many", "1.5", "18446744073709551616"] { assert refused("$line $bad").0 == 2 }
+    let (code, text) = refused("relay --help")
+    assert code == 0 && text.contains("--workers <N>")
+}
+
+test "a failed worker says what it was doing" {
+    assert worker_failure(.Relay(.Gone)) == "relay: ${bquic.io.Error.Gone}"
+    assert worker_failure(.Start(.NoCoreLeft)).starts_with("start a worker: ")
+    assert fallback_text(1).ends_with("; falling back to 1 worker")
 }
 
 test "publish takes options on either side of its operands" {

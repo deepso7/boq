@@ -76,3 +76,15 @@ test "generic code borrows a linear transport with several connections" {
     assert next == 12
     assert open.is_empty()
 }
+
+test "a link needn't say that it keeps payloads or waits for a reader" {
+    let l = DummyLink { next: 0, open: [], stopped: .None }
+    let data = std.bytes.Bytes.new()
+    data.push_str("abc")
+    let (waits, keeps, kept) = (l.awaits_reader(0), l.keeps(), l.keep("a", mut data))
+    let took = try l.write_kept(0, 0, 0, 0, 1)
+    let spare = l.release_kept(0).len()
+    let DummyLink { .. } = l
+    assert !waits && !keeps && kept.is_none() && data.len() == 3
+    assert took == .Err(.Unknown) && spare == 0
+}

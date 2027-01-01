@@ -3,11 +3,16 @@ namespace boq_cli
 
 /// Serves until SIGINT or SIGTERM.
 priv fn relay(args: RelayArgs)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
     let at = std.sys.SocketAddr.parse(args.listen) catch { _ => fail Failure { why: "--listen takes ip:port, not '${args.listen}'" } }
     let identity = boq.io.load_server_identity(args.cert, args.key) catch { e => fail Failure { why: "certificate: $e" } }
     let options = boq.io.RelayOptions { hop_id: args.hop_id ?? 0 }
     let config = boq.io.MoqServerConfig.new(move identity).with_protocol(args.version ?? boq.io.DEFAULT_PROTOCOL_PREF)
+    let workers = args.workers ?? 1
+    if workers > 1 {
+        relay_workers(args.listen, at, move config, options, workers)?
+        return
+    }
     let r = boq.io.Relay.listen(at, move config, options) catch { e => fail Failure { why: "listen on ${args.listen}: $e" } }
     defer r.close()
     let signals = watch_signals()?
@@ -22,6 +27,57 @@ priv fn relay(args: RelayArgs)
     r.shutdown(std.time.seconds(2)) catch {
         bquic.io.Error.Timeout => note("some clients didn't answer, so their last frames may be lost")
         e => fail Failure { why: "shutdown: $e" }
+    }
+}
+
+/// The same with a thread for each of up to `workers` workers. If one ends, all do.
+priv fn relay_workers(listen: str, at: std.sys.SocketAddr, move config: boq.io.MoqServerConfig, options: boq.io.RelayOptions, workers: u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, bquic.io.Native } fails { Failure } {
+    let w = boq.io.RelayWorkers.listen(at, move config, options, workers) catch { e => fail Failure { why: "listen on $listen: $e" } }
+    defer w.close()
+    if w.count() < workers { note(fallback_text(w.count())) }
+    // Before there are other threads, so that none of them gets the signals.
+    let signals = watch_signals()?
+    defer unwatch_signals(move signals)
+    let failure: Option<str> = .None
+    let is_late = false
+    scope {
+        let tasks: Vec<std.tasks.Task<(), boq.io.WorkerError>> = Vec.new_linear()
+        for _ in 0..w.count() { tasks.push_linear(fork { w.run()? }) }
+        let is_listening = false
+        while !w.is_stopping() {
+            if is_stopped(signals) {
+                w.stop(std.time.seconds(2))
+            } else if is_listening {
+                let _ = w.wait_stopping(TURN)
+            } else if w.wait_running(TURN) {
+                std.sys.Stdio.eprintln("listening ${w.local_address().text()}")
+                is_listening = true
+            }
+        }
+        for t in move tasks {
+            match t.join() {
+                .Ok(_) => {}
+                .Err(.Shutdown(.Timeout)) => is_late = true
+                .Err(e) => if failure.is_none() { failure = .Some(worker_failure(e)) }
+            }
+        }
+    }
+    if is_late { note("some clients didn't answer, so their last frames may be lost") }
+    if failure is .Some(why) { fail Failure { why: why.clone() } }
+}
+
+priv fn fallback_text(count: u64) -> str {
+    let why = if std.os.target() is .Linux { "this system can't share the port between workers" } else { "multi-worker relay is only supported on Linux" }
+    "$why; falling back to $count worker${if count == 1 { "" } else { "s" }}"
+}
+
+priv fn worker_failure(error: boq.io.WorkerError) -> str {
+    match error {
+        .Start(e) => "start a worker: $e"
+        .NotStarted => "start the workers: not all workers started in time (try fewer --workers)"
+        .Relay(e) => "relay: $e"
+        .Shutdown(e) => "shutdown: $e"
     }
 }
 

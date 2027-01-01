@@ -2235,3 +2235,32 @@ test "lite-07 goaway drains existing writers without starting a pending range" {
         assert s.nodes[0].is_drained()
     }
 }
+
+test "lite-07 limits how many ranges a subscription has apart from how many subscriptions there are" {
+    for subs in [1u64, 32, 64, 100] {
+        let s = sim_solo07(NodeConfig { limits: ResourceLimits { max_subscriptions: subs } })?
+        s.link.conns[0].max_bidi = 200
+        let times = [SubRange07 { start: .Some(.Time { time }) } for time in 0..64]
+        let more = [SubRange07 { start: .Some(.Time { time }) } for time in 0..65]
+        let live: Vec<SubRange07> = [SubRange07 { start: .Some(LIVE07) }]
+        // One range too many is refused from the start.
+        let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(1_000, "a", more)?, false)?
+        let (track, id) = sim_serve07(mut s, times)?
+        assert sim_resets(s, 0, 0) == [0x30] && s.nodes[0].sessions[0].serves[0].ranges.len() == 64
+        // An update may swap one of them.
+        sim_add(mut s, 9, 0, id, wire07_update([0], live)?, false)?
+        sim_run(mut s)?
+        assert sim_resets(s, 0, 0) == [0x30] && s.nodes[0].sessions[0].serves[0].ranges.len() == 64
+        let _ = sim_group(mut s, 0, track, 7, ["x"])?
+        sim_run(mut s)?
+        assert hear07_groups(mut s, 0, 9, 0)?.len() == 1
+        // Room for ranges is none for subscriptions.
+        for i in 1..subs + 1 { let _ = sim_say(mut s, 9, 0, .Bidi, wire07_subscribe(1_000 + i, "a", live)?, false)? }
+        sim_run(mut s)?
+        assert sim_resets(s, 0, 0) == [0x30, 0] && s.nodes[0].sessions[0].serves.len() == subs
+        // An update to more than it may have ends that subscription alone.
+        sim_add(mut s, 9, 0, id, wire07_update([], live)?, false)?
+        sim_run(mut s)?
+        assert sim_resets(s, 0, 0) == [0x30, 0, 0x30] && s.nodes[0].sessions[0].serves.len() == subs - 1
+    }
+}

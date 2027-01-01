@@ -181,6 +181,8 @@ priv struct Serve {
     /// When it was last scheduled, to take turns among equal priorities.
     turn: u64 = 0
     lite07: bool = false
+    /// Another worker was told that the publisher took the track up: see l7_accept.
+    accepted: bool = false
     /// The live ranges of a lite-07 subscription. opts sums them up.
     ranges: Vec<Range07> = []
     next_range: u64 = 0
@@ -270,6 +272,8 @@ priv struct Rx {
 priv struct Session {
     conn: u64
     version: Version
+    /// The peer is another worker of this same relay, by its index: see on_worker_connected.
+    worker: Option<u64> = .None
     /// The peer asked us to leave: open nothing more.
     going_away: bool = false
     /// Nothing more can be done but wait for on_closed.
@@ -646,8 +650,9 @@ priv fn sess_credit_trailer(s: Session) -> Option<Pick> {
 }
 
 /// Request one credit back for a starved track. Wait for MAX_STREAMS before
-/// displacing another writer, even if many pumps run in the meantime.
-priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64, stalled: bool) {
+/// displacing another writer, even if many pumps run in the meantime. Nobody is
+/// displaced while only the reader can make room for another stream.
+priv fn sess_share_credit<L: Link + ?Discard>(mut s: Session, mut o: Origin, mut l: L, cap: u64, stalled: bool) {
     if s.displaced || s.serves.len() < 2 || (!s.uni_blocked && sess_writer_count(s) < cap) { return }
     if !stalled && sess_credit_trailer(s).is_some() { return }
     for v in s.serves {
@@ -663,6 +668,7 @@ priv fn sess_share_credit(mut s: Session, mut o: Origin, cap: u64, stalled: bool
             }
         }
         let .Some(vi) = donor else { continue }
+        if l.awaits_reader(s.conn) { return }
         let oldest = 0u64
         for i in 1..most {
             let (a, b) = (s.serves[vi].writers[oldest].item.key, s.serves[vi].writers[i].item.key)
