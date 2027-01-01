@@ -55,7 +55,12 @@ Rust-client suite in [docs/BENCHMARKS.md](BENCHMARKS.md).
   `ServerLink.from_worker` or direct `boq.Node`, since `Origin.frame_slice` returns `.None` for shared groups.
 - **Flow skew:** Linux assigns UDP flows to `SO_REUSEPORT` sockets by 4-tuple hash. Small client counts can cluster on
   a subset of workers. Each publisher's QUIC receive path lives on one worker, which serves local subscribers and up to
-  `N - 1` bridge pipes.
+  `N - 1` bridge pipes. With 2+ workers, uneven placement can let one unpaced publisher outrun a busier worker's
+  readers, reaching the 64 MiB per-track limit and evicting queued groups. That mechanism was directly observed in
+  instrumented local ARM Linux runs and is consistent with—though not proven to be the cause of—the unpaced `T8` losses
+  on `mito`. On `eae2764` `T8` (including 15 separate follow-up `T8` trials outside the published 432-trial CSV, all
+  passing), 1 worker had no loss in 11 trials, 2 workers dropped frames in 2 of 14 trials, and no losses were observed
+  with 4 or 8 workers.
 
 ## Benchmarks and operational guidance
 
