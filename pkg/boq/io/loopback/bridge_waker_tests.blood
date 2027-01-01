@@ -131,6 +131,8 @@ test "each worker's place can be taken once" {
         for index in [1u64, 2] {
             assert is_taken(hub, pem, index)?
         }
+        // Whoever drives a link may read the node's origin, so only `RelayWorkers` has groups shared.
+        assert !l.keeps()
         assert l.version(std.u64.MAX) == .Some(.Lite07) && l.version(std.u64.MAX - 2) == .None && l.conn_count() == 0
     }
 }

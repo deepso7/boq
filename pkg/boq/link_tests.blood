@@ -30,7 +30,6 @@ impl Link for DummyLink {
     }
     fn conn_send_buffered(_l: Self, _conn: u64) -> u64 { 0 }
     fn conn_unsent(_l: Self, _conn: u64) -> u64 { 0 }
-    fn awaits_reader(_l: Self, _conn: u64) -> bool { false }
     fn send_buffered(_l: Self, _conn: u64, _id: u64) -> Option<u64> { .None }
     fn set_priority(mut _l: Self, _conn: u64, _id: u64, _priority: i64) {}
     fn finish(mut _l: Self, _conn: u64, _id: u64) {}
@@ -76,4 +75,16 @@ test "generic code borrows a linear transport with several connections" {
     assert stopped == .Ok(.Some(.StreamStopped(1)))
     assert next == 12
     assert open.is_empty()
+}
+
+test "a link needn't say that it keeps payloads or waits for a reader" {
+    let l = DummyLink { next: 0, open: [], stopped: .None }
+    let data = std.bytes.Bytes.new()
+    data.push_str("abc")
+    let (waits, keeps, kept) = (l.awaits_reader(0), l.keeps(), l.keep("a", mut data))
+    let took = try l.write_kept(0, 0, 0, 0, 1)
+    let spare = l.release_kept(0).len()
+    let DummyLink { .. } = l
+    assert !waits && !keeps && kept.is_none() && data.len() == 3
+    assert took == .Err(.Unknown) && spare == 0
 }

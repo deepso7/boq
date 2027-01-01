@@ -303,6 +303,9 @@ pub struct Group {
     priv charged: u64 = 0
     /// The last trim pass that found this group in use.
     priv needed: u64 = 0
+    /// Where the link keeps the payload, and its size, once it isn't in `bytes` any more.
+    priv kept: Option<u64> = .None
+    priv kept_len: u64 = 0
 }
 
 // Three u64 fields per retained FrameSpan, even for empty frames.
@@ -316,6 +319,8 @@ pub struct Origin {
     priv tracks: Slots<Track>
     priv groups: Slots<Group>
     priv evicted: Vec<GroupId>
+    /// What the link kept of evicted groups, and may let go.
+    priv unkept: Vec<u64> = []
     priv spare_bytes: std.bytes.Bytes
     priv spare_frames: Vec<FrameSpan>
     priv borrower: Option<GroupId> = .None
@@ -362,7 +367,7 @@ pub fn Origin.frame_slice(o: Origin, id: GroupId, frame_idx: u64, offset: u64, m
     let .Some(g) = o.group(id) else { return .None }
     if frame_idx < g.released_frames || frame_idx >= g.frames.len() { return .None }
     let span = g.frames[frame_idx]
-    if offset > span.received { return .None }
+    if offset > span.received || g.kept.is_some() { return .None }
     let start = span.start + offset
     .Some(g.bytes.view_of()[start..start + std.num.min(max_len, span.received - offset)])
 }
@@ -553,6 +558,31 @@ priv fn Origin.reuse(mut o: Origin, id: GroupId, i: u64, size: u64) {
     o.groups.data[i].frames = std.mem.take(mut o.spare_frames)
 }
 
+/// Takes the payload out of a group. origin_set_payload has to follow.
+priv fn origin_lift_payload(mut o: Origin, id: GroupId) -> std.bytes.Bytes {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return std.bytes.Bytes.new() }
+    std.mem.replace(mut o.groups.data[i].bytes, std.bytes.Bytes.new())
+}
+
+/// Gives a group its payload back, or says where it is kept. Then `bytes` is only storage.
+priv fn origin_set_payload(mut o: Origin, id: GroupId, move bytes: std.bytes.Bytes, kept: Option<u64>, len: u64) {
+    let .Ok(i) = try o.groups.resolve(id.slot, id.gen) else { return }
+    if kept.is_none() {
+        o.groups.data[i].bytes = move bytes
+        return
+    }
+    o.groups.data[i].kept = kept
+    o.groups.data[i].kept_len = len
+    origin_spare(mut o, move bytes)
+}
+
+/// Storage that a later group can use.
+priv fn origin_spare(mut o: Origin, move bytes: std.bytes.Bytes) {
+    if bytes.cap() <= o.spare_bytes.cap() || bytes.cap() > MAX_SPARE_BYTES || o.broadcasts.data.is_empty() { return }
+    bytes.clear()
+    o.spare_bytes = move bytes
+}
+
 priv fn origin_clear_evicted(mut o: Origin) {
     if o.evicted.cap() > 256 || o.broadcasts.data.is_empty() {
         o.evicted = []
@@ -578,11 +608,17 @@ priv fn Origin.evict(mut o: Origin, id: GroupId) fails { OriginError } {
         }
     }
     o.tracks.data[t].evicted_key = .Some(std.num.max(gone, o.tracks.data[t].evicted_key ?? 0))
-    o.received -= o.groups.data[i].bytes.len()
+    o.received -= o.groups.data[i].bytes.len() + o.groups.data[i].kept_len
     o.tracks.data[t].charged -= o.groups.data[i].charged
     o.charged -= o.groups.data[i].charged
     let old = o.groups.erase(i)?
-    if old.frames.cap() > 0 && old.bytes.cap() <= MAX_SPARE_BYTES && old.frames.cap() <= MAX_SPARE_FRAMES {
+    if old.kept is .Some(kept) {
+        o.unkept.push(kept)
+        if old.frames.cap() > 0 && old.frames.cap() <= MAX_SPARE_FRAMES {
+            old.frames.clear()
+            o.spare_frames = move old.frames
+        }
+    } else if old.frames.cap() > 0 && old.bytes.cap() <= MAX_SPARE_BYTES && old.frames.cap() <= MAX_SPARE_FRAMES {
         old.bytes.clear()
         old.frames.clear()
         o.spare_bytes = move old.bytes
@@ -946,7 +982,7 @@ priv fn Origin.add_frame(
     let t = o.tracks.resolve(track.slot, track.gen)?
     let cost = declared_size + FRAME_COST
     let i = o.ensure_room(id, i, t, cost)?
-    if o.groups.data[i].frames.is_empty() && o.spare_frames.cap() > 0 {
+    if o.groups.data[i].frames.is_empty() && (o.spare_frames.cap() > 0 || o.spare_bytes.cap() > 0) {
         o.reuse(id, i, declared_size)
     }
     let (key, index) = o.groups.data[i].push_frame(declared_size, timestamp, payload)

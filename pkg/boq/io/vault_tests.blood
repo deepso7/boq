@@ -1,0 +1,188 @@
+namespace boq.io
+
+priv const SIZE: u64 = 20_000
+
+/// A whole group's payload, all of one byte.
+priv fn payload(byte: u8, size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.resize(size, byte)
+    b
+}
+
+priv fn sharing_pair() -> Pair {
+    let p = new_pair()
+    p.a.shares = true
+    p.b.shares = true
+    p
+}
+
+/// The payload behind a handle. Nothing if it is stale.
+priv fn held(p: WorkerPort, kept: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if kept < p.held.len_linear() && p.held[kept] is .Some(d) { d.with { b => out.push_bytes(b.view_of()) } }
+    out
+}
+
+priv fn is_all(data: std.bytes.Bytes, byte: u8, size: u64) -> bool { data.view_of() == payload(byte, size).view_of() }
+
+/// How many payloads there are, and how many places for them.
+priv fn vault_size(vault: std.sync.Shared<std.sync.Mutex<Vault>>) -> (u64, u64) {
+    vault.with_mutex { mut v => (v.index.len(), v.data.len_linear()) }
+}
+
+test "workers share equal payloads, and the last to give one up gets the storage" {
+    let p = sharing_pair()
+    let (one, two) = (payload(1, SIZE), payload(1, SIZE))
+    let a = p.a.keep("7", mut one) ?? std.u64.MAX
+    let b = p.b.keep("7", mut two) ?? std.u64.MAX
+    let (size, left) = (vault_size(p.a.vault), (one.cap(), two.cap() >= SIZE))
+    let first = p.a.release_kept(a).cap()
+    let still = held(p.b, b)
+    let last = p.b.release_kept(b).cap()
+    let empty = vault_size(p.b.vault)
+    close_pair(move p)
+    // Who finds the bytes there keeps its own storage for another group.
+    assert size == (1, 1) && left == (0, true)
+    assert first == 0 && is_all(still, 1, SIZE) && last >= SIZE && empty.0 == 0
+}
+
+test "payloads of the same name are shared only if all bytes are equal" {
+    let p = sharing_pair()
+    let one = payload(1, SIZE)
+    let a = p.a.keep("7", mut one) ?? std.u64.MAX
+    let late = payload(1, SIZE)
+    late.put_u16_be(SIZE - 2, 0x0102)
+    let others: Vec<std.bytes.Bytes> = [payload(2, SIZE), payload(1, SIZE - 1), payload(1, SIZE + 1), move late]
+    let refused = 0u64
+    let intact = 0u64
+    for i in 0..others.len() {
+        let want = others[i].clone()
+        if p.b.keep("7", mut others[i]).is_none() { refused += 1 }
+        if others[i].view_of() == want.view_of() { intact += 1 }
+    }
+    let users = p.a.vault.with_mutex { mut v => v.users[0] }
+    let still = held(p.a, a)
+    close_pair(move p)
+    assert refused == 4 && intact == 4 && users == 1 && is_all(still, 1, SIZE)
+}
+
+test "a payload takes no far larger storage along" {
+    let p = sharing_pair()
+    let big = payload(3, 4_000_000)
+    big.truncate(SIZE)
+    let a = p.a.keep("7", mut big) ?? std.u64.MAX
+    let back = big.cap()
+    // The next ones reuse it, one after another, and it stays one.
+    let total = 0u64
+    for i in 0..50u64 {
+        big.clear()
+        for _ in 0..SIZE / 1_000 { big.push_bytes([i.to_u8(); 1_000]) }
+        let kept = p.a.keep("reuse $i", mut big) ?? std.u64.MAX
+        if p.a.held[kept] is .Some(d) { total += d.with { b => b.cap() } }
+    }
+    let cap = if p.a.held[a] is .Some(d) { d.with { b => b.cap() } } else { 0 }
+    let kept = held(p.a, a)
+    close_pair(move p)
+    assert is_all(kept, 3, SIZE) && cap >= SIZE && cap <= SIZE * 2
+    // That is for the next group.
+    assert back >= 4_000_000 && big.cap() == back && total <= 50 * SIZE * 2
+}
+
+test "handles that were given up lead nowhere, and their places are used again" {
+    let p = sharing_pair()
+    defer close_pair(move p)
+    for round in 0..1_000u64 {
+        let (one, two) = (payload(1, SIZE), payload(1, SIZE))
+        assert p.a.keep("$round", mut one) == .Some(0) && p.b.keep("$round", mut two) == .Some(0)
+        let _ = p.a.release_kept(0)
+        let _ = p.b.release_kept(0)
+        // Twice changes nothing.
+        assert p.a.release_kept(0).cap() == 0
+    }
+    let id = p.a.open(TO_1, .Uni)?
+    let stale = try p.a.write_kept(TO_1, id, 0, 0, 1)
+    let unknown = try p.a.write_kept(TO_1, id, 99, 0, 1)
+    let data = payload(1, SIZE)
+    let kept = p.a.keep("x", mut data) ?? std.u64.MAX
+    for (start, len) in [(SIZE, 1u64), (0, SIZE + 1), (std.u64.MAX, 1), (1, std.u64.MAX)] { assert (try p.a.write_kept(TO_1, id, kept, start, len)) == .Err(.Unknown) }
+    assert (try p.a.write_kept(TO_1, id, kept, SIZE - 1, 1)) == .Ok(1)
+    let _ = p.a.release_kept(kept)
+    let (spare, size, mine) = (p.a.release_kept(99).cap(), vault_size(p.a.vault), (p.a.held_free.len(), p.a.held_as.len()))
+    assert stale == .Err(.Unknown) && unknown == .Err(.Unknown) && spare == 0
+    assert size == (0, 1) && mine == (1, 1)
+}
+
+test "a kept payload goes to another worker in parts" {
+    let p = sharing_pair()
+    defer close_pair(move p)
+    let data = payload(5, SIZE)
+    data.put_u16_be(1_000, 0x0607)
+    let a = p.a.keep("7", mut data) ?? std.u64.MAX
+    let id = p.a.open(TO_1, .Uni)?
+    let took = p.a.write_kept(TO_1, id, a, 999, 4)?
+    p.a.finish(TO_1, id)
+    let out = std.bytes.Bytes.new()
+    let got = p.b.read(TO_0, id, mut out, 100)?
+    assert took == 4 && got == boq.Got { len: 4, fin: true } && out.view_of() == [5u8, 6, 7, 5]
+}
+
+test "a worker that leaves gives up what it used, and others go on reading it" {
+    let p = sharing_pair()
+    let (one, two, mine) = (payload(1, SIZE), payload(1, SIZE), payload(2, SIZE))
+    let _ = p.a.keep("7", mut one)
+    let b = p.b.keep("7", mut two) ?? std.u64.MAX
+    let _ = p.a.keep("8", mut mine)
+    let Pair { hub, a, b: port } = p
+    leave_workers(move a)
+    let (left, still) = (vault_size(port.vault), held(port, b))
+    leave_workers(move port)
+    let none = vault_size(hub.vault)
+    hub.close()
+    assert left.0 == 1 && is_all(still, 1, SIZE) && none.0 == 0
+}
+
+test "links share nothing unless a relay asks for it" {
+    let p = new_pair()
+    let data = payload(1, SIZE)
+    let (keeps, kept) = (p.a.keeps(), p.a.keep("7", mut data))
+    let size = vault_size(p.a.vault)
+    close_pair(move p)
+    assert !keeps && kept.is_none() && data.len() == SIZE && size == (0, 0)
+}
+
+/// Keeps the same groups as the others, each for as long as it likes, and some that only share their name. Returns how
+/// many were wrong. Every other worker leaves with what it has.
+priv fn use_vault(h: WorkerHub, index: u64, rounds: u64) -> u64 {
+    let p = port_of(h, index)
+    defer leave_workers(move p)
+    p.shares = true
+    let bad = 0u64
+    let mine: std.VecDeque<(u64, u8)> = std.VecDeque.new()
+    for round in 0..rounds {
+        // Of every eight, one has bytes that depend on the worker.
+        let byte = (round % 100).to_u8() + if round % 8 == 0 { (index * 50).to_u8() } else { 0 }
+        let data = payload(byte, SIZE)
+        if p.keep("${round % 16}", mut data) is .Some(kept) { mine.push_back((kept, byte)) } else if !is_all(data, byte, SIZE) { bad += 1 }
+        for i in 0..mine.len() { if mine.get(i) is .Some(one) && !is_all(held(p, one.0), one.1, SIZE) { bad += 1 } }
+        while mine.len() > 1 + (round * (index + 3)) % 7 {
+            let .Some((kept, want)) = mine.pop_front() else { break }
+            let spare = p.release_kept(kept)
+            // Only the last user gets it, and nobody writes to it before.
+            if spare.cap() > 0 && !is_all(spare, want, SIZE) { bad += 1 }
+        }
+    }
+    if index % 2 == 0 { while mine.pop_front() is .Some((kept, _)) { let _ = p.release_kept(kept) } }
+    bad
+}
+
+test "workers on threads of their own keep, read and give up the same payloads, and leave none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hub = WorkerHub.new(4)
+        defer hub.close()
+        let bad = all { use_vault(hub, 0, 3_000), use_vault(hub, 1, 3_000), use_vault(hub, 2, 3_000), use_vault(hub, 3, 3_000) }
+        assert bad == (0, 0, 0, 0)
+        let (used, places) = vault_size(hub.vault)
+        assert used == 0 && places <= 32
+        assert hub.vault.with_mutex { mut v => v.free.len() == v.names.len() }
+    }
+}

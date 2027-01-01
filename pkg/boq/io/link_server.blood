@@ -82,6 +82,10 @@ pub fn ServerLink.bridge_event(mut l: ServerLink) -> Option<ServerEvent> {
     next_bridge_event(mut l.ports[0])
 }
 
+/// Has the workers of a relay share the payload of whole groups. Nobody else may read the node's origin then, so this
+/// is for `RelayWorkers` alone, which shows its nodes to nobody.
+priv fn share_groups(mut l: ServerLink) { if l.workers > 1 { l.ports[0].shares = true } }
+
 /// Whether a connection leads to another worker, and not to a client.
 priv fn is_worker(l: ServerLink, conn: u64) -> bool { worker_conn(conn) < l.workers }
 
@@ -219,6 +223,18 @@ priv fn open_server_stream(l: ServerLink, conn: u64, id: u64) -> bquic.io.Stream
     s
 }
 
+/// Writes a part of a payload that workers share. This worker has a reference, so there is no lock to wait for.
+priv fn write_held(mut server: bquic.io.Server, s: bquic.io.Stream, data: Option<std.sync.Shared<std.bytes.Bytes>>, start: u64, len: u64) -> u64 fails { boq.LinkError } {
+    let .Some(d) = data else { fail .Unknown }
+    let fits = d.with { b => has_range(b, start, len) }
+    if !fits { fail .Unknown }
+    let result = d.with { b => try server.write(s, b.view_of()[start..start + len]) }
+    match result {
+        .Ok(took) => took
+        .Err(error) => fail link_error(error)
+    }
+}
+
 impl boq.Link for ServerLink {
     fn open(mut l: Self, conn: u64, dir: boq.Dir) -> u64 fails { boq.LinkError } {
         if is_worker(l, conn) { return l.ports[0].open(conn, dir)? }
@@ -293,5 +309,20 @@ impl boq.Link for ServerLink {
         if c.is_closing || c.is_closed { return }
         l.closing.push((c.id, Closing { code: session_code(code), reason: reason.clone() }))
         let _ = l.conns.modify(conn) { mut c => c.is_closing = true }
+    }
+    fn keeps(l: Self) -> bool { l.workers > 1 && l.ports[0].keeps() }
+    fn keep(mut l: Self, name: [u8], mut data: std.bytes.Bytes) -> Option<u64> {
+        if l.workers < 2 { return .None }
+        l.ports[0].keep(name, mut data)
+    }
+    fn write_kept(mut l: Self, conn: u64, id: u64, kept: u64, start: u64, len: u64) -> u64 fails { boq.LinkError } {
+        if is_worker(l, conn) { return l.ports[0].write_kept(conn, id, kept, start, len)? }
+        if l.workers < 2 || kept >= l.ports[0].held.len_linear() { fail .Unknown }
+        let s = open_server_stream(l, conn, id)?
+        write_held(mut l.server, s, l.ports[0].held[kept], start, len)?
+    }
+    fn release_kept(mut l: Self, kept: u64) -> std.bytes.Bytes {
+        if l.workers < 2 { return std.bytes.Bytes.new() }
+        l.ports[0].release_kept(kept)
     }
 }

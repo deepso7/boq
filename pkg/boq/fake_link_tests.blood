@@ -71,7 +71,14 @@ priv enum FlEvent {
 @derive(Copy, Eq, Show)
 priv struct FlCut { by: u64, conn: u64, stream: u64, code: u64 }
 
+/// A payload that relays gave away, and how many of them use it.
+priv struct FlKept { name: std.bytes.Bytes, users: u64, data: std.bytes.Bytes }
+
 priv struct FakeLink {
+    /// Whether relays may give payloads away, those that they did, and how often one was there already.
+    shares: bool = false
+    kept: Vec<FlKept> = []
+    hits: u64 = 0
     acked: bool = false
     /// Who calls.
     at: u64
@@ -208,7 +215,6 @@ impl Link for FakeLink {
     }
     // Nothing here is ever in flight.
     fn conn_unsent(l: Self, called: u64) -> u64 { l.conn_send_buffered(called) }
-    fn awaits_reader(_l: Self, _called: u64) -> bool { false }
     fn send_buffered(l: Self, called: u64, id: u64) -> Option<u64> {
         let conn = fl_conn(l, called)
         let .Ok(end) = try fl_end(l, conn) else { return .None }
@@ -270,6 +276,29 @@ impl Link for FakeLink {
         if conn >= l.conns.len() || l.conns[conn].closed { return }
         l.conns[conn].closed = true
         l.conns[conn].code = .Some(code)
+    }
+    fn keeps(l: Self) -> bool { l.shares }
+    fn keep(mut l: Self, name: [u8], mut data: std.bytes.Bytes) -> Option<u64> {
+        for i in 0..l.kept.len() {
+            if l.kept[i].users == 0 || l.kept[i].name.view_of() != name { continue }
+            if l.kept[i].data.view_of() != data.view_of() { return .None }
+            l.kept[i].users += 1
+            l.hits += 1
+            return .Some(i)
+        }
+        l.kept.push(FlKept { name: std.bytes.Bytes.from_vec(name.to_vec()), users: 1, data: std.mem.replace(mut data, std.bytes.Bytes.new()) })
+        .Some(l.kept.len() - 1)
+    }
+    fn write_kept(mut l: Self, conn: u64, id: u64, kept: u64, start: u64, len: u64) -> u64 fails { LinkError } {
+        assert l.kept[kept].users > 0
+        let part = l.kept[kept].data.view_of()[start..start + len].to_vec()
+        l.write(conn, id, part)?
+    }
+    fn release_kept(mut l: Self, kept: u64) -> std.bytes.Bytes {
+        assert l.kept[kept].users > 0
+        l.kept[kept].users -= 1
+        if l.kept[kept].users > 0 { return std.bytes.Bytes.new() }
+        std.mem.replace(mut l.kept[kept].data, std.bytes.Bytes.new())
     }
 }
 

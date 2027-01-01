@@ -558,6 +558,9 @@ pub struct WorkerHub {
     /// One for each two workers a < b, at b * (b - 1) / 2 + a.
     priv pipes: Vec<std.sync.Shared<std.sync.Mutex<Pipe>>>
     priv bells: std.sync.Shared<WorkerBells>
+    priv vault: std.sync.Shared<std.sync.Mutex<Vault>>
+    /// What workers hash the names of groups with. It has to be random before any of them shares groups.
+    priv key: std.crypto.SipKey
 }
 
 /// For workers 0 to `count` - 1. With one there is nothing to connect, and it costs nothing.
@@ -568,11 +571,12 @@ pub fn WorkerHub.new(count: u64) -> WorkerHub {
         for _ in 0..i { pipes.push_linear(std.sync.Shared.new_mutex(new_pipe())) }
         all.push_linear(WorkerBell { is_rung: std.sync.Atomic.new(false), waker: std.sync.Mutex.new(Vec.new_linear()) })
     }
-    WorkerHub { pipes, bells: std.sync.Shared.new(WorkerBells { all }) }
+    WorkerHub { pipes, bells: std.sync.Shared.new(WorkerBells { all }), vault: std.sync.Shared.new_mutex(new_vault()), key: std.crypto.SipKey.from_bytes([0u8; 16]) }
 }
 
 pub fn WorkerHub.close(move h: WorkerHub) {
-    let WorkerHub { pipes, bells } = h
+    let WorkerHub { pipes, bells, vault, .. } = h
+    release_vault(move vault)
     pipes.drain_with { move p => std.sync.Shared.release_mutex(move p) }
     release_bells(move bells)
 }
@@ -612,6 +616,14 @@ priv linear struct WorkerPort {
     /// By the other worker, without a gap for this one.
     priv pipes: Vec<std.sync.Shared<std.sync.Mutex<Pipe>>>
     priv bells: std.sync.Shared<WorkerBells>
+    priv vault: std.sync.Shared<std.sync.Mutex<Vault>>
+    /// Whether groups go there at all: see `share_groups`.
+    priv shares: bool = false
+    priv key: std.crypto.SipKey
+    /// What this worker uses of it, and under which handle the vault has each.
+    priv held: Vec<Option<std.sync.Shared<std.bytes.Bytes>>>
+    priv held_as: Vec<u64> = []
+    priv held_free: Vec<u64> = []
     priv index: u64
     priv count: u64
     /// Which worker to hear next.
@@ -647,13 +659,15 @@ priv fn port_of(h: WorkerHub, index: u64) -> WorkerPort {
         let (low, high) = (std.num.min(index, other), std.num.max(index, other))
         pipes.push_linear(h.pipes.view_linear()[high * (high - 1) / 2 + low].share())
     }
-    WorkerPort { pipes, bells: h.bells.share(), index, count }
+    WorkerPort { pipes, bells: h.bells.share(), vault: h.vault.share(), key: h.key, held: Vec.new_linear(), index, count }
 }
 
 /// Ends the connections to all others, which hear of it.
 priv fn leave_workers(move p: WorkerPort) {
     for other in 0..p.count { if other != p.index { leave_worker(p, worker_conn(other)) } }
-    let WorkerPort { pipes, bells, .. } = p
+    let WorkerPort { pipes, bells, vault, held, held_as, .. } = p
+    leave_vault(vault, move held, held_as)
+    release_vault(move vault)
     pipes.drain_with { move one => std.sync.Shared.release_mutex(move one) }
     release_bells(move bells)
 }
@@ -761,6 +775,12 @@ impl boq.Link for WorkerPort {
             ring_ends(p, conn, mut q)
         }
     }
+    fn keeps(p: Self) -> bool { p.shares }
+    fn keep(mut p: Self, name: [u8], mut data: std.bytes.Bytes) -> Option<u64> { if p.shares { port_keep(mut p, p.key.hash13(name), mut data) } else { .None } }
+    fn write_kept(mut p: Self, conn: u64, id: u64, kept: u64, start: u64, len: u64) -> u64 fails { boq.LinkError } {
+        port_write_kept(mut p, conn, id, kept, start, len)?
+    }
+    fn release_kept(mut p: Self, kept: u64) -> std.bytes.Bytes { port_release(mut p, kept) }
 }
 
 priv fn take_from(p: WorkerPort, conn: u64, id: u64, max: u64) -> PipeTaken fails { boq.LinkError } {

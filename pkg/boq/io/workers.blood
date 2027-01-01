@@ -71,15 +71,19 @@ pub fn RelayWorkers.listen(address: std.sys.SocketAddr, move server_config: MoqS
     let config = relay_config(options, server_config.limits)
     let listener = bquic.io.Listener.new(address, server_config.into_bquic(), workers)?
     errdefer listener.close()
-    let random = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
-    config.hop_id = hop_or(config.hop_id, random)
+    let random = std.sys.Random.bytes(24) catch { std.os.Errno { code } => fail .Io(std.sys.io_of(code, "random bytes")) }
+    config.hop_id = hop_or(config.hop_id, random[..8])
     let count = listener.cores()
     if config.fanout_send_budget is .Some(budget) {
         config.fanout_send_budget = .Some(worker_budget(budget, config.media_send_cap ?? 0, count))
     }
+    let hub = WorkerHub.new(count)
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = random[8 + i] }
+    hub.key = std.crypto.SipKey.from_bytes(key)
     RelayWorkers {
         listener
-        hub: WorkerHub.new(count)
+        hub
         config
         taken: std.sync.Atomic.new(0u64)
         running: std.sync.Atomic.new(0u64)
@@ -156,6 +160,7 @@ priv fn start_worker(w: RelayWorkers) -> Relay needs { std.sys.Net, std.sys.Poll
     // Each has its own seed. The hop ID is set, and stays.
     let node = new_node(config, .Relay)?
     let link = ServerLink.from_worker(w.listener.server()?, w.hub, index)?
+    share_groups(mut link)
     let now = instant()
     for other in 0..w.count() { if other != index { node.on_worker_connected(std.u64.MAX - other, now) } }
     let runnable = node.pump(mut link, now)

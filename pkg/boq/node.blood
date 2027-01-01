@@ -108,6 +108,8 @@ pub struct Node {
     priv setups: Map<u64, Given07>
     /// Tells our broadcasts from those of the same name that others publish.
     priv mint: u64
+    /// Groups that became whole since the link was last asked to keep any.
+    priv whole: Vec<GroupId> = []
     /// Read buffer, kept for its capacity.
     priv scratch: std.bytes.Bytes
     /// Whether node_read_turn reads beyond the budget, where a frame waits rather than evict anything.
@@ -386,6 +388,7 @@ pub fn Node.on_closed<L: Link + ?Discard>(mut n: Node, mut l: L, conn: u64, now:
     for r in removed { node_tell_ended(mut n, r) }
     for r in removed { node_promote(mut n, r.path) }
     n.events.push(.SessionClosed(conn))
+    node_release_kept(mut n, mut l)
 }
 
 /// Does all work there is, up to the budget of each connection. True means that
@@ -401,6 +404,9 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
     }
     for id in trimmed { node_trim_retired_group(mut n, id) }
     node_evictions(mut n)
+    // First, as the next groups can use the storage.
+    node_release_kept(mut n, mut l)
+    node_keep_groups(mut n, mut l)
     node_reclaim_inbox(mut n)
     // Give caught-up subscribers their end before erasing expired tracks.
     // Cancel any remaining receives and serves before admitting more media.
@@ -422,10 +428,66 @@ pub fn Node.pump<L: Link + ?Discard>(mut n: Node, mut l: L, now: std.time.Instan
         node_act(mut n, mut l, si)
     }
     node_evictions(mut n)
+    node_release_kept(mut n, mut l)
     for s in n.sessions {
         if node_has_work(n, s) { return true }
     }
     false
+}
+
+/// Smaller groups aren't worth the bookkeeping.
+priv const MIN_KEPT_BYTES: u64 = 16_384
+
+/// Has the link keep the payload of groups that are whole. Workers of one relay then share a copy, while each goes
+/// on counting it in full, and decides by itself how long it needs it.
+priv fn node_keep_groups<L: Link + ?Discard>(mut n: Node, mut l: L) {
+    if n.whole.is_empty() { return }
+    let whole = std.mem.take(mut n.whole)
+    if !l.keeps() { return }
+    for id in whole {
+        let .Some(name) = node_kept_name(n, id) else { continue }
+        let bytes = origin_lift_payload(mut n.origin, id)
+        let len = bytes.len()
+        let kept = l.keep(name, mut bytes)
+        origin_set_payload(mut n.origin, id, move bytes, kept, len)
+    }
+}
+
+/// What workers call a group among each other, if it is one to share. Publishers of the same broadcast may still have
+/// different groups by that name.
+priv fn node_kept_name(n: Node, id: GroupId) -> Option<std.bytes.Bytes> {
+    let g = n.origin.group(id)?
+    if g.state != .Complete || g.kept.is_some() || g.released_frames != 0 || g.bytes.len() < MIN_KEPT_BYTES { return .None }
+    // The application reads frames where they arrived.
+    for s in n.sessions { for r in s.recvs { if r.app && r.track == g.track { return .None } } }
+    node_group_name(n, id, g.key)
+}
+
+/// The name of the group with that key on the track of `id`.
+priv fn node_group_name(n: Node, id: GroupId, key: u64) -> Option<std.bytes.Bytes> {
+    let t = n.origin.track(n.origin.group(id)?.track)?
+    let b = n.origin.broadcast(t.broadcast)?
+    let text = std.bytes.Bytes.new()
+    for part in [b.path.as_str(), t.name] {
+        text.push_u64_le(part.len())
+        text.push_str(part)
+    }
+    text.push_u64_le(key)
+    .Some(text)
+}
+
+/// Writes a part of a frame that was received, from wherever it is.
+priv fn node_write_payload<L: Link + ?Discard>(n: Node, mut l: L, conn: u64, stream: u64, group: GroupId, frame: u64, offset: u64, size: u64) -> u64 fails { LinkError } {
+    if n.origin.group(group) is .Some(g) && g.kept is .Some(kept) {
+        return l.write_kept(conn, stream, kept, g.frames[frame].start + offset, size)?
+    }
+    let .Some(data) = n.origin.frame_slice(group, frame, offset, size) else { return 0 }
+    l.write(conn, stream, data)?
+}
+
+priv fn node_release_kept<L: Link + ?Discard>(mut n: Node, mut l: L) {
+    if n.origin.unkept.is_empty() { return }
+    for kept in std.mem.take(mut n.origin.unkept) { origin_spare(mut n.origin, l.release_kept(kept)) }
 }
 
 /// Origin reports each eviction once. Only visit the transport backlog when
@@ -2242,6 +2304,7 @@ priv fn node_rx_complete(mut n: Node, si: u64, ri: u64) fails { StreamCode } {
     if n.sessions[si].rxs[ri].frame != g.frames.len() { fail .WrongSize }
     if g.state == .Receiving {
         n.origin.finish_group(id) catch { error => fail node_group_code(error) }
+        if n.config.role == .Relay { n.whole.push(id) }
     }
     if node_is_app(n, si, ri) {
         n.events.push(.GroupEnded { conn: n.sessions[si].conn, sub_id: n.sessions[si].rxs[ri].sub ?? 0, group_id: id })
@@ -3045,10 +3108,9 @@ priv fn node_write_group<L: Link + ?Discard>(mut n: Node, mut l: L, si: u64, vi:
             n.sessions[si].serves[vi].writers[wi].mid_stalled_since = .None
             continue
         }
-        let .Some(data) = n.origin.frame_slice(group, frame, offset, max - total) else { return total }
-        let size = data.len()
+        let size = std.num.min(span.received - offset, max - total)
         if size == 0 { return total }
-        let took = l.write(conn, stream, data) catch {
+        let took = node_write_payload(n, mut l, conn, stream, group, frame, offset, size) catch {
             error => {
                 node_write_failed(mut n, si, stream, error)
                 return total
