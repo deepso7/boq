@@ -4,8 +4,8 @@ On Linux, `boq relay --workers <n>` spreads client QUIC connections across multi
 Each worker owns its own connections, `boq.Node`, and `boq.Origin` cache, and workers exchange announcements,
 subscriptions, and groups over an in-process `moq-lite-07` bridge while appearing to external peers as one relay hop.
 
-Published numbers in [README.md](../README.md) and [docs/BENCHMARKS.md](BENCHMARKS.md) come from earlier
-single-threaded builds prior to multi-worker support. Multi-worker benchmarks are not yet published.
+Multi-worker benchmarks (`eae2764`) are summarized below and detailed alongside the separate historical single-threaded
+Rust-client suite in [docs/BENCHMARKS.md](BENCHMARKS.md).
 
 ## CLI usage and fallback
 
@@ -57,9 +57,29 @@ single-threaded builds prior to multi-worker support. Multi-worker benchmarks ar
   a subset of workers. Each publisher's QUIC receive path lives on one worker, which serves local subscribers and up to
   `N - 1` bridge pipes.
 
+## Benchmarks and operational guidance
+
+Multi-worker benchmark tables, failure breakdowns, and per-trial CSV data (`eae2764`) are in
+[docs/BENCHMARKS.md](BENCHMARKS.md#multi-worker-suite-eae2764-vs-pre-pr-4f65d6f-and-moq-relay) (kept separate from the
+historical single-threaded Rust-client suite).
+
+- **When to stay on `--workers 1`:** Use the default `1` worker when single-core capacity suffices, when minimizing
+  total relay CPU per byte (`ns/B`) and memory matters most, or when running on non-Linux hosts.
+- **When to scale to 2–4 workers:** Use `--workers 2` or `4` on Linux when fanout throughput or high-rate paced tail
+  latency exceeds one worker (e.g., 32–64 subscribers or high-rate paced streams). Expect higher total relay CPU
+  (`ns/B`) and higher active RSS than `--workers 1`, and keep worker count at or below available cores to avoid
+  unnecessary contention.
+- **Watch for flow skew and unpaced bursts:** With small client counts (`T8`) or unpaced multi-publisher overload
+  (`M8x4`), frame loss still occurs in benchmarks; pacing publishers avoids the `M8x4` overload losses seen in the
+  327-trial suite.
+
 ## Limitations
 
 - **Linux only:** Other OSes always fall back to `1` worker.
+- **Not lossless under unpaced overload:** Unpaced multi-publisher overload (`M8x4`) and occasional unpaced `T8` bursts
+  lost frames in benchmarks (pre-PR single-worker `boq` also failed 3/3 on `M8x4`). Two experimental scratch fixes for
+  `M8x4` were rejected because eviction-only changes still lost frames and global waiting can stall unrelated tracks.
+  Paced workloads (`P8x4`, `L*`, `H64`, `K32`, `Sstop`, `Sslow`) delivered 100% of frames across all `boq` variants.
 - **Shutdown drains QUIC only:** Stopping calls `Relay.shutdown` on each worker (a shared 2-second deadline in the
   CLI), which only waits for acknowledgments on data already handed off to `bquic` for client connections. It stops
   pumping `boq.Node` and the worker bridge, so frames still in `Origin` or crossing the bridge between workers may be

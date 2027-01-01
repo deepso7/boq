@@ -109,6 +109,8 @@ and `KEEP_LOGS=1` to keep logs on pass.
 
 ## Benchmarks
 
+### Historical single-threaded suite (`a04a748`, Rust clients)
+
 Single-threaded `boq relay` compared against 8-vCPU `moq-relay` 0.22.7 over `moq-lite-07` loopback on Linux
 (`c8i-flex.2xlarge`) with identical Rust clients:
 
@@ -123,5 +125,28 @@ With paced fanout (1–8 subscribers), `boq` used 46–54% less relay CPU time a
 subscribers, single-threaded `boq` delivered 455 MB/s vs 580 MB/s for 8-vCPU `moq-relay` with 25% less CPU and 43%
 less RSS; pinned to one core at 32–64 subscribers, `boq` delivered 814–880 MB/s vs 765–810 MB/s.
 
-Full tables, methodology, and CSV data are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). In-memory fanout benchmarks
-against MoQ's Rattle implementation are in [bench/FANOUT.md](bench/FANOUT.md).
+### Multi-worker suite (`eae2764`, `boq-bench` clients)
+
+A separate 105-trial, 3-round pinned confirmation on Linux (`c8i-flex.2xlarge`, 4 cores / 8 SMT threads, `moq-lite-07`
+loopback) compares `boq` (`eae2764`, `--workers 1/2/4`) against pre-PR single-worker `boq` (`4f65d6f`) and `moq-relay`
+(`e19ea321`) using shared `boq-bench` clients. Both 4-worker `boq` and `moq-relay` ran on the same 2 cores / 4 SMT
+threads. Table shows 3-round arithmetic means (decimal MB/s / peak RSS in MiB):
+
+| Unpaced fanout | Pre-PR (`base`) | 1 worker | 2 workers | 4 workers | Rust (`moq-relay`) |
+|---|---:|---:|---:|---:|---:|
+| 32 subscribers (`T32`) | 901.7 / 46.3 | 965.7 / 45.9 | 1,613.7 / 50.0 | 1,964.3 / 68.5 | 1,924.9 / 82.0 |
+| 64 subscribers (`T64`) | 902.4 / 40.4 | 920.3 / 40.4 | 1,564.8 / 47.9 | 1,948.6 / 70.4 | 2,123.2 / 64.3 |
+
+On paced workloads, 4-worker `boq` had lower p99 latency and RSS than `moq-relay` on `H64` (5.38 vs 10.03 ms; 44.1 vs
+63.7 MiB), `L64` (2.06 vs 3.23 ms; 20.5 vs 46.0 MiB), and `P8x4` (1.69 vs 2.27 ms; 151.8 vs 237.2 MiB), while
+`moq-relay` edged 512 KiB keyframes (`K32`: 13.97 vs 14.85 ms; 54.6 vs 46.6 MiB) and had much lower unpaced tail
+latency on `T32` (26.21 vs 158.81 ms) and `T64` (39.43 vs 182.43 ms).
+
+Caveats: the host was not isolated (**27/105** noisy trials retained), **2/105** trials failed in unpaced `T8` (one
+2-worker and one `moq-relay` run lost frames), and higher worker counts used more relay CPU per byte. In a separate,
+noisier 327-trial suite (**121/327** noisy, **32/327** failed), unpaced 8-publisher overload (`M8x4`) lost frames on
+both single- and multi-worker `boq`—neither mode claims lossless delivery under overload.
+
+Full tables, methodology, failure breakdowns, and per-trial CSV data are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+(operational guidance in [docs/MULTICORE.md](docs/MULTICORE.md)). In-memory fanout benchmarks against MoQ's Rattle
+implementation are in [bench/FANOUT.md](bench/FANOUT.md).
