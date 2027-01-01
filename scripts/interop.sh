@@ -4,7 +4,7 @@
 #
 #   BOQ_INTEROP_DIR  where binaries, the certificate and builds live (/tmp/boq-interop)
 #   MOQ_REPO         a checkout of moq-dev/moq to build from, if there are no binaries yet
-#   BOQ_RELAY_WORKERS  run the boq relay with this many workers (default: its own)
+#   BOQ_RELAY_WORKERS  run the boq relay with this many workers (default: its own), and fail if it falls back to fewer
 #   KEEP_LOGS=1      keep the logs even if everything passes
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -151,6 +151,12 @@ moq_pid=$!
 boq_pid=$!
 until_true 10 moq_listening || { echo "moq-relay didn't start"; cat "$logs/moq-relay.log"; exit; }
 until_true 10 boq_listening || { echo "boq relay didn't start"; cat "$logs/boq-relay.log"; exit; }
+# The relay says so before it listens. Without this, a run with fewer workers would pass as one with all of them.
+if grep -q '; falling back to [0-9]* worker' "$logs/boq-relay.log"; then
+    echo "FAIL boq relay didn't run with BOQ_RELAY_WORKERS=$BOQ_RELAY_WORKERS:"
+    cat "$logs/boq-relay.log"
+    exit
+fi
 
 names=()
 titles=()
