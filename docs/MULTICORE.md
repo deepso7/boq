@@ -77,9 +77,12 @@ single-threaded builds prior to multi-worker support. Multi-worker benchmarks ar
 - **`SO_REUSEPORT` port sharing:** While a multi-worker relay runs on Linux, `SO_REUSEPORT` remains enabled until all
   workers close, so another process running as the same UID can bind the same port with `SO_REUSEPORT` and receive a
   share of clients. `--workers 1` binds exclusively.
-- **Lite-07 distinct start ranges:** To stay within the 64-range upstream `moq-lite-07` cap across all workers, each
-  worker limits its external clients to `max(1, 64 / workers)` distinct start anchors per track (`NotSupported` above
-  that). Live subscriptions share one start kind and are unaffected.
+- **Lite-07 distinct start ranges:** To stay within the 64-range upstream `moq-lite-07` cap across all workers,
+  multi-worker relays (`2+` workers) reserve 3 upstream starts for the shared `History`, `Latest`, and `Recent` kinds
+  and count only distinct `Time` anchors against each worker's per-track cap of `floor(61 / workers)` (`1` at 32
+  workers vs. `2` previously; excess rejected with `NotSupported`). Because those 3 shared kinds are reserved, live
+  joins and non-`Time` history subscriptions cannot be crowded out by `Time` anchors. Single-worker (`--workers 1`)
+  behavior is unchanged (up to 64 distinct upstream starts per track).
 - **No per-worker handle or events:** `RelayWorkers.run` drives the loop internally and discards `NodeEvent`s. Use
   `boq.io.Relay.listen` when you need custom `step` driving, `take_events`, `conn_count`, `origin_bytes`, or
   `peer_setup`.
