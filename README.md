@@ -130,7 +130,15 @@ less RSS; pinned to one core at 32–64 subscribers, `boq` delivered 814–880 M
 A separate 105-trial, 3-round pinned confirmation on Linux (`c8i-flex.2xlarge`, 4 cores / 8 SMT threads, `moq-lite-07`
 loopback) compares `boq` (`eae2764`, `--workers 1/2/4`) against pre-PR single-worker `boq` (`4f65d6f`) and `moq-relay`
 (`e19ea321`) using shared `boq-bench` clients. Both 4-worker `boq` and `moq-relay` ran on the same 2 cores / 4 SMT
-threads. Table shows 3-round arithmetic means (decimal MB/s / peak RSS in MiB):
+threads:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks-multicore-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/benchmarks-multicore-light.png">
+  <img alt="boq multi-worker (eae2764) vs moq-relay Linux benchmarks: 1/2/4-worker T32 and T64 throughput, 4-worker vs Rust paced p99 latency, unpaced p99 tradeoff, and peak RSS (3-round arithmetic means)" src="docs/benchmarks-multicore-light.png">
+</picture>
+
+Table shows 3-round arithmetic means (decimal MB/s / peak RSS in MiB):
 
 | Unpaced fanout | Pre-PR (`base`) | 1 worker | 2 workers | 4 workers | Rust (`moq-relay`) |
 |---|---:|---:|---:|---:|---:|
